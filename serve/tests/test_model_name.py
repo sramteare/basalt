@@ -1,5 +1,6 @@
-"""A request names the model it wants. With one model configured, a request may name none and gets that model; with
-several, no name is a 404. A name that serves nothing is a 404 in the API's own shape either way (mock engines)."""
+"""A request names the model it wants. With one model served, a request naming none, a null one, an empty or an unknown
+name is answered by that one model, as llama.cpp does, and the reply names the served model. With several models a name
+that serves nothing, or no name at all, is a 404 in the API's own shape (mock engines)."""
 from __future__ import annotations
 
 import http.client
@@ -18,6 +19,7 @@ from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 ALIAS, FILE = "Qwen 3.8 FN", "Qwen3.8-FN-NVFP4.basalt"
+ALIAS2, FILE2 = "Other 1", "Other1.basalt"
 MSGS = [{"role": "user", "content": "hi"}]
 PATHS = {"/v1/chat/completions": {"messages": MSGS, "max_tokens": 8},
          "/v1/messages": {"messages": MSGS, "max_tokens": 8},
@@ -85,15 +87,24 @@ class ModelName(Base):
                     status, _ = self.post(path, {"model": name, **body})
                     self.assertEqual(status, 200)
 
-    def test_unknown_is_404_in_the_api_shape(self):
-        for path in PATHS:
+    def test_an_unknown_name_is_answered_by_the_only_model(self):
+        # one model served: an unknown name is answered by it, naming the served model, never the requested one
+        for path, body in PATHS.items():
             with self.subTest(path=path):
-                self.assert_name_404(path, "gpt-x")
+                status, raw = self.post(path, {"model": "gpt-x", **body})
+                self.assertEqual(status, 200, raw)
+                if path != "/v1/messages/count_tokens":     # that one returns only a token count
+                    self.assertIn(f'"model": "{ALIAS}"', raw)
+                    self.assertNotIn("gpt-x", raw)
 
-    def test_an_empty_name_is_not_a_name(self):
-        for path in PATHS:
+    def test_an_empty_name_is_answered_by_the_only_model(self):
+        # one model served: an empty name serves nothing of its own, so it too is answered by the only model
+        for path, body in PATHS.items():
             with self.subTest(path=path):
-                self.assert_name_404(path, "")
+                status, raw = self.post(path, {"model": "", **body})
+                self.assertEqual(status, 200, raw)
+                if path != "/v1/messages/count_tokens":     # that one returns only a token count
+                    self.assertIn(f'"model": "{ALIAS}"', raw)
 
     def test_no_name_or_a_null_one_goes_to_the_only_model(self):
         for path, body in PATHS.items():
@@ -103,6 +114,39 @@ class ModelName(Base):
                     self.assertEqual(status, 200, raw)
                     if path != "/v1/messages/count_tokens":     # it answers a count, not a message
                         self.assertIn(f'"model": "{ALIAS}"', raw)
+
+    def test_two_models_keep_the_404(self):
+        tok = ByteTokenizer()
+        first, second = MockEngine(tok, ["Hello."], max_context=4096), MockEngine(tok, ["Hi."], max_context=4096)
+        first.model_path, second.model_path = "/packs/" + FILE, "/packs/" + FILE2
+        tmpl = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
+        router = Router([Service(first, tok, tmpl, model_name=ALIAS),
+                         Service(second, tok, tmpl, model_name=ALIAS2)])
+        httpd = serve(router, port=0)
+        port = httpd.server_address[1]
+        try:
+            def post(body):
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                try:
+                    c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
+                              headers={"Content-Type": "application/json"})
+                    r = c.getresponse()
+                    return r.status, r.read().decode()
+                finally:
+                    c.close()
+            base = {"messages": MSGS, "max_tokens": 8}
+            for extra, want in (({"model": "gpt-x"}, "The model 'gpt-x' does not exist"), ({}, "model is required")):
+                with self.subTest(extra=extra):
+                    status, raw = post({**base, **extra})
+                    self.assertEqual(status, 404)
+                    err = json.loads(raw)["error"]
+                    self.assertEqual(err["message"], want)
+                    self.assertEqual(err["param"], "model")
+            self.assertEqual(post({**base, "model": ALIAS2})[0], 200)   # a served name is still answered
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            router.stop()
 
     def test_the_response_names_the_served_model(self):
         for stream in (False, True):

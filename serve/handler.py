@@ -636,6 +636,8 @@ def make_handler(target: Service | Router):
                 # llama.cpp's tokenizer routes name no model: the shown one's tokenizer, as /props describes it
                 self.svc = router.shown() if requested is None and path in ("/tokenize", "/detokenize") else \
                     router.service_for(requested)
+                if self.svc is None and len(router.services) == 1:
+                    self.svc = router.services[0]       # one model served: answer any name, as llama.cpp does
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
