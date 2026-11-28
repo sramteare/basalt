@@ -273,7 +273,17 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
         basalt::core::device_copy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
     }
-    const int prio = 0;
+    int prio = 0;
+    if (prio_high_) {
+        int least = 0, greatest = 0;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess) {   // keep priority 0 on failure
+            cudaGetLastError();   // clear it: the query's error must not fail the stream create that follows
+            basalt::log::warn("basalt mtp", "the stream priority range query failed; the draft streams stay at default priority");
+        } else {
+            prio = greatest;
+            basalt::log::info("basalt mtp", "draft streams at stream priority %d", prio);
+        }
+    }
     if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio) != cudaSuccess) { err = "mtp: stream"; return false; }
     if (cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, prio) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||

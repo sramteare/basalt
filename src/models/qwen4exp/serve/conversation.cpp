@@ -679,6 +679,15 @@ int QfnRuntime::init_conversations() {
                 pp_next_check = done + o.prompt_cache_every;
                 return true;
             }
+            // measured: a mid-read checkpoint late in the read makes card 0's next round take 46-57 ms instead of
+            // 11-29, so an overlapped read leaves out this periodic mid-read checkpoint while a card 0 slot is
+            // decoding beside this chunk (--exp beside_checkpoints=1 keeps them; the lock-free per-chunk re-check
+            // of reads_beside_decoding() is the same one the read loops make, and a stale value only costs one
+            // checkpoint either way). What still covers the read: its part's own checkpoint at its end
+            // (qfn_prompt.cpp), or - when that end is not a part boundary and any were skipped - the one
+            // checkpoint ov_post takes at the read's end in their place. Trade: a read that ends early (BYIELD
+            // park, BSTOP, failure) gets no end checkpoint and keeps only what was taken before it stopped
+            static const bool beside_ckpts = basalt::core::exp_flag("beside_checkpoints", 0) == 1;
             bool saved = false;
             if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
                 std::vector<ConvCheckpoint> parts;
@@ -693,6 +702,9 @@ int QfnRuntime::init_conversations() {
                 // checkpoint_at reads and writes only command-thread conversation state and `rsp`, which no round
                 // touches, so it needs no card lock (as `ov_post`).
                 saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
+            } else if (!beside_ckpts && ov_active.load(std::memory_order_relaxed) && reads_beside_decoding()) {
+                saved = true;   // skipped, not failed: the schedule below moves on as if it had been saved
+                ++ov_ckpts_skipped;   // the command thread counts them; the read's end logs them (prompt_read.cpp)
             } else {
                 saved = checkpoint_at(done);
             }

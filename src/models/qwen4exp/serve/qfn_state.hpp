@@ -279,6 +279,16 @@ public:
     bool slot_on_worker(int b) const override { return card_on_worker(slot_card(b)); }
     std::mutex* card_mutex(int card) const override { return card_on_worker(card) ? &workers[(size_t) card].mu : nullptr; }
     void card_waiting(int card, int delta) const override { if (card >= 0 && card < (int) workers.size()) workers[(size_t) card].waiting += delta; }
+    /// card_fair: does `card`'s round worker want its worker mutex right now? If so, set `taken` to the worker's take
+    /// counter (so a CardHold hands the lock over when it moves) and return true. A worker never started (`!on`), idle,
+    /// napping or stopped leaves `wants` 0, so this is false and no hold waits for it.
+    bool card_worker_wants(int card, uint64_t& taken) const override {
+        if (!card_on_worker(card)) return false;
+        const CardWorker& w = workers[(size_t) card];
+        if (w.wants.load(std::memory_order_relaxed) <= 0) return false;
+        taken = w.taken.load(std::memory_order_relaxed);
+        return true;
+    }
     void slot_admitted(int b) override { if (slot_on_worker(b)) workers[(size_t) slot_card(b)].cv.notify_one(); }
     /// gpu-mode pool (6g): a slot's card cannot see a cancelled slot's stale wait marks as the new conversation's own
     /// wait (round_prologue keeps an old park_ask_served once kv_wait says "already waiting", kv.cpp's futile-ask
@@ -499,6 +509,8 @@ private:
         std::condition_variable cv{};         ///< wakes it when a slot is admitted (or at quit) while it idles
         bool quit = false;                    ///< mu-guarded: the loop ends and card_stop joins the thread
         mutable std::atomic<int> waiting{0};  ///< command-thread CardHolds waiting for mu: the worker yields the lock to them
+        std::atomic<int> wants{0};            ///< card_fair: card_loop sits between wanting mu and holding it (0 or 1); a CardHold gives way while it is set
+        std::atomic<uint64_t> taken{0};       ///< card_fair: rounds in which the worker held mu; a giving-way CardHold stops when it moves
         std::atomic<bool> failed{false};      ///< its round failed: dispatch ends the run with Flow::error
         std::vector<float> pro_ms{};          ///< card_loop's own round_prologue times, ms; reported and cleared at idle (this thread only: no lock)
     };
@@ -542,6 +554,11 @@ private:
     Clock::time_point bt_start{};
     std::atomic<bool> ov_active{false};   // the command thread writes it around an overlapped prompt read; a round's
                                           // prologue (a card worker's too) reads it
+    std::atomic<int64_t> ov_read_pos{-1};   // rtrace: the read's end position (p0 + T): its side thread stores it in
+                                            // the chunk wrapper, only while round_trace is on; card 0's round loads it
+    std::atomic<int64_t> ov_read_chunk{0};  // rtrace: the chunk (sp.chunk()) that chunk was read at, same wrapper
+    int ov_ckpts_skipped{};   // --exp beside_checkpoints=0: the mid-read checkpoints an overlapped read skipped: the
+                              // command thread counts them in its chunk jobs and reads the count at the read's end
     std::atomic<bool> card0_loan_out{false};   // F2: a prompt or encoder loan holds card 0's cache tail: the command
                                                // thread sets it under its card 0 holds, and card 0's round prologue
                                                // keeps the elastic-KV shrink off while a loan is out (batch.cpp)

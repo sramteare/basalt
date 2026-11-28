@@ -373,6 +373,9 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     double ms_launch = 0;   ///< host time inside the window graph's launch
+    /// Whether the windows run the doorbell graph: refresh_ar's ar_off_, true when the residency table has an
+    /// expert of [lb_, le_) out of VRAM (capture.cpp).  The window's own thread reads and writes it.
+    bool doorbell_mode() const { return ar_off_; }
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();

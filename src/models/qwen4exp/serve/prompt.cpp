@@ -8,6 +8,8 @@ namespace basalt::models::qwen4exp::serve {
 namespace {
 // The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
 constexpr int kFullRing = 1 << 20;
+// Off by default (0); `--exp beside_chunk_cap=N` caps a chunk read beside decoding slots at N tokens, for experiments.
+constexpr int64_t kBesideChunkCap = 0;
 }  // namespace
 
 int64_t QfnRuntime::part_slots(const PfPart& p, int64_t c) {
@@ -190,6 +192,19 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             cap = std::min(cap, lc);
         } else {
             basalt::prefill::Prefill::set_ring_depth(kFullRing);
+        }
+    }
+    // the chunk beside the slots is worth holding even when the loan can fund a bigger one, or there is no loan
+    // to size it: a smaller kernel returns the card to the windows sooner.  Floored to the chunk grid, never below it.
+    if (beside_) {
+        static const int64_t bcap = (int64_t) basalt::core::exp_flag("beside_chunk_cap", kBesideChunkCap);
+        if (bcap > 0) {
+            const int64_t ceiling = std::max<int64_t>(256, bcap / 256 * 256);
+            if (ceiling < cap) {
+                basalt::log::info("basalt serve", "prompt read beside decoding slots: chunk capped at %lld tokens (was %lld)",
+                                  (long long) ceiling, (long long) cap);
+                cap = ceiling;
+            }
         }
     }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && runtime_.stages.empty(),

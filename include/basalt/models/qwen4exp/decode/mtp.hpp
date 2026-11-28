@@ -68,6 +68,9 @@ public:
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);
+    /// Before load: the draft streams are created at the greatest stream priority (beside a prompt read the rounds
+    /// must not wait behind its kernels, like Verifier::set_main_priority).  Unset: the streams stay at 0.
+    void set_stream_priority(bool high) { prio_high_ = high; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
@@ -243,6 +246,7 @@ private:
     int max_drafts_ = 1 << 30;
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
+    bool prio_high_ = false;   ///< set_stream_priority: load creates the three streams at the greatest priority
     cudaStream_t cs_ = nullptr;
     cudaEvent_t ev_done_ = nullptr;
     // the branch stream of the round and chain graphs, its fork / join events, its Q8_1 input;

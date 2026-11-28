@@ -5,6 +5,7 @@
 #include "logprobs.hpp"
 #include "state.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/protocol.hpp"
 
 #include <iterator>
@@ -30,6 +31,7 @@ struct SlotWin {
     int a = 0;
     int kept = 0;
     std::string line;
+    Clock::time_point line_t0{};   // rtrace: the instant slot_window_accept set the line; bt_out starts here
     const char* fin = nullptr;
     int want = 0;
     bool drafting = false;
@@ -39,6 +41,10 @@ struct SlotWin {
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, or as its drafter's
 // own length rule keeps).
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
+    static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+    static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
+    static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on
+    const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the window's build
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     const int own_limit = s.window_limit(sl.p);
@@ -81,6 +87,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.history_len = sl.pen_n;
     }
     sp.counter = (uint64_t) sl.produced;
+    if (rt_on) rt_call.begin += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();   // rtrace
 }
 
 // The slot's window is drawn: the accepted drafts, the grammar's mask, the logprobs, the tokens out, the rows it keeps, the
@@ -93,7 +100,12 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         return false;
     }
     if (w.want > 0) {
+        static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+        static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
+        static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on
+        const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the solo path's drafts
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
+        if (rt_on) rt_call.drafts += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
             round_error(r.message);
             return false;
@@ -105,9 +117,14 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
 bool Runtime::slot_window_accept(int b, SlotWin& w) {
+    static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+    static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
+    static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on
+    const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the accept, incl. its fail path
     std::vector<float> lp_rows;   // a logprobs slot's kept rows (row_logprobs)
     bool grammar_dead = false;    // the grammar allowed no token: the slot ends as an error after this window
     const auto failed = [&](const std::string& m) {
+        if (rt_on) rt_call.accept += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
         round_error(m);
         return false;
     };
@@ -176,10 +193,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     stats_window(b, T - 1, a, w.kept);
     sl.n_dr = 0;
     w.a = a;
+    if (rt_on) w.line_t0 = Clock::now();   // rtrace: the BT line is ready; bt_out starts here
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
     w.drafting = false;
+    if (rt_on) rt_call.accept += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();   // rtrace
     return true;
 }
 
@@ -189,7 +208,21 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     basalt::model::ModelSession& s = slot_session(b);
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
-    basalt::protocol::emit_text(w.line + "\n");
+    static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+    static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
+    static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on
+    const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the end, end_slot timed apart
+    if (rt_on) {   // rtrace: bt_out = line ready → emit done; emit = the stdout lock + fwrite + fflush
+        const Clock::time_point te0 = Clock::now();
+        basalt::protocol::emit_text(w.line + "\n");
+        const Clock::time_point te1 = Clock::now();
+        const double emit_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
+        const double bt_ms = std::chrono::duration<double, std::milli>(te1 - w.line_t0).count();
+        if (emit_ms > rt_emit_max) rt_emit_max = emit_ms;
+        if (bt_ms > rt_bt_out_max) rt_bt_out_max = bt_ms;
+    } else {
+        basalt::protocol::emit_text(w.line + "\n");
+    }
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
@@ -204,7 +237,17 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             else batch_policy(b).observe_window(w.chance, T, a, ms);
         }
     }
-    if (fin != nullptr) end_slot(b, fin);
+    double rt_slot_ms = 0;   // rtrace: this slot's end_slot ms, out of the `end` total
+    if (fin != nullptr) {
+        const Clock::time_point rt_ts = rt_on ? Clock::now() : Clock::time_point{};
+        end_slot(b, fin);
+        if (rt_on) {
+            rt_slot_ms = std::chrono::duration<double, std::milli>(Clock::now() - rt_ts).count();
+            rt_call.end_slot += rt_slot_ms;
+            ++rt_call.end_slot_n;
+        }
+    }
+    if (rt_on) rt_call.end += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count() - rt_slot_ms;
     return true;
 }
 
@@ -259,6 +302,17 @@ bool Runtime::batch_round() {
 
 // One card's slots' round: `act` (all on that card) share the card's rows, and every group runs as one batch on its sessions.
 bool Runtime::batch_round_part(const std::vector<int>& act) {
+    static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+    static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
+    static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on
+    if (rt_on) {   // rtrace: this call's step totals start afresh; a round's calls add up into rt_parts
+        rt_call = RoundParts{};
+        rt_call_t0 = Clock::now();
+    }
+    const auto flush_parts = [&]() {   // rtrace: the call's totals into the thread's round totals; the rest of the call is `rest`
+        rt_parts.add(rt_call);
+        rt_parts.rest += std::chrono::duration<double, std::milli>(Clock::now() - rt_call_t0).count() - rt_call.sum();
+    };
     const auto failed = [&](const std::string& m) {
         round_error(m);
         return false;
@@ -270,10 +324,14 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin(slot_card(b));
-            if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+            const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the solo window
+            const basalt::model::Result r = slot_session(b).decode_window(w.d);
+            if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
+            if (!r.ok()) return failed(r.message);
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end(slot_card(b));
         }
+        if (rt_on) flush_parts();
         return true;
     }
     // the windows of a round share the batch's rows.  Drafts with stated chances: with no more slots than rows one pass
@@ -321,6 +379,7 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         stats_lookups_begin(slot_card(act[0]));
         std::vector<basalt::model::ModelSession*> ss;
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
+        const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the group's decode
         if (group.size() == 1) {
             if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
         } else {
@@ -328,6 +387,7 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
             for (const size_t i : group) rq.push_back(wins[i].d);
             if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
         }
+        if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -352,7 +412,9 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         }
         if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
         if (!ds.empty()) {
+            const Clock::time_point rt_d0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the group's drafts
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            if (rt_on) rt_call.drafts += std::chrono::duration<double, std::milli>(Clock::now() - rt_d0).count();
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
@@ -360,6 +422,7 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
     }
+    if (rt_on) flush_parts();
     return true;
 }
 

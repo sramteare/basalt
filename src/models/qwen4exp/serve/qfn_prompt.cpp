@@ -126,7 +126,15 @@ Flow QfnRequest::read_to(int64_t to) {
     if (win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     runtime_.ov_post_done = false;
     runtime_.ov_post = [&, to]() -> bool {
-        if (part_checkpoint(to) && !runtime_.checkpoint_at(to, nullptr, false, source_at(to))) return false;
+        // the part's own checkpoint at `to`; or, when `to` is not a part boundary but the read left out mid-read
+        // checkpoints beside the slots, the one end checkpoint standing in for them: only the read's thread runs
+        // this, only after its sp.run returned true, so the read reached `to` and its K/V is exactly there when
+        // the copy is taken. kPeriodic, like the checkpoints it replaces (`ov_ckpts_skipped`: every chunk job
+        // that counted one finished before sp.run returned - the mail handshake, prompt_read.cpp)
+        if (part_checkpoint(to) || runtime_.ov_ckpts_skipped > 0) {
+            const ConvCheckpoint::Source src = part_checkpoint(to) ? source_at(to) : ConvCheckpoint::kPeriodic;
+            if (!runtime_.checkpoint_at(to, nullptr, false, src)) return false;
+        }
         // the lent slots get their experts back here, beside the windows; the table follows on the main thread
         for (PfPart& p : runtime_.pf_parts) {
             if (p.lent.empty()) continue;

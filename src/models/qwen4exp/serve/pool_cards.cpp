@@ -173,10 +173,39 @@ void QfnRuntime::card_loop(int ci) {
     }
     SlotCard& c = cards[(size_t) ci];
     const int last = c.first + c.n - 1;
+    static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+    static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every card 0
+                                                                                             // round that ran windows (on by itself)
+    static const double rt_limit = basalt::core::exp_flag("round_trace_ms", 40);     // the rtrace line's ms bar
+    static const bool card_fair = basalt::core::exp_flag("card_fair", 1) == 1;   // the fair hand-off: say when this worker wants w.mu (on by default; --exp card_fair=0 turns it off)
+    const bool rt = (round_trace || round_trace_all) && ci == 0;   // card 0's worker rounds: where the client's BT gaps spend their time
+    Clock::time_point rt_prev_end{};          // rtrace: the end of the previous round that ran; naps and skipped
+                                              // rounds do not reset it - the gap is meant to span them
+    bool rt_have_prev = false;                // rtrace: an idle card (no active slot) clears the baseline
+    int rt_naps = 0;                          // rtrace: the kv_wait naps since the last round that ran
+    double rt_nap_ms = 0;                     // rtrace: their total time
+    std::vector<int> rt_nap_slots;            // rtrace: the slots that waited in kv_wait across those naps
+    std::vector<Clock::time_point> rt_slot_end{};   // rtrace: each of card 0's slots' last round that ran, indexed
+                                                    // b - c.first; epoch = the slot has not had one on this card yet
+    std::vector<int> rt_slot_kv{};        // rtrace: per slot, the loop iterations it sat active in kv_wait since its
+                                          //        own last round: the naps and the rounds that ran without it
+    if (rt) { rt_slot_end.resize((size_t) c.n); rt_slot_kv.assign((size_t) c.n, 0); }
     for (;;) {
         std::string round_err;
+        const Clock::time_point rt_t0 = rt ? Clock::now() : Clock::time_point{};   // rtrace: before taking the lock
+        std::string rt_line;
+        if (card_fair) w.wants.fetch_add(1, std::memory_order_relaxed);   // card_fair: this worker now wants w.mu (a giving-way CardHold reads it)
         {
             std::unique_lock<std::mutex> lk(w.mu);
+            if (card_fair) {   // card_fair: w.mu held - stop wanting it and tell a yielding hold this round took it
+                w.wants.fetch_sub(1, std::memory_order_relaxed);
+                w.taken.fetch_add(1, std::memory_order_relaxed);
+            }
+            const Clock::time_point rt_tl = rt ? Clock::now() : Clock::time_point{};   // rtrace: the lock is held
+            const char* rt_site = nullptr;
+            double rt_held = 0;
+            Clock::time_point rt_end{};
+            const bool rt_had = rt && last_card_hold(0, rt_site, rt_held, rt_end);   // rtrace: under card_holds_mu_, worker mutex first
             if (w.quit) break;
             // a stopped request ends before another window feeds a token, as the command thread's rounds do
             for (int b = c.first; b <= last; ++b)
@@ -184,7 +213,17 @@ void QfnRuntime::card_loop(int ci) {
             std::vector<int> act;
             for (int b = c.first; b <= last; ++b)
                 if (bs[(size_t) b].active) act.push_back(b);
+            if (rt) {   // rtrace: a slot that is not active owes no gap.  Clear its baseline here, at the round's
+                        // start, so a new request that took the slot measures slot_gap from its own first round, not
+                        // from the old conversation's last one; an idle card (act.empty()) clears every slot's.
+                for (int b = c.first; b <= last; ++b)
+                    if (!bs[(size_t) b].active) {
+                        rt_slot_end[(size_t) (b - c.first)] = Clock::time_point{};
+                        rt_slot_kv[(size_t) (b - c.first)] = 0;
+                    }
+            }
             if (act.empty()) {   // idle: the round summary, then sleep until a slot is admitted or the quit comes
+                if (rt) rt_have_prev = false;   // rtrace: no BT lines were owed across an idle stretch: no gap
                 BatchTimes& t = *c.times;
                 if (t.bt_windows > 0) {   // card 0's own round-end summary is the line next_batch_window would print
                     if (ci == 0) print_card0_round_summary();
@@ -206,7 +245,8 @@ void QfnRuntime::card_loop(int ci) {
                 // fixed K/V, so it returns true at once and drops nothing
                 const Clock::time_point tp = Clock::now();
                 bool ok = round_prologue(ci, round_err);
-                w.pro_ms.push_back((float) std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
+                const double rt_pro = std::chrono::duration<double, std::milli>(Clock::now() - tp).count();   // the existing sample
+                w.pro_ms.push_back((float) rt_pro);
                 if (w.pro_ms.size() >= 4096) {   // F4: a card that never goes idle still reports its samples, and the command thread's holds, as it goes
                     report_pro_ms(ci, w.pro_ms);
                     const std::string hr = card_hold_report(ci);
@@ -222,8 +262,108 @@ void QfnRuntime::card_loop(int ci) {
                             bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
                             bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
                         }
+                        double rt_run0 = 0, rt_com0 = 0, rt_dra0 = 0, rt_w0 = 0;   // rtrace: counters before the round
+                        double rt_pool0 = 0, rt_host0 = 0, rt_lau0 = 0;            // rtrace: the verifier's host ms before it
+                        int64_t rt_mm0 = 0, rt_ch0 = 0, rt_pe0 = 0;                 // rtrace: the dispatch counters before it
+                        Clock::time_point rt_ts{};                                  // rtrace: commit_settle's start
+                        if (rt) {
+                            // rtrace: the erase above dropped the active kv_wait slots: this round ran without them
+                            for (int b = c.first; b <= last; ++b)
+                                if (bs[(size_t) b].active && kv_wait[(size_t) b] != 0) ++rt_slot_kv[(size_t) (b - c.first)];
+                            rt_run0 = c.times->bt_run; rt_com0 = c.times->bt_commit; rt_dra0 = c.times->bt_draft;
+                            rt_w0 = ver.ms_wait;
+                            rt_pool0 = ver.ms_pool; rt_host0 = ver.ms_host; rt_lau0 = ver.ms_launch;
+                            rt_mm0 = drive.d.multi_misses; rt_ch0 = drive.d.cache_hits; rt_pe0 = drive.d.pcie_experts;
+                            rt_bt_out_max = 0; rt_emit_max = 0;   // this thread's own BT-write samples, afresh
+                            rt_parts = RoundParts{};   // rtrace: the round's batch_round_part step totals, afresh
+                        }
                         ok = batch_round_part(act);
-                        if (ok) ok = commit_settle(c, round_err);
+                        if (ok) {
+                            if (rt) rt_ts = Clock::now();
+                            ok = commit_settle(c, round_err);
+                        }
+                        if (rt && ok) {   // rtrace: the round's parts, and the line when round, gap or slot_gap crosses the bar
+                            const Clock::time_point te = Clock::now();
+                            const double round_ms = std::chrono::duration<double, std::milli>(te - rt_tl).count();
+                            const double gap = rt_have_prev
+                                ? std::chrono::duration<double, std::milli>(rt_tl - rt_prev_end).count() : -1.0;
+                            double rt_slot_gap = -1;   // rtrace: the longest time since one of this round's slots' own
+                            int rt_slot = -1;          //        last round that ran - what that client measures
+                            for (const int b : act) {
+                                const Clock::time_point se = rt_slot_end[(size_t) (b - c.first)];
+                                if (se == Clock::time_point{}) continue;   // the slot's first round: no previous value
+                                const double g = std::chrono::duration<double, std::milli>(rt_tl - se).count();
+                                if (g > rt_slot_gap) { rt_slot_gap = g; rt_slot = b; }
+                            }
+                            if (round_ms > rt_limit || gap > rt_limit || rt_slot_gap > rt_limit || round_trace_all) {
+                                std::string kws = "-";   // rtrace: the slots that waited in kv_wait across the naps
+                                for (size_t i = 0; i < rt_nap_slots.size(); ++i) {
+                                    if (i == 0) kws.clear();
+                                    else kws += ",";
+                                    kws += std::to_string(rt_nap_slots[i]);
+                                }
+                                char gb[32], sb[32], ib[16], wb[16], hb[32], ab[32], pb[32], kb[32], rb[896];   // rb: the whole line before slots (room for the new fields)
+                                if (gap >= 0) std::snprintf(gb, sizeof gb, "%.2f", gap);
+                                else std::snprintf(gb, sizeof gb, "-");
+                                if (rt_slot_gap >= 0) {
+                                    std::snprintf(sb, sizeof sb, "%.2f", rt_slot_gap);
+                                    std::snprintf(ib, sizeof ib, "%d", rt_slot);
+                                    std::snprintf(wb, sizeof wb, "%d", rt_slot_kv[(size_t) (rt_slot - c.first)]);
+                                } else {
+                                    std::snprintf(sb, sizeof sb, "-");
+                                    std::snprintf(ib, sizeof ib, "-");
+                                    std::snprintf(wb, sizeof wb, "-");
+                                }
+                                if (rt_had) {   // rtrace: ago shows a stale record: the ms from the hold's end to now
+                                    std::snprintf(hb, sizeof hb, "%.2f", rt_held);
+                                    std::snprintf(ab, sizeof ab, "%.2f",
+                                                  std::chrono::duration<double, std::milli>(rt_tl - rt_end).count());
+                                } else {
+                                    std::snprintf(hb, sizeof hb, "-");
+                                    std::snprintf(ab, sizeof ab, "-");
+                                }
+                                const bool on_read = ov_active.load();
+                                const int64_t pos = ov_read_pos.load();
+                                if (on_read && pos >= 0) std::snprintf(pb, sizeof pb, "%lld", (long long) pos);
+                                else std::snprintf(pb, sizeof pb, "-");
+                                if (on_read) std::snprintf(kb, sizeof kb, "%lld", (long long) ov_read_chunk.load());
+                                else std::snprintf(kb, sizeof kb, "-");
+                                std::snprintf(rb, sizeof rb,
+                                    "card 0 round gap %s slot_gap %s slot %s slot_kv_waits %s naps %d nap_ms %.2f kv_wait %s "
+                                    "lock_wait %.2f after %s held %s ago %s prologue %.2f run %.2f "
+                                    "commit %.2f draft %.2f wait %.2f settle %.2f round %.2f bt_out %.2f emit %.2f "
+                                    "read_pos %s chunk %s pool %.2f host %.2f launch %.2f misses %lld hits %lld pcie %lld "
+                                    "doorbell %d loan %d parts begin %.2f decode %.2f accept %.2f drafts %.2f end %.2f "
+                                    "end_slot %.2f/%d rest %.2f slots ",
+                                    gb, sb, ib, wb, rt_naps, rt_nap_ms, kws.c_str(),
+                                    std::chrono::duration<double, std::milli>(rt_tl - rt_t0).count(),
+                                    rt_had ? (rt_site != nullptr ? rt_site : "other") : "-", hb, ab, rt_pro,
+                                    c.times->bt_run - rt_run0, c.times->bt_commit - rt_com0,
+                                    c.times->bt_draft - rt_dra0, ver.ms_wait - rt_w0,
+                                    std::chrono::duration<double, std::milli>(te - rt_ts).count(), round_ms,
+                                    rt_bt_out_max, rt_emit_max, pb, kb,
+                                    ver.ms_pool - rt_pool0, ver.ms_host - rt_host0, ver.ms_launch - rt_lau0,
+                                    (long long) (drive.d.multi_misses - rt_mm0),
+                                    (long long) (drive.d.cache_hits - rt_ch0),
+                                    (long long) (drive.d.pcie_experts - rt_pe0),
+                                    ver.doorbell_mode() ? 1 : 0, card0_loan_out.load() ? 1 : 0,
+                                    rt_parts.begin, rt_parts.decode, rt_parts.accept, rt_parts.drafts,
+                                    rt_parts.end, rt_parts.end_slot, rt_parts.end_slot_n, rt_parts.rest);
+                                rt_line = rb;
+                                for (size_t i = 0; i < act.size(); ++i) {
+                                    if (i != 0) rt_line += ",";
+                                    rt_line += std::to_string(act[i]);
+                                }
+                            }
+                            // rtrace: a round ran: it is the gap's and the slots' baseline, and the nap tally ends here
+                            rt_prev_end = te;
+                            rt_have_prev = true;
+                            for (const int b : act) {
+                                rt_slot_end[(size_t) (b - c.first)] = te;
+                                rt_slot_kv[(size_t) (b - c.first)] = 0;   // rtrace: it ran: its kv_wait count restarts
+                            }
+                            rt_naps = 0; rt_nap_ms = 0; rt_nap_slots.clear();
+                        }
                     } else {   // 6g: every active slot waits (the prologue marked them kv_wait): a round is
                                // pointless, and taking the lock again at once would spin the thread and starve the
                                // command thread's CardHolds.  Nap on the card's cv instead: the wait is released, so
@@ -240,6 +380,17 @@ void QfnRuntime::card_loop(int ci) {
                                        (blocked && !card0_loan_out.load() && !ov_active.load()) ||
                                        park_served.load(std::memory_order_acquire) > served;
                             });
+                            if (rt) {   // rtrace: the round was skipped with slots in kv_wait: this iteration is
+                                        // part of the client's gap - count it and remember who waited
+                                ++rt_naps;
+                                rt_nap_ms += std::chrono::duration<double, std::milli>(Clock::now() - rt_tl).count();
+                                for (int b = c.first; b <= last; ++b)
+                                    if (bs[(size_t) b].active && kv_wait[(size_t) b] != 0) {
+                                        ++rt_slot_kv[(size_t) (b - c.first)];   // rtrace: this nap waited on slot b
+                                        if (std::find(rt_nap_slots.begin(), rt_nap_slots.end(), b) == rt_nap_slots.end())
+                                            rt_nap_slots.push_back(b);
+                                    }
+                            }
                         }
                     }
                 }
@@ -252,6 +403,7 @@ void QfnRuntime::card_loop(int ci) {
                 }
             }
         }
+        if (!rt_line.empty()) basalt::log::info("rtrace", "%s", rt_line.c_str());   // stderr, outside the card lock
         // fair hand-off: a worker that unlocks and relocks at once starves the command thread (std::mutex is not
         // fair); stand aside while a CardHold of this card waits for the lock
         while (w.waiting.load() > 0) std::this_thread::yield();

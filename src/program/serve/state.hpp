@@ -8,6 +8,7 @@
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
@@ -363,6 +364,9 @@ public:
     /// A command-thread CardHold of `card`'s worker lock announces itself (+1) before locking and (-1) after, so the
     /// worker can hand the lock over instead of re-locking ahead of them (std::mutex is not fair).
     virtual void card_waiting(int card, int delta) const { (void) card; (void) delta; }
+    /// gpu-mode pool (`card_fair`): does `card`'s round worker want its worker mutex right now? If so, set `taken` to
+    /// the worker's take counter (so a CardHold hands the lock over when it moves) and return true. Base: no worker.
+    virtual bool card_worker_wants(int card, uint64_t& taken) const { (void) card; (void) taken; return false; }
     /// A request was admitted into slot `b`, which continues there: wake the thread running its rounds, if any.
     virtual void slot_admitted(int b) { (void) b; }
     /// Slot `b` is being activated (called under its card's hold, before it becomes visible as active): a model
@@ -385,6 +389,31 @@ public:
         std::lock_guard<std::mutex> lk(card_holds_mu_);
         if ((int) card_holds_.size() <= card) card_holds_.resize((size_t) card + 1);
         card_holds_[(size_t) card].push_back(HoldSample{site, (float) ms});
+        static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+        static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
+        static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on
+        if (rt_on) {   // the hold a card's next round waited behind, for its rtrace line
+            if ((int) last_hold_.size() <= card) last_hold_.resize((size_t) card + 1);
+            last_hold_[(size_t) card] = LastHold{site, ms, Clock::now(), true};
+        }
+    }
+    /// gpu-mode pool (`card_fair`): a command-thread CardHold gave way to a worker waiting for `card`'s lock;
+    /// `timed_out` when the give-way yield ran to `card_fair_ms`. Cumulative relaxed counters, printed in
+    /// card_hold_report; nothing increments them while `card_fair` is off.
+    void note_card_fair(bool timed_out) const {
+        card_fair_gave_way_.fetch_add(1, std::memory_order_relaxed);
+        if (timed_out) card_fair_timed_out_.fetch_add(1, std::memory_order_relaxed);
+    }
+    /// rtrace: the last hold of `card`'s lock and the instant it ended, under card_holds_mu_ (the mutex that writes
+    /// the record); false when none was recorded.  A card's round reads it under its worker mutex: the pool's
+    /// documented order, worker mutex before card_holds_mu_ (pool_cards.cpp).
+    bool last_card_hold(int card, const char*& site, double& ms, Clock::time_point& end) const {
+        std::lock_guard<std::mutex> lk(card_holds_mu_);
+        if (card < 0 || (size_t) card >= last_hold_.size() || !last_hold_[(size_t) card].any) return false;
+        site = last_hold_[(size_t) card].site;
+        ms = last_hold_[(size_t) card].ms;
+        end = last_hold_[(size_t) card].end;
+        return true;
     }
     /// The command-thread holds of `card`'s lock since the last call, then that card's list is cleared; "" when none.
     /// The all-sites line, then " | " and the per-site line: log::info writes exactly one line (see log.hpp), so the
@@ -437,6 +466,14 @@ public:
                 std::snprintf(sb, sizeof sb, "%s%s %zux max %.2f", i == 0 ? "" : "; ",
                               x.site != nullptr ? x.site : "other", x.ms.size(), (double) x.ms.back());
             out += sb;
+        }
+        const uint64_t gw = card_fair_gave_way_.load(std::memory_order_relaxed);   // cumulative card_fair counters (both cards)
+        const uint64_t to = card_fair_timed_out_.load(std::memory_order_relaxed);
+        if (gw > 0) {
+            char fb[128];
+            std::snprintf(fb, sizeof fb, " | card_fair: %llu holds gave way to a waiting worker, %llu hit the limit",
+                          (unsigned long long) gw, (unsigned long long) to);
+            out += fb;
         }
         return out;
     }
@@ -503,6 +540,36 @@ public:
     struct HoldSample { const char* site; float ms; };
     mutable std::mutex card_holds_mu_{};
     mutable std::vector<std::vector<HoldSample>> card_holds_{};
+    /// rtrace (`round_trace`): the command thread's last hold of each card's lock, recorded and read only while the
+    /// trace is on, under card_holds_mu_.
+    struct LastHold { const char* site = nullptr; double ms = 0; Clock::time_point end{}; bool any = false; };
+    mutable std::vector<LastHold> last_hold_{};
+    /// card_fair: cumulative counts of command-thread CardHolds that gave way to a waiting worker, and of those that
+    /// ran to the `card_fair_ms` limit; relaxed, incremented only while card_fair is on, read in card_hold_report.
+    mutable std::atomic<uint64_t> card_fair_gave_way_{0};
+    mutable std::atomic<uint64_t> card_fair_timed_out_{0};
+    /// rtrace: one round's largest bt_out / emit_text ms, this thread's own (its round's slots write them and its
+    /// round reads them, so no lock); each slot's bt_out starts at its own SlotWin::line_t0.
+    static inline thread_local double rt_bt_out_max = 0;
+    static inline thread_local double rt_emit_max = 0;
+    /// rtrace (`round_trace`): one batch_round_part call's ms per step of the round (end_slot also counted).  The
+    /// thread's own, like the two above: every batch_round_part call writes only its own thread's copy, and card 0's
+    /// round worker reads its own copy on the same thread after its round - no lock, and another card's worker or the
+    /// command thread running batch_round_part touches only its own copies.  `rt_call` is zeroed at the start of each
+    /// batch_round_part call and added into `rt_parts` when a call ends (a round may call it more than once);
+    /// card 0's round loop resets `rt_parts` before each round.
+    struct RoundParts {
+        double begin, decode, accept, drafts, end, end_slot, rest;   // zero by static init or `RoundParts{}` (no NSDMIs: the statics below are default-constructed inside this class)
+        int end_slot_n;
+        double sum() const { return begin + decode + accept + drafts + end + end_slot; }
+        void add(const RoundParts& o) {
+            begin += o.begin; decode += o.decode; accept += o.accept; drafts += o.drafts;
+            end += o.end; end_slot += o.end_slot; rest += o.rest; end_slot_n += o.end_slot_n;
+        }
+    };
+    static inline thread_local RoundParts rt_parts;           ///< this thread's round totals, read by its rtrace line (zero-init as a static)
+    static inline thread_local RoundParts rt_call;            ///< the batch_round_part call in flight
+    static inline thread_local Clock::time_point rt_call_t0{};  ///< its start, for `rest`
     int admit_slot{};
     /// a prompt read is going through card 0's verify windows under card 0's hold (qfn_prompt.cpp read_to): BADM
     /// aborts if a card 0 slot activates while it is set.  Command thread only.
@@ -550,6 +617,35 @@ inline CardHold::CardHold(const Runtime& rt, int card, const char* site) : rt_(r
         depth_ = &depth_of_[(size_t) card];
         if (*depth_ > 0) { ++*depth_; return; }   // nested on this thread: the outermost hold already has the lock
         ++*depth_;
+    }
+    static const bool card_fair = basalt::core::exp_flag("card_fair", 1) == 1;   // the fair hand-off (on by default; --exp card_fair=0 turns it off)
+    static const double card_fair_ms = basalt::core::exp_flag("card_fair_ms", 2);  // the give-way yield's limit
+    // card_fair while this thread already holds another card's lock (e.g. other_card_holds takes card 0, then card 1):
+    // giving way on this card would keep that other card held for a whole card-1 round, so skip the give-way and
+    // behave as before card_fair existed in that case. (The give-way below is the outermost hold only.)
+    bool holds_other_card = false;
+    for (int c = 0; c < (int) depth_of_.size(); ++c)
+        if (c != card && depth_of_[(size_t) c] > 0) { holds_other_card = true; break; }
+    if (card_fair && !holds_other_card) {
+        // card_fair: a worker that just released mu is about to take it; std::mutex is not fair, so the command thread
+        // back to back (the read's drafter K/V, one batch per hold) usually retakes it first. Give way once to a worker
+        // that wants it: yield until it takes the lock (taken moves) or stops wanting it (wants 0), bounded by
+        // card_fair_ms. This is the outermost hold only (a nested one returned above), off a round thread (aborted
+        // above) and only with a worker (a null mu returned above). It runs before waiting++ so the worker's post-round
+        // yield to `waiting` is not woken by this hold and cannot chase it. Once per hold (this runs once).
+        uint64_t taken0 = 0;
+        if (rt.card_worker_wants(card, taken0)) {
+            const auto deadline =
+                Clock::now() + std::chrono::duration<double, std::milli>(card_fair_ms);
+            bool timed_out = true;
+            for (;;) {
+                uint64_t t = 0;
+                if (!rt.card_worker_wants(card, t) || t != taken0) { timed_out = false; break; }
+                if (Clock::now() >= deadline) break;
+                std::this_thread::yield();
+            }
+            rt.note_card_fair(timed_out);
+        }
     }
     rt.card_waiting(card, +1);   // the card's worker yields the lock to a waiting hold
     mu->lock();

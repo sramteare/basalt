@@ -604,6 +604,9 @@ int sessions(Context& context) {
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
         static const basalt::core::ModelGeometry draft_geometry{};
+        // gpu-mode pool: the rounds must not wait behind a prompt read's kernels on this card (serve/verify.cpp:156's
+        // counterpart for the drafter's streams); --exp mtp_prio=0 keeps the old behaviour for an A/B
+        mtp.set_stream_priority(o.batch > 0 && basalt::core::exp_flag("mtp_prio", 1) != 0);
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
         if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
@@ -617,6 +620,7 @@ int sessions(Context& context) {
             basalt::core::qsa_set_kv_elastic(0);   // its draft K/V is fixed, like its session's
             r.mtp.set_prompt_len((int64_t) o.tokens.size());
             if (o.batch > 0) r.mtp.set_stores(o.batch, slot_cap);   // card 1 gets card 0's slot count and contexts later
+            r.mtp.set_stream_priority(o.batch > 0 && basalt::core::exp_flag("mtp_prio", 1) != 0);
             if (!r.mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, r.st.ss, o.spec, *context.reads, err,
                             o.mtp_window)) {
                 basalt::log::error("basalt generate", "pool, CUDA1 drafter: %s%s", err.c_str(), vram_free_note().c_str());

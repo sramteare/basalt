@@ -42,7 +42,14 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         int yield_slot = -1;
         auto orig_chunk = runtime_.sp.on_chunk;
         auto orig_stop = runtime_.sp.should_stop;
+        static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
+        static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
+        static const bool rt_on = round_trace || round_trace_all;   // rtrace: the read's place goes to card 0's rounds with either flag on
         runtime_.sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+            if (rt_on) {   // this thread runs sp.run: tell card 0's rounds where the read has got to
+                runtime_.ov_read_pos.store(p0 + T, std::memory_order_relaxed);
+                runtime_.ov_read_chunk.store(runtime_.sp.chunk(), std::memory_order_relaxed);
+            }
             bool r = false;
             std::unique_lock<std::mutex> lk(mail.mu);
             mail.job = [&] {
@@ -66,7 +73,12 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             return r;
         };
         runtime_.sp.should_stop = [&] { return abort_read.load() || (orig_stop && orig_stop()); };
+        if (rt_on) {   // rtrace: fresh place for this read (off: nothing written)
+            runtime_.ov_read_pos.store(-1, std::memory_order_relaxed);
+            runtime_.ov_read_chunk.store(0, std::memory_order_relaxed);
+        }
         runtime_.ov_active = true;
+        runtime_.ov_ckpts_skipped = 0;   // this read counts its own skips (the on_chunk lambda, conversation.cpp)
         std::thread th([&] {
             const basalt::core::OnDevice on(0);
             ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, terr);
@@ -134,6 +146,10 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                              "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",
                      (long long) ov_wins, ov_wins ? ov_win_ms / (double) ov_wins : 0.0, ov_win_max,
                      (long long) ov_jobs, ov_jobs ? ov_job_ms / (double) ov_jobs : 0.0, ov_job_max);
+        if (runtime_.ov_ckpts_skipped > 0)   // (the mid-read checkpoints the on_chunk lambda left out)
+            basalt::log::info("basalt batch", "prompt read beside decoding slots: %d mid-read checkpoints skipped%s "
+                                 "(--exp beside_checkpoints=1 keeps them)", runtime_.ov_ckpts_skipped,
+                             runtime_.ov_post_done && !part_checkpoint(b0) ? ", one taken at the read's end" : "");
         runtime_.sp.on_chunk = std::move(orig_chunk);
         runtime_.sp.should_stop = std::move(orig_stop);
         if (yield_q >= 0 && !fatal) {   // the read stopped at a chunk boundary to give way (BYIELD)
