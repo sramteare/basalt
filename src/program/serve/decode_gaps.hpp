@@ -206,7 +206,7 @@ public:
     /// The XGAP state line: the counters, the latest over-bar gaps and the last gap of every slot that had one.
     std::string xgap_line(GapClock::time_point now, GapClock::time_point start) const {
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
-        char buf[64];
+        char buf[128];
         std::string s = "XGAP v=1 enabled=";
         s += enabled_ ? "1" : "0";
         std::snprintf(buf, sizeof buf, " bar_ms=%g now_ms=%lld start_ms=%lld", bar_ms_,
