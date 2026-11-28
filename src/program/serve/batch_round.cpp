@@ -6,6 +6,7 @@
 #include "state.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/trace.hpp"
 #include "basalt/protocol.hpp"
 
 #include <iterator>
@@ -214,14 +215,20 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the end, end_slot timed apart
     if (rt_on) {   // rtrace: bt_out = line ready → emit done; emit = the stdout lock + fwrite + fflush
         const Clock::time_point te0 = Clock::now();
-        basalt::protocol::emit_text(w.line + "\n");
+        {
+            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit);
+            basalt::protocol::emit_text(w.line + "\n");
+        }
         const Clock::time_point te1 = Clock::now();
         const double emit_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
         const double bt_ms = std::chrono::duration<double, std::milli>(te1 - w.line_t0).count();
         if (emit_ms > rt_emit_max) rt_emit_max = emit_ms;
         if (bt_ms > rt_bt_out_max) rt_bt_out_max = bt_ms;
     } else {
-        basalt::protocol::emit_text(w.line + "\n");
+        {
+            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit);
+            basalt::protocol::emit_text(w.line + "\n");
+        }
     }
     basalt::core::progress_beat();
     if (w.drafting) {
@@ -325,7 +332,11 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin(slot_card(b));
             const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the solo window
-            const basalt::model::Result r = slot_session(b).decode_window(w.d);
+            basalt::model::Result r;
+            {
+                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
+                r = slot_session(b).decode_window(w.d);
+            }
             if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
             if (!r.ok()) return failed(r.message);
             if (!slot_window_finish(b, w)) return false;
@@ -381,10 +392,12 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
         const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the group's decode
         if (group.size() == 1) {
+            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
             if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
         } else {
             std::vector<basalt::model::DecodeRequest> rq;
             for (const size_t i : group) rq.push_back(wins[i].d);
+            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
             if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
         }
         if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
