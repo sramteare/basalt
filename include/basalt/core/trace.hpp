@@ -1,13 +1,16 @@
 // include/basalt/core/trace.hpp - NVTX ranges and marks in the "basalt" domain for profiling tools.
 // A Scope opens a range around a span of host code, mark drops a point event.  Everything is built only when
 // BASALT_NVTX is on, which then requires <nvtx3/nvToolsExt.h> (a missing header is a build error); otherwise
-// every call below compiles to nothing, except a Scope given an out_ms, which still reads the clock.  Hot-path rules: no strings, allocation, locks, syscalls or formatting per call (the one-time
+// every call below compiles to nothing, except a Scope given an out_ms or a Scope/mark with the trace rings on,
+// which still reads the clock.  Hot-path rules: no strings, allocation, locks, syscalls or formatting per call (the one-time
 // domain creation and string/category registration happen inside a function-local static).  Never open a Scope
 // inside a CUDA graph capture.
 #pragma once
 
 #include <chrono>
 #include <cstdint>
+
+#include "basalt/core/trace_ring.hpp"
 
 #if defined(BASALT_NVTX) && BASALT_NVTX
 #include <nvtx3/nvToolsExt.h>
@@ -72,14 +75,12 @@ inline nvtxEventAttributes_t attrs(Site s, int64_t payload) {
 
 class Scope {
 public:
-    explicit Scope(Site s, double* out_ms = nullptr, int64_t payload = 0) : out_ms(out_ms) {
-        if (out_ms != nullptr) t0 = Clock::now();
+    explicit Scope(Site s, double* out_ms = nullptr, int64_t payload = 0, int32_t slot = -1)
+        : site(s), out_ms(out_ms), payload(payload), slot(slot) {
+        if (out_ms != nullptr || ring_on.load(std::memory_order_relaxed)) t0 = Clock::now();
 #if BASALT_TRACE_NVTX
         const nvtxEventAttributes_t a = attrs(s, payload);
         nvtxDomainRangePushEx(domain(), &a);
-#else
-        (void) s;
-        (void) payload;
 #endif
     }
     Scope(const Scope&) = delete;
@@ -88,24 +89,35 @@ public:
 #if BASALT_TRACE_NVTX
         nvtxDomainRangePop(domain());
 #endif
-        if (out_ms != nullptr) *out_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const bool on = ring_on.load(std::memory_order_relaxed);
+        if (out_ms == nullptr && !on) return;
+        const Clock::time_point t1 = Clock::now();   // the one clock read, used for out_ms and the event alike
+        if (out_ms != nullptr) *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (on) push_event(0, ns_of(t0), ns_of(t1), (uint8_t) site, payload, slot);
     }
-    /// The moment the Scope opened; valid only when it was given an out_ms (the clock is read only then).
+    /// The moment the Scope opened; valid only when the clock was read (an out_ms given, or the rings on).
     Clock::time_point start() const { return t0; }
 
 private:
+    static uint64_t ns_of(Clock::time_point tp) {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+    }
     Clock::time_point t0;
+    Site site;
     double* out_ms;
+    int64_t payload;
+    int32_t slot;
 };
 
-inline void mark(Site s, int64_t payload = 0) {
+inline void mark(Site s, int64_t payload = 0, int32_t slot = -1) {
 #if BASALT_TRACE_NVTX
     const nvtxEventAttributes_t a = attrs(s, payload);
     nvtxDomainMarkEx(domain(), &a);
-#else
-    (void) s;
-    (void) payload;
 #endif
+    if (ring_on.load(std::memory_order_relaxed)) {
+        const uint64_t t = now_ns();
+        push_event(1, t, t, (uint8_t) s, payload, slot);
+    }
 }
 
 }  // namespace basalt::core::trace
