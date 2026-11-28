@@ -79,6 +79,53 @@ void pick_causes() {
     CHECK(pick_cause(t) == GapCause::window_gpu);
 }
 
+void batch_rounds() {
+    GapWarnings h;   // off, bar 50: three slots share every 75 ms round, 25 ms of it each slot's own window
+    for (int round = 0; round < 3; ++round)
+        for (int slot = 0; slot < 3; ++slot) {
+            WindowRecord r;
+            r.slot = slot;
+            r.site = "batch_window";
+            r.emitted = tp(100 * (round * 3 + slot));
+            r.gap_ms = 75;
+            r.window_ms = 25;
+            r.round_ms = 50;
+            r.emit_ms = 0.9;   // every slot's token line written since the slot's previous emit
+            CHECK(h.on_window(r));
+            CHECK(pick_cause(r) == GapCause::window_gpu);   // the round's other work is GPU time too: the whole gap
+        }
+    CHECK(h.counts(GapCause::window_gpu) == 9);
+    CHECK(h.counts(GapCause::other) == 0);
+    WindowRecord s;   // the same record without the round's work: the remainder is `other` again
+    s.gap_ms = 75;
+    s.window_ms = 25;
+    s.round_ms = 0;
+    s.emit_ms = 0.9;
+    CHECK(pick_cause(s) == GapCause::other);
+    WindowRecord c;   // chains that overlap count more offload than the window's wall time: credited up to window_ms only
+    c.have_parts = true;
+    c.gap_ms = 50;
+    c.window_ms = 25;
+    c.parts.cpu_offload_ms = 40;
+    CHECK(pick_cause(c) == GapCause::cpu_offload);   // 25 credited (the 25 remainder ties, the earlier name wins), not window_gpu
+    c.gap_ms = 55;
+    c.command_ms = 30;                               // between the credited 25 and the counted 40
+    CHECK(pick_cause(c) == GapCause::command);       // ... so the 40 never carries a gap on its own
+    GapWarnings w;
+    w.configure(true);
+    WindowRecord v;   // a batch round's warning line carries the round's work
+    v.slot = 2;
+    v.site = "batch_window";
+    v.emitted = tp(0);
+    v.gap_ms = 75;
+    v.window_ms = 25;
+    v.round_ms = 50;
+    v.emit_ms = 0.9;
+    CHECK(w.on_window(v));
+    const std::vector<std::string> l = w.take_lines();
+    CHECK(l.size() == 1 && !l.empty() && l[0].find("round_ms=50.0") != std::string::npos);
+}
+
 void counted_or_not() {
     GapWarnings h;   // off by default, bar 50
     WindowRecord x = rec(0, 100, tp(0));
@@ -111,7 +158,7 @@ void lines_and_limits() {
     CHECK(l.size() == 1);
     CHECK(l.empty() ||
           l[0] == "basalt gap: warning: slot=0 cause=window_gpu gap_ms=200.0 bar_ms=50 site=decode_window "
-                  "window_ms=120.0 emit_ms=10.0 kv_ms=0.0 idle_ms=0.0 command_ms=0.0 gpu_wait_ms=85.0 "
+                  "window_ms=120.0 round_ms=0.0 emit_ms=10.0 kv_ms=0.0 idle_ms=0.0 command_ms=0.0 gpu_wait_ms=85.0 "
                   "cpu_offload_ms=30.0 t=1000 suppressed=0\n");
     WindowRecord s = rec(0, 100, tp(1500));
     s.window_ms = 100;   // cause window_gpu again: the same (slot, cause) pair as the line above
@@ -261,6 +308,7 @@ void due_rule() {
 
 int main() {
     pick_causes();
+    batch_rounds();
     counted_or_not();
     lines_and_limits();
     all_and_cap();

@@ -3,7 +3,7 @@
 // slot and calls on_window; the cause picker, the counters, the line limiter and the XGAP text live here.  The
 // gap warning lines wait in a queue the command thread drains with take_lines().
 //
-//   slot=... cause=... gap_ms=... bar_ms=... site=... window_ms=... ... t=... suppressed=...
+//   slot=... cause=... gap_ms=... bar_ms=... site=... window_ms=... round_ms=... ... t=... suppressed=...
 //       a warning line per over-bar gap: at most one per (slot, cause) per second (unless `all`) and at most
 //       kProcessCap for the process; after the cap one "gap warnings capped" line and nothing more.  A `kv` gap is
 //       counted but never makes a line (making KV room is normal work).
@@ -14,6 +14,7 @@
 //       bar too
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -55,7 +56,8 @@ struct WindowRecord {
     GapClock::time_point emitted{};   ///< when its token line was written (end of the emit)
     double gap_ms = -1;                ///< since the slot's previous emit; < 0: no previous emit (no gap to judge)
     double window_ms = 0;              ///< wall time of the model's decode_window/run_window call
-    double emit_ms = 0;                ///< the token line's write itself (the emit Scope)
+    double round_ms = 0;               ///< batch: the round's other decode work within the gap (other slots' and groups' windows, decode_kept, drafts); solo 0
+    double emit_ms = 0;                ///< the token line writes within the gap (batch: every slot's)
     double kv_ms = 0;                  ///< making KV room before the window
     double idle_ms = 0;                ///< command thread waiting for input/napping within the gap
     double command_ms = 0;             ///< command thread busy between windows within the gap (not idle)
@@ -79,12 +81,13 @@ inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now
     return p;
 }
 
-/// The cause: the largest of window_gpu (window_ms minus parts.cpu_offload_ms when have_parts), cpu_offload
-/// (parts.cpu_offload_ms), kv, emit, idle, command, and other = gap_ms minus the sum of all of those (when > 0).
-/// Ties go to the earlier name in the enum order.
+/// The cause: the largest of window_gpu (window_ms + round_ms minus parts.cpu_offload_ms when have_parts: a batch
+/// round's other decode work is GPU time too), cpu_offload (parts.cpu_offload_ms clamped to [0, window_ms]: a model
+/// whose chains overlap can count more offload than the window's wall time), kv, emit, idle, command, and other =
+/// gap_ms minus the sum of all of those (when > 0).  Ties go to the earlier name in the enum order.
 inline GapCause pick_cause(const WindowRecord& r) {
-    const double win = r.have_parts ? r.window_ms - r.parts.cpu_offload_ms : r.window_ms;
-    const double off = r.have_parts ? r.parts.cpu_offload_ms : 0;
+    const double off = r.have_parts ? std::min(r.window_ms, std::max(0.0, r.parts.cpu_offload_ms)) : 0;
+    const double win = r.window_ms + r.round_ms - off;
     const double v[7] = {win, off, r.kv_ms, r.emit_ms, r.idle_ms, r.command_ms,
                          r.gap_ms - (win + off + r.kv_ms + r.emit_ms + r.idle_ms + r.command_ms)};
     int best = 0;
@@ -291,17 +294,17 @@ private:
             const char* site = r.site ? r.site : "";
             line = r.have_parts
                        ? basalt::log::render(basalt::log::Level::warning, "basalt gap",
-                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%.0f site=%s window_ms=%.1f "
+                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%.0f site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f gpu_wait_ms=%.1f "
                                              "cpu_offload_ms=%.1f t=%lld suppressed=%lld",
-                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms,
+                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.parts.gpu_wait_ms,
                                              r.parts.cpu_offload_ms, (long long) now, (long long) sup)
                        : basalt::log::render(basalt::log::Level::warning, "basalt gap",
-                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%.0f site=%s window_ms=%.1f "
+                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%.0f site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f t=%lld "
                                              "suppressed=%lld",
-                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms,
+                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, (long long) now,
                                              (long long) sup);
         }
