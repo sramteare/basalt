@@ -334,7 +334,7 @@ function slotRows(rows, series, all = rows) {
     const a = series[s.id], st = busyStats(a), api = API[s.api] || s.api || "", acc = accept(s), hit = prefixHit(s);
     const pre = s.state === "prefill", run = s.is_processing;
     const rate = !run ? "-" : pre ? (num(s.prefill_done) && s.prompt_tokens ? `${Math.min(100, Math.round(s.prefill_done / s.prompt_tokens * 100))}%` : "…") : fmt(s.tok_s);
-    h += `<div class="rw${run ? "" : " idle"}"><span class="p nm" style="grid-column:1" title="Slot ${s.id + 1} · ${slotWord(s)}">Slot ${s.id + 1}${dense ? `<span class="u"> · </span><span class="${run ? "api hot" : "api"}">${esc(api)}</span>` : ""}</span>`
+    h += `<div class="rw${run ? "" : " idle"}"><span class="p nm" style="grid-column:1" title="Slot ${s.id + 1} · ${slotWord(s)}">Slot ${s.id + 1}${dense ? `<span class="u"> · </span><span class="${run ? "api hot" : "api"}">${esc(api)}</span>` : ""}${num(s.card) ? `<span class="u"> · </span><span class="dim">GPU ${s.card}</span>` : ""}</span>`
       + `<span class="p rate e" style="grid-column:2">${rate}</span>${spark(a, max)}`
       + `<span class="p e" style="grid-column:4">${run ? `${fmt(s.generated)}${num(s.max_tokens) ? `<span class="u">/${lim(s.max_tokens)}</span>${bar(s.generated / s.max_tokens)}` : ""}` : "-"}</span>`
       + `<span class="p e cx" style="grid-column:5">${kt(s.ctx_used || 0)}<span class="u">/${kt(s.n_ctx || 0)}</span>${bar(s.n_ctx ? s.ctx_used / s.n_ctx : 0)}</span>`
@@ -429,7 +429,7 @@ function slotStrip(s, series, max) {
 function slotCard(s, series, reqs, max, size, want) {
   const run = s.is_processing, X = slotSections(s, series, reqs, size), gap = "<section></section>";
   // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
-  const head = `<header title="Slot ${s.id + 1} · ${slotWord(s)}"><b>Slot ${s.id + 1}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
+  const head = `<header title="Slot ${s.id + 1} · ${slotWord(s)}"><b>Slot ${s.id + 1}</b>${num(s.card) ? `<span class="sep">·</span><span class="dim">GPU ${s.card}</span>` : ""}<span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
     + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
   // a section another slot shows and this one lacks keeps its column, empty, so the cards line up
   const body = X.request + X.context + (want.draft ? X.drafting || gap : "") + (want.hit ? X.experts || gap : "") + (size === "full" ? X.history : "");

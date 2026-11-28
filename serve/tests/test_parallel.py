@@ -42,7 +42,9 @@ MULTI = int(args[args.index("--multi") + 1]) if "--multi" in args else 3
 nopp = "--nopp" in args               # no PP lines while a prompt is read: a read beside the windows reports none
 STEP = 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
-CH = 4096 if s0 else 32
+pool = "--slotcards" in args         # pool mode: INFO slot_cards=<list>; a lone request never goes solo
+slotcards = args[args.index("--slotcards") + 1] if pool else None
+CH = 4096 if (s0 or pool) else 32
 sstore = {}                           # slot -> the stream its storage holds (s0 only)
 pms = "--pms" in args                 # a run that extends an earlier prompt re-reads next to nothing (0.4 ms), else 500 ms
 seen = []                             # prompts (as id lists) of earlier runs
@@ -95,7 +97,8 @@ def reader():
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.0.1" + (" text_prompt=1" if fit >= 2 else "") + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
-      (" solo_any_slot=1" if s0 and "--soloany" in args else ""), flush=True)
+      (" solo_any_slot=1" if s0 and "--soloany" in args else "") +
+      (f" slot_cards={slotcards}" if slotcards else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
 LONG = list(b"LONGREPLY")
 def reply(ids):            # the rest of the reply after what the prompt already ends with (a request continued)
@@ -162,6 +165,8 @@ while True:
         continue                              # the console's figures: this stub sends none
     if line.startswith("BSTOP "):
         b = int(line.split()[1])
+        if log and pool:
+            log.write(f"BSTOP {b}\n"); log.flush()
         if b in active:
             active[b][1] = 0
             stopped.add(b)
@@ -185,8 +190,7 @@ while True:
         if f[-1].startswith("#"):                 # a held prompt, then the ids this run adds after it
             hh, _, more = f[-1][1:].partition("+")
             ids = [str(x) for x in prompts[int(hh)]] + [x for x in more.split(",") if x]
-        if slot is not None:
-            held_slot.pop(slot, None)             # the run overwrites what the slot held
+        was_held = held_slot.pop(slot, []) if slot is not None else []   # the run overwrites what the slot held
         lp = next((int(x[9:]) for x in f if x.startswith("logprobs=")), None)
         lp_top[None] = lp
         if bslot is not None:
@@ -201,13 +205,15 @@ while True:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         toks = reply(ids)
         reused = min(max([lcp([int(x) for x in ids], h) for h in held], default=0), len(ids) - 1) if keep else 0
+        if pool and slot is not None:     # the slot's own idle conversation is the cache the engine matches
+            reused = max(reused, min(lcp([int(x) for x in ids], was_held), len(ids) - 1))
         if s0:
             src = [sstore.get(slot, [])] if slot is not None else list(sstore.values())
             reused = min(max([lcp([int(x) for x in ids], h) for h in src], default=0), len(ids) - 1)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given = None
-        for q in range(CH * (reused // CH + 1) if s0 else CH, len(ids) - 1, CH):
+        for q in range(CH * (reused // CH + 1) if (s0 or pool) else CH, len(ids) - 1, CH):
             time.sleep(STEP / 2)
             if not nopp:
                 print(f"PP {q} {len(ids)} 1 1", flush=True)
@@ -321,7 +327,7 @@ class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False):
+              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, slotcards=None):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -340,6 +346,7 @@ class ParallelService(unittest.TestCase):
         extra += ["--soloany"] if solo_any else []
         extra += ["--pms"] if pms else []
         extra += ["--windows"] if windows else []
+        extra += ["--slotcards", str(slotcards)] if slotcards else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
@@ -870,6 +877,40 @@ class ParallelService(unittest.TestCase):
         sizes["b"] = u["prompt_tokens"]
         kinds = {x.split()[0] for x in self.log.read_text().splitlines() if not x.startswith("YIELD")}
         self.assertEqual(kinds, {"BGEN"})        # a lone request is a batch of one: no solo run copies into slot 0
+
+    def test_a_pool_engine_runs_a_lone_request_as_a_batch_of_one_in_its_slot(self):
+        """Pool mode (slot cards on two GPUs): alternating lone requests never touch the solo path (it runs on
+        card 0, so a move would copy a card 1 conversation there and back); each conversation keeps its slot."""
+        self.start(4, reuse=True, slot_cache=True, slotcards="0,0,1,1", ready=200000)
+        a = [{"role": "user", "content": "conversation A " + "a" * 70000}, {"role": "assistant", "content": "ok, done."}]
+        b = [{"role": "user", "content": "conversation B " + "b" * 60000}, {"role": "assistant", "content": "ok, done."}]
+        sizes = {"a": self.convo(a, "first")["prompt_tokens"], "b": self.convo(b, "first")["prompt_tokens"]}
+        for turn in range(4):                    # every request alone: they alternate
+            for name, msgs in (("a", a), ("b", b)):
+                u = self.convo(msgs, f"turn {turn} " + name * 300)
+                self.assertTrue(self.kept(u, sizes[name]), (name, turn, u, sizes[name]))
+                sizes[name] = u["prompt_tokens"]
+        u = self.convo(b, "back")                # and the other one is still where it was
+        self.assertTrue(self.kept(u, sizes["b"]), (u, sizes["b"]))
+        reqs = [x.split() for x in self.log.read_text().splitlines() if not x.startswith("YIELD")]
+        self.assertEqual({r[0] for r in reqs if r[0] != "BSTOP"}, {"BGEN"}, reqs)   # never GEN, GENI or SGEN
+        self.assertEqual(len({r[1] for r in reqs}), 2, reqs)        # one slot each, not moved around
+
+    def test_a_request_left_alone_in_a_pool_slot_is_not_sent_back_to_the_solo_path(self):
+        """Pool mode: when the other request ends, the one left alone in its slot is not BSTOPped to run solo on
+        card 0; it finishes its reply in the slot."""
+        self.start(4, slot_cache=True, slotcards="0,0,1,1")
+        res = {}
+        long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
+        long.start()
+        time.sleep(0.05)
+        short = self.chat("short", max_tokens=200)
+        long.join(30)
+        self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
+        self.assertEqual({k for k in kinds if k != "BSTOP"}, {"BGEN"}, kinds)   # no GEN/GENI once left alone
+        # (a BSTOP per finished run is the normal slot release at BDONE, not the "alone: continue solo" one)
 
     def test_a_lone_request_runs_solo_in_the_slot_holding_its_conversation_when_the_engine_can(self):
         self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True, ready=200000)

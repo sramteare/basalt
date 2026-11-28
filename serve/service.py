@@ -921,6 +921,8 @@ class Service:
                    **cons}
             if view:
                 row["ctx_used"] = view[i]["held"]
+                if "card" in view[i]:          # which card this slot is on, when the engine says (pool mode)
+                    row["card"] = view[i]["card"]
             if i in by_slot:
                 st, rate = by_slot[i]
                 prompt, gen = int(st.get("prompt_tokens") or 0), int(st.get("generated") or 0)

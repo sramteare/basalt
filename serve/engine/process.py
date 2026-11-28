@@ -104,6 +104,24 @@ def info_facts(line: str) -> dict:
     return facts
 
 
+def slot_cards_of(value, batch: int) -> list[int]:
+    """The GPU card of each batch slot from the engine's `slot_cards` INFO fact: absent (None) puts every slot on
+    card 0 (one card, today's behaviour).  Otherwise a comma-separated list of non-negative card numbers, exactly one
+    per slot (an int is a single slot); a wrong count or any non-number names the key, the value and the reason."""
+    if value is None:
+        return [0] * batch
+    shown = str(value)
+    parts = shown.split(",")
+    if len(parts) != batch:
+        raise ValueError(f"INFO slot_cards={shown} names {len(parts)} cards for {batch} batch slots")
+    cards = []
+    for part in parts:
+        if not (part.isascii() and part.isdigit()):
+            raise ValueError(f'INFO slot_cards={shown}: "{part}" is not a card number')
+        cards.append(int(part))
+    return cards
+
+
 AUTO_FLAGS = "auto flags: "
 # the console's names: short ones, and `resident` is only the experts held in RAM, not the model
 AUTO_NAMES = {"peer-exclusive": "peer-excl", "pool-workers": "pool", "resident": "ram-experts"}
@@ -444,6 +462,28 @@ class ProcessEngine:
         self.slot_owner: dict[int, str] = {}
         # the request thread that last took each slot: the slot table shows a running request on its own slot
         self.slot_thread: list[int | None] = [None] * self.batch
+        # which card each slot runs on (the engine's `INFO slot_cards=`): a new session goes to the less busy card
+        try:
+            self.slot_card = slot_cards_of(self.info.get("slot_cards"), self.batch)
+        except ValueError as e:                           # a bad card list: refuse the start, the slots are not pool-safe
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self.ended = True                             # the start is refused: this half-started process is not alive
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr,
+                           self.log if self.log not in (None, subprocess.DEVNULL) else None):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+            self.log = None
+            raise EngineStartError(str(e), log)
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
@@ -1209,13 +1249,19 @@ class ProcessEngine:
             self.slot_cv.notify_all()
         return True
 
+    def _pool_mode(self) -> bool:
+        """The slots span more than one GPU card (INFO slot_cards): the solo session lives on card 0, so moving a
+        request between solo and a batch slot copies its conversation across cards."""
+        cards = getattr(self, "slot_card", None)
+        return bool(cards) and len(set(cards)) >= 2
+
     SOLO_AGAIN_MAX = 2      # times a request alone in a slot returns to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1)."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or
+                not (self.info or {}).get("slot_cache") or self._pool_mode() or
                 ((self.info or {}).get("slot0_solo") and not (self.info or {}).get("solo_any_slot"))):
             return False
         with self.slot_cv:
@@ -1312,9 +1358,11 @@ class ProcessEngine:
                     # With slot 0 as the solo session, a solo run on another slot's state is only possible when the
                     # engine runs it there (solo_any_slot); else every conversation stays in its own slot (a solo run
                     # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
-                    # batch of one.
+                    # batch of one.  In pool mode the solo session lives on card 0: a move through it copies a
+                    # conversation running on another card there and back, so a lone request is a batch of one too.
                     any_slot = bool(self.info.get("solo_any_slot"))
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo"))
+                    alone = (not any(self.slot_busy) and self.waiting == 0 and not self._pool_mode() and
+                             (any_slot or not self.info.get("slot0_solo")))
                     if alone and left > 1 and any_slot:
                         solo_slot = self.pick_slot(meets(), size(), session)   # the slot holding the longest start, else a free one
                         if solo_slot is None:
@@ -1696,19 +1744,26 @@ class ProcessEngine:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
-        slot (the longest held prefix, else an empty one, then the least recently used), then the session's other
-        own slot, and only then another session's: that owner lost its conversation.  None when none is free.
-        Read-only: `claim_slot` records the choice."""
+        slot (the longest held prefix, else an empty one, then the less busy GPU card and the least recently used),
+        then the session's other own slot, and only then another session's: that owner lost its conversation.  None
+        when none is free.  Read-only: `claim_slot` records the choice."""
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
+        cards = getattr(self, "slot_card", None) or [0] * len(self.slot_order)   # one card when the engine says none
 
         def held_prefix(b):
             return meet[b] if 0 < meet[b] < size else 0
 
+        def card_busy(b):
+            card = cards[b]
+            return sum(1 for x in self.slot_order if cards[x] == card and self.slot_busy[x])
+
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
-            return top if held_prefix(top) > 0 else min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
+            if held_prefix(top) > 0:
+                return top
+            return min(pool, key=lambda b: (card_busy(b), self.slot_held[b] > 0, self.slot_used[b]))
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:
@@ -1730,12 +1785,13 @@ class ProcessEngine:
 
     def slot_view(self) -> list[dict]:
         """Per batch slot: the thread whose request runs in it (None when idle) and the tokens it holds for the
-        next turn."""
+        next turn; the GPU card too when the slots span more than one."""
         if not self.batch:
             return []
+        cards = len(set(self.slot_card)) >= 2
         with self.slot_cv:
-            return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
-                    for b in range(self.batch)]
+            return [{**{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]},
+                     **({"card": self.slot_card[b]} if cards else {})} for b in range(self.batch)]
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
