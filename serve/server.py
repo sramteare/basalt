@@ -286,8 +286,12 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
+        # --debug turns the engine's decode-gap warnings on, unless the model's own args already carry one
+        margs = engine_args(cfg)
+        gwarn_words = ["--gap-warnings"] if a.debug and known is not None and "--gap-warnings" in known and \
+            not any(w == "--gap-warnings" or w.startswith("--gap-warnings=") for w in margs) else []
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], engine_args(cfg) + gwords, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)

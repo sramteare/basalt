@@ -239,6 +239,24 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_conversation_parking_refused_total", "counter",
                   "Conversation-cache parkings refused by RAM admission since the engine started.", ml, int(refused))
 
+        gaps = m.get("gaps")
+        if isinstance(gaps, dict):
+            for cause, count in (gaps.get("counts") or {}).items():
+                b.add("basalt_decode_gaps_over_bar_total", "counter",
+                      "Decode gaps over the bar by cause since the engine started.", ml + [("cause", str(cause))],
+                      int(count))
+            for slot, gap in (gaps.get("slots") or {}).items():
+                b.add("basalt_decode_gap_last_ms", "gauge", "The slot's last decode gap in milliseconds.",
+                      ml + [("slot", str(slot))], float(gap))
+            b.add("basalt_decode_gap_max_ms", "gauge",
+                  "The largest decode gap over the bar since the engine started, in milliseconds.",
+                  ml, float(gaps.get("gap_max_ms") or 0.0))
+            b.add("basalt_engine_decode_busy_seconds_total", "counter",
+                  "Total time the engine spent decoding tokens in seconds.",
+                  ml, float(gaps.get("decode_busy_s") or 0.0))
+            b.add("basalt_engine_decode_tokens_total", "counter", "Total tokens the engine decoded.",
+                  ml, int(gaps.get("decode_tokens") or 0))
+
         # ---- Host / GPU hardware metrics (emitted once per scrape) ----
         if not hw_emitted:
             hw = m.get("hardware") or {}
