@@ -1,4 +1,5 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
@@ -373,7 +374,12 @@ int Runtime::announce() {
     // forever.  Before it does, it reports what every part was doing (stall_report), so one occurrence says where
     // the wait is.
     {
-        const int limit = 60;   // one step (a prompt layer, a verify window) takes seconds
+        const double limit_s = basalt::core::exp_flag("stall_limit_s", 60);   // --exp stall_limit_s=SECONDS, 0 off; one step (a prompt layer, a verify window) takes seconds
+        const int limit = limit_s < 0 ? 0 : (int) limit_s;
+        if (limit != 60) {   // say what changed; the default is today's silent 60
+            if (limit > 0) basalt::log::info("basalt serve", "stall watchdog: %d s (--exp stall_limit_s)", limit);
+            else basalt::log::info("basalt serve", "stall watchdog: off (--exp stall_limit_s=0)");
+        }
         if (limit > 0)
             std::thread([limit] {
                 basalt::core::Progress& p = basalt::core::progress();
