@@ -511,6 +511,8 @@ bool QfnRuntime::window_parts(basalt::core::WindowParts& p) const {
         seen[n_seen++] = v;
         p.gpu_wait_ms += v->ms_wait;
         p.cpu_offload_ms += v->ms_pool;
+        p.host_ms += v->ms_host;
+        p.launch_ms += v->ms_launch;
         return true;
     };
     for (const basalt::core::Verifier* v = &ver; v != nullptr && add(v); v = v->next_stage()) {}

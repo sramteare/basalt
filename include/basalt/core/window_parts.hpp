@@ -12,6 +12,8 @@ namespace basalt::core {
 struct WindowParts {
     double gpu_wait_ms = 0;     ///< host waiting for the GPU (the GPU is running)
     double cpu_offload_ms = 0;  ///< host computing offloaded work (CPU experts)
+    double host_ms = 0;         ///< host work between GPU steps (the GPU idles)
+    double launch_ms = 0;       ///< host time launching graphs/kernels
 };
 
 }  // namespace basalt::core

@@ -4,9 +4,9 @@
 // gap warning lines wait in a queue the command thread drains with take_lines().
 //
 //   slot=... cause=... gap_ms=... bar_ms=... site=... window_ms=... round_ms=... ... t=... suppressed=...
-//       a warning line per over-bar gap: at most one per (slot, cause) per second (unless `all`) and at most
-//       kProcessCap for the process; after the cap one "gap warnings capped" line and nothing more.  A `kv` gap is
-//       counted but never makes a line (making KV room is normal work).
+//       a warning line per over-bar gap: at most one per (slot, cause) per second (unless `all`) and at most 1000
+//       lines per hour, then one "gap warnings capped for this hour" line; at the next hour one line with how many
+//       were dropped.  A `kv` gap is counted but never makes a line (making KV room is normal work).
 //   XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
 //       decode_tokens=... last=... slots=...
 //       the state line, at most once a second and only when a window was judged since the last line (xgap_due,
@@ -71,6 +71,8 @@ inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now
     basalt::core::WindowParts p;
     p.gpu_wait_ms = d(now.gpu_wait_ms, before.gpu_wait_ms);
     p.cpu_offload_ms = d(now.cpu_offload_ms, before.cpu_offload_ms);
+    p.host_ms = d(now.host_ms, before.host_ms);
+    p.launch_ms = d(now.launch_ms, before.launch_ms);
     return p;
 }
 
@@ -90,12 +92,14 @@ inline GapCause pick_cause(const WindowRecord& r) {
     return (GapCause) best;
 }
 
-/// The gap warning lines of the decode gaps that went over the bar, their counters and their limiter.  One per engine,
-/// used from the command thread only (its callers: end_slot, the request finish and the stats tick).
+/// The gap warning lines of the decode gaps that went over the bar, their counters and their limiter: at most 1000
+/// lines per hour, then one capped line; at the next hour one line with how many were dropped.  One per engine, used
+/// from the command thread only (its callers: end_slot, the request finish and the stats tick).
 class GapWarnings {
 public:
     static constexpr int kMaxSlots = 64;       ///< the fixed per-slot tables' size; slots outside it are ignored
-    static constexpr int kProcessCap = 1000;   ///< gap warning lines for the whole process, then one "gap warnings capped"
+    static constexpr int kHourCap = 1000;      ///< gap warning lines per hour, then one "gap warnings capped for this hour"
+    static constexpr int64_t kHourMs = 3600000;  ///< the hour kHourCap counts over, on the records' own emitted clock
     static constexpr int64_t kRateMs = 1000;   ///< the per-(slot, cause) line limit
 
     GapWarnings() {
@@ -269,17 +273,29 @@ private:
     /// The limiter and the queue of one over-bar gap's line (never called for `kv`).  A line dropped by the
     /// per-(slot, cause) limit adds 1 to that pair's suppressed count; the next line for it says so and resets.
     void warn_line(const WindowRecord& r, GapCause cause) {
-        if (capped_) return;
-        const int c = (int) cause;
         const int64_t now = steady_ms(r.emitted);
+        if (budget_start_ms_ == kNoLine)
+            budget_start_ms_ = now;   // the first line opens the hour's budget window
+        else if (now - budget_start_ms_ >= kHourMs) {   // the hour turned: report what it suppressed, budget afresh
+            if (capped_)
+                pending_.push_back(basalt::log::render(basalt::log::Level::warning, "basalt gap",
+                                                       "gap warnings: %lld lines suppressed in the last hour",
+                                                       (long long) capped_dropped_));
+            lines_ = 0;
+            capped_ = false;
+            capped_dropped_ = 0;
+            budget_start_ms_ = now;
+        }
+        if (capped_) { ++capped_dropped_; return; }   // the hour's lines are spent: count it, no line
+        const int c = (int) cause;
         if (!all_ && last_line_ms_[r.slot][c] != kNoLine && now - last_line_ms_[r.slot][c] < kRateMs) {
             ++suppressed_[r.slot][c];
             return;
         }
         std::string line;
-        if (lines_ >= kProcessCap) {
+        if (lines_ >= kHourCap) {
             capped_ = true;
-            line = basalt::log::render(basalt::log::Level::warning, "basalt gap", "gap warnings capped");
+            line = basalt::log::render(basalt::log::Level::warning, "basalt gap", "gap warnings capped for this hour");
         } else {
             const int64_t sup = suppressed_[r.slot][c];
             suppressed_[r.slot][c] = 0;
@@ -290,10 +306,11 @@ private:
                        ? basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f gpu_wait_ms=%.1f "
-                                             "cpu_offload_ms=%.1f t=%lld suppressed=%lld",
+                                             "cpu_offload_ms=%.1f host_ms=%.1f launch_ms=%.1f t=%lld suppressed=%lld",
                                              r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.parts.gpu_wait_ms,
-                                             r.parts.cpu_offload_ms, (long long) now, (long long) sup)
+                                             r.parts.cpu_offload_ms, r.parts.host_ms, r.parts.launch_ms,
+                                             (long long) now, (long long) sup)
                        : basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f t=%lld "
@@ -314,8 +331,10 @@ private:
     RequestTally req_[kMaxSlots];              ///< the current request's tally per slot
     int64_t last_line_ms_[kMaxSlots][kCauses]; ///< when the pair last made a line
     int64_t suppressed_[kMaxSlots][kCauses];   ///< lines dropped for the pair since its last line
-    int64_t lines_ = 0;                        ///< gap warning lines made so far, against the process cap
-    bool capped_ = false;
+    int64_t lines_ = 0;                        ///< gap warning lines made in the current hour window, against the cap
+    bool capped_ = false;                      ///< the hour's cap is hit: its further lines count into capped_dropped_
+    int64_t budget_start_ms_ = kNoLine;        ///< the current hour window's start, on the records' own emitted clock
+    int64_t capped_dropped_ = 0;               ///< lines the cap dropped within the current window
     LastGap last_[kLastRing];
     int last_n_ = 0;
     int last_head_ = 0;

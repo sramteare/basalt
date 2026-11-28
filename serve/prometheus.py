@@ -252,9 +252,12 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                   "The largest decode gap over the bar since the engine started, in milliseconds.",
                   ml, float(gaps.get("gap_max_ms") or 0.0))
             b.add("basalt_engine_decode_busy_seconds_total", "counter",
-                  "Total time the engine spent decoding tokens in seconds.",
+                  "Engine time inside the model's decode calls, in seconds: the decode windows only (no prompt reads, "
+                  "no first window of a request, no waits or writes). With basalt_engine_decode_tokens_total it gives "
+                  "the decode rate of the windows.",
                   ml, float(gaps.get("decode_busy_s") or 0.0))
-            b.add("basalt_engine_decode_tokens_total", "counter", "Total tokens the engine decoded.",
+            b.add("basalt_engine_decode_tokens_total", "counter",
+                  "Tokens from the windows counted in basalt_engine_decode_busy_seconds_total.",
                   ml, int(gaps.get("decode_tokens") or 0))
 
         # ---- Host / GPU hardware metrics (emitted once per scrape) ----

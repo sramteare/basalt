@@ -304,6 +304,7 @@ void Runtime::end_slot(int b, const char* fin) {
                            std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                            (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
     sl.active = false;
+    sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = o.prompt_cache > 0;
     sl.idle_busy = busy_now();
     sl.guard.reset();

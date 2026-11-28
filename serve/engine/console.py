@@ -9,7 +9,9 @@
     XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
         decode_tokens=... last=... slots=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
-        gaps and the last gap of every slot, at most once a second
+        gaps and the last gap of every slot, at most once a second.
+        decode_busy_s and decode_tokens cover the decode windows only (not prompt reads, not a solo request's
+        first window): both count the very same windows.
 """
 from __future__ import annotations
 
@@ -57,9 +59,9 @@ def parse_xmap(line: str) -> tuple[int, list[int], list[int]] | None:
 
 
 def parse_xgap(line: str) -> dict | None:
-    """An XGAP line as its fields, the times still the engine's steady ms; None when it is not one, a field
-    does not parse or a counts name is unknown, repeated or missing.  A last= site is kept whole even when it
-    holds a ':'."""
+    """An XGAP line as its fields, the times still the engine's steady ms; None when it is not one, a field does
+    not parse or a known counts name is repeated or missing.  An unknown key or an unknown counts name is ignored:
+    a newer engine's addition.  A last= site is kept whole even when it holds a ':'."""
     f = line.split()
     if not f or f[0] != "XGAP":
         return None
@@ -75,10 +77,14 @@ def parse_xgap(line: str) -> dict | None:
         cp = {}
         for p in w["counts"].split(","):
             name, sep, value = p.partition(":")
-            if not sep or name not in GAP_COUNTS:
+            if not sep:
+                return None
+            if name not in GAP_COUNTS:            # an unknown cause: a newer engine's addition, ignored
+                continue
+            if name in cp:                        # a known cause repeated: reject the line
                 return None
             cp[name] = int(value)
-        if len(cp) != len(GAP_COUNTS):            # a repeated or a missing name: reject the line
+        if len(cp) != len(GAP_COUNTS):            # a known cause missing: reject the line
             return None
         last = [] if w["last"] == "-" else [
             {"slot": int(p[0]), "t_ms": int(p[1]), "gap_ms": float(p[2]), "cause": p[3], "site": p[4]}

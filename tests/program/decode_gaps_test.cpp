@@ -1,8 +1,8 @@
 // tests/program/decode_gaps_test.cpp - the decode-gap warnings (decode_gaps.hpp): the cause picker with every cause
 // the largest once and `other` as the remainder, the records that count nothing, the counters that run with gap warnings
-// off, the per-(slot, cause) line limit and its suppressed count, `all`, the process cap and its one "gap warnings
-// capped" line, the kv gaps that count but never speak, the request summaries, the parts difference over a
-// window, the exact XGAP text and its due rule.
+// off, the per-(slot, cause) line limit and its suppressed count, `all`, the 1000 lines an hour, their capped line
+// and the next hour's dropped count, the kv gaps that count but never speak, the request summaries, the parts
+// difference over a window, the exact XGAP text and its due rule.
 #include "decode_gaps.hpp"
 
 #include <chrono>
@@ -153,13 +153,15 @@ void lines_and_limits() {
     r.have_parts = true;
     r.parts.cpu_offload_ms = 30;
     r.parts.gpu_wait_ms = 85;   // window_gpu 90, other 70
+    r.parts.host_ms = 7;
+    r.parts.launch_ms = 3;
     CHECK(h.on_window(r));
     const std::vector<std::string> l = h.take_lines();
     CHECK(l.size() == 1);
     CHECK(l.empty() ||
           l[0] == "basalt gap: warning: slot=0 cause=window_gpu gap_ms=200.0 bar_ms=50 site=decode_window "
                   "window_ms=120.0 round_ms=0.0 emit_ms=10.0 kv_ms=0.0 idle_ms=0.0 command_ms=0.0 gpu_wait_ms=85.0 "
-                  "cpu_offload_ms=30.0 t=1000 suppressed=0\n");
+                  "cpu_offload_ms=30.0 host_ms=7.0 launch_ms=3.0 t=1000 suppressed=0\n");
     WindowRecord s = rec(0, 100, tp(1500));
     s.window_ms = 100;   // cause window_gpu again: the same (slot, cause) pair as the line above
     CHECK(h.on_window(s));
@@ -196,16 +198,25 @@ void all_and_cap() {
     CHECK(h.on_window(rec(0, 100, tp(10))));   // `all` lifts the per-slot limit
     CHECK(h.take_lines().size() == 2);
     int over = 2;
-    for (int i = 2; i < GapWarnings::kProcessCap; ++i)
+    for (int i = 2; i < GapWarnings::kHourCap; ++i)
         if (h.on_window(rec(i % GapWarnings::kMaxSlots, 100, tp(i)))) ++over;
-    CHECK(over == GapWarnings::kProcessCap);
-    CHECK(h.take_lines().size() == (size_t) GapWarnings::kProcessCap - 2);   // the cap is 1000 lines
-    CHECK(h.on_window(rec(0, 100, tp(5000))));
+    CHECK(over == GapWarnings::kHourCap);
+    CHECK(h.take_lines().size() == (size_t) GapWarnings::kHourCap - 2);   // the budget is 1000 lines an hour
+    CHECK(h.on_window(rec(0, 100, tp(5000))));   // still within the hour: one capped line, then silence
     const std::vector<std::string> l = h.take_lines();
-    CHECK(l.size() == 1 && !l.empty() && l[0] == "basalt gap: warning: gap warnings capped\n");
-    CHECK(h.on_window(rec(0, 100, tp(6000))));   // then nothing, ever
+    CHECK(l.size() == 1 && !l.empty() && l[0] == "basalt gap: warning: gap warnings capped for this hour\n");
+    CHECK(h.on_window(rec(0, 100, tp(6000))));   // dropped by the cap, counted for the hour's turn
     CHECK(h.take_lines().empty());
-    CHECK(h.counts(GapCause::other) == GapWarnings::kProcessCap + 2);   // but counting goes on
+    CHECK(h.counts(GapCause::other) == GapWarnings::kHourCap + 2);   // but counting goes on
+    CHECK(h.on_window(rec(0, 100, tp(GapWarnings::kHourMs))));   // the hour turns: first the dropped count, then its line
+    const std::vector<std::string> l2 = h.take_lines();
+    CHECK(l2.size() == 2);
+    CHECK(l2.size() == 2 && l2[0] == "basalt gap: warning: gap warnings: 1 lines suppressed in the last hour\n");
+    CHECK(l2.size() == 2 && l2[1].find("slot=0 ") != std::string::npos && l2[1].find("t=3600000 ") != std::string::npos);
+    CHECK(h.on_window(rec(0, 100, tp(2 * GapWarnings::kHourMs))));   // an hour that never hit the cap: no report
+    const std::vector<std::string> l3 = h.take_lines();
+    CHECK(l3.size() == 1 && !l3.empty() && l3[0].find("lines suppressed") == std::string::npos &&
+          l3[0].find("slot=0 ") != std::string::npos);
 }
 
 void request_summaries() {
@@ -236,13 +247,17 @@ void parts_difference() {
     basalt::core::WindowParts before{};
     before.gpu_wait_ms = 100;
     before.cpu_offload_ms = 40;
+    before.host_ms = 60;
+    before.launch_ms = 20;
     const basalt::core::WindowParts d1 = parts_diff(basalt::core::WindowParts{}, before);   // a smaller total: reset
-    CHECK(d1.gpu_wait_ms == 0 && d1.cpu_offload_ms == 0);
+    CHECK(d1.gpu_wait_ms == 0 && d1.cpu_offload_ms == 0 && d1.host_ms == 0 && d1.launch_ms == 0);
     basalt::core::WindowParts now = before;
     now.gpu_wait_ms = 130;
     now.cpu_offload_ms = 10;   // below before: the model reset it, the window starts from the newer value
+    now.host_ms = 75;
+    now.launch_ms = 5;         // below before too
     const basalt::core::WindowParts d2 = parts_diff(now, before);
-    CHECK(d2.gpu_wait_ms == 30 && d2.cpu_offload_ms == 10);
+    CHECK(d2.gpu_wait_ms == 30 && d2.cpu_offload_ms == 10 && d2.host_ms == 15 && d2.launch_ms == 5);
 }
 
 void xgap_text() {

@@ -156,7 +156,11 @@ class Lines(unittest.TestCase):
         shuffled = XGAP.replace("counts=window_gpu:3,cpu_offload:0,kv:7,emit:1,idle:2,command:0,other:0",
                                 "counts=other:0,command:0,idle:2,emit:1,kv:7,cpu_offload:0,window_gpu:3")
         self.assertEqual(parse_xgap(shuffled)["counts"], parse_xgap(XGAP)["counts"])
-        self.assertIsNone(parse_xgap(XGAP.replace("window_gpu:3", "gpu_window:3")))
+        self.assertIsNone(parse_xgap(XGAP.replace("window_gpu:3", "gpu_window:3")))   # a known name gone: missing
+        future = XGAP.replace("other:0", "other:0,future_cause:3")   # a newer engine's cause: ignored
+        self.assertEqual(parse_xgap(future)["counts"], parse_xgap(XGAP)["counts"])
+        self.assertEqual(parse_xgap(XGAP + " newkey=1")["now_ms"], 5000)   # a newer engine's key: ignored
+        self.assertIsNone(parse_xgap(XGAP.replace("other:0", "other:0,other:1")))   # a known name repeated
         self.assertEqual(parse_xgap(XGAP.replace("decode_window", "a:b"))["last"][0]["site"], "a:b")
 
     def test_the_gaps_place_the_engine_clock_on_the_receive_time(self):
