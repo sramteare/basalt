@@ -236,23 +236,13 @@ void parts_difference() {
     basalt::core::WindowParts before{};
     before.gpu_wait_ms = 100;
     before.cpu_offload_ms = 40;
-    before.host_ms = 30;
-    before.launch_ms = 20;
-    before.offload_misses = 7;
-    before.offload_bytes = 4096;
-    before.slowest_stage = 3;
     const basalt::core::WindowParts d1 = parts_diff(basalt::core::WindowParts{}, before);   // a smaller total: reset
-    CHECK(d1.gpu_wait_ms == 0 && d1.cpu_offload_ms == 0 && d1.host_ms == 0 && d1.launch_ms == 0);
-    CHECK(d1.offload_misses == 0 && d1.offload_bytes == 0 && d1.slowest_stage == -1);   // the window's own stage
+    CHECK(d1.gpu_wait_ms == 0 && d1.cpu_offload_ms == 0);
     basalt::core::WindowParts now = before;
     now.gpu_wait_ms = 130;
     now.cpu_offload_ms = 10;   // below before: the model reset it, the window starts from the newer value
-    now.host_ms = 30;
-    now.offload_bytes = 6144;
-    now.slowest_stage = 5;
     const basalt::core::WindowParts d2 = parts_diff(now, before);
-    CHECK(d2.gpu_wait_ms == 30 && d2.cpu_offload_ms == 10 && d2.host_ms == 0 && d2.launch_ms == 0);
-    CHECK(d2.offload_misses == 0 && d2.offload_bytes == 2048 && d2.slowest_stage == 5);
+    CHECK(d2.gpu_wait_ms == 30 && d2.cpu_offload_ms == 10);
 }
 
 void xgap_text() {
@@ -284,6 +274,11 @@ void xgap_text() {
           "counts=window_gpu:1,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0 "
           "gap_max_ms=120.0 decode_busy_s=0.500 decode_tokens=10 "
           "last=0:1000:120.0:window_gpu:decode_window slots=0:120.0,3:10.0\n");
+    GapWarnings f;   // bar_ms is printed with %g: a fractional bar shows whole, 50 still prints as 50
+    f.configure(true, 12.5);
+    CHECK(f.xgap_line(tp(1), tp(0), 0, 0).find(" bar_ms=12.5 ") != std::string::npos);
+    f.configure(true, 50);
+    CHECK(f.xgap_line(tp(1), tp(0), 0, 0).find(" bar_ms=50 ") != std::string::npos);
 }
 
 void due_rule() {

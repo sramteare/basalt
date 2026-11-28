@@ -39,8 +39,7 @@ inline const char* site_name(Site s) {
     }
 }
 
-enum class Category : uint32_t { command = 1, read_side = 2, kReserved = 16 };
-inline thread_local Category thread_category = Category::command;
+enum class Category : uint32_t { command = 1, kReserved = 16 };
 
 #if BASALT_TRACE_NVTX
 inline nvtxStringHandle_t* site_strings() {
@@ -53,7 +52,6 @@ inline nvtxDomainHandle_t domain() {
         const nvtxDomainHandle_t h = nvtxDomainCreateA("basalt");
         for (int i = 0; i <= (int) Site::kGeneric; ++i) site_strings()[i] = nvtxDomainRegisterStringA(h, site_name((Site) i));
         nvtxDomainNameCategoryA(h, (uint32_t) Category::command, "command");
-        nvtxDomainNameCategoryA(h, (uint32_t) Category::read_side, "read side");
         return h;
     }();
     return d;
@@ -66,7 +64,7 @@ inline nvtxEventAttributes_t attrs(Site s, int64_t payload) {
     a.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
     a.messageType = NVTX_MESSAGE_TYPE_REGISTERED;
     a.message.registered = site_strings()[(int) s <= (int) Site::kGeneric ? (int) s : (int) Site::kGeneric];
-    a.category = (uint32_t) thread_category;
+    a.category = (uint32_t) Category::command;
     a.payloadType = NVTX_PAYLOAD_TYPE_INT64;
     a.payload.llValue = payload;
     return a;
@@ -94,8 +92,6 @@ public:
         if (out_ms != nullptr) *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (ring_) push_event(0, ns_of(t0), ns_of(t1), (uint8_t) site, payload, slot);
     }
-    /// The moment the Scope opened; valid only when the clock was read (an out_ms given, or the rings on).
-    Clock::time_point start() const { return t0; }
 
 private:
     static uint64_t ns_of(Clock::time_point tp) {

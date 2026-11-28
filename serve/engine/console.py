@@ -6,7 +6,8 @@
     XMAP <total> <homes> <routed>,...
         the expert map's sample: one home digit per sampled expert (0 VRAM, 1 peer card, 2 RAM, 3 file) and its
         lookups since the last XMAP line
-    XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... last=... slots=...
+    XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
+        decode_tokens=... last=... slots=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
         gaps and the last gap of every slot, at most once a second
 """
@@ -69,6 +70,8 @@ def parse_xgap(line: str) -> dict | None:
             return None
         w[key] = value
     try:
+        if int(w["v"]) != 1:                      # not this format: a later version is parsed differently
+            return None
         cp = {}
         for p in w["counts"].split(","):
             name, sep, value = p.partition(":")

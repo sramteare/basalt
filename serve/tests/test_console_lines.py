@@ -150,6 +150,7 @@ class Lines(unittest.TestCase):
         self.assertEqual((empty["enabled"], empty["last"], empty["slots"]), (True, [], {}))
         self.assertIsNone(parse_xgap("XSLOT 0 1 1 0 0 0 0 -"))
         self.assertIsNone(parse_xgap(XGAP.replace("now_ms=5000", "now_ms=5x00")))
+        self.assertIsNone(parse_xgap(XGAP.replace("v=1", "v=2")))   # a later version is not this format
 
     def test_the_xgap_parser_names_the_counts_and_keeps_sites_whole(self):
         shuffled = XGAP.replace("counts=window_gpu:3,cpu_offload:0,kv:7,emit:1,idle:2,command:0,other:0",

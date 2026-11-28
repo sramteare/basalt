@@ -15,11 +15,9 @@
 #pragma once
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,7 +30,7 @@ using GapClock = std::chrono::steady_clock;
 
 /// Why a decode gap went over the bar.  Fixed names (they are a protocol: XGAP, /metrics); 8..15 reserved.
 enum class GapCause : uint8_t {
-    window_gpu, cpu_offload, kv, emit, idle, command, other, kGeneric, kReserved = 8, kCount = 16
+    window_gpu, cpu_offload, kv, emit, idle, command, other, kReserved = 8, kCount = 16
 };
 
 /// The name of a cause; "reserved" for 8..15, which the protocol never says.
@@ -67,17 +65,12 @@ struct WindowRecord {
 };
 
 /// The difference of a window's WindowParts running totals: a value below the one before means the model reset
-/// them, so the window starts again from the newer one.  `slowest_stage` is not a total: the window's own stage.
+/// them, so the window starts again from the newer one.
 inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now, const basalt::core::WindowParts& before) {
     const auto d = [](auto x, auto y) { const auto v = x - y; return v < 0 ? x : v; };
     basalt::core::WindowParts p;
     p.gpu_wait_ms = d(now.gpu_wait_ms, before.gpu_wait_ms);
     p.cpu_offload_ms = d(now.cpu_offload_ms, before.cpu_offload_ms);
-    p.host_ms = d(now.host_ms, before.host_ms);
-    p.launch_ms = d(now.launch_ms, before.launch_ms);
-    p.offload_misses = d(now.offload_misses, before.offload_misses);
-    p.offload_bytes = d(now.offload_bytes, before.offload_bytes);
-    p.slowest_stage = now.slowest_stage;
     return p;
 }
 
@@ -98,7 +91,7 @@ inline GapCause pick_cause(const WindowRecord& r) {
 }
 
 /// The gap warning lines of the decode gaps that went over the bar, their counters and their limiter.  One per engine,
-/// used from the command thread; only its line queue has its own mutex.
+/// used from the command thread only (its callers: end_slot, the request finish and the stats tick).
 class GapWarnings {
 public:
     static constexpr int kMaxSlots = 64;       ///< the fixed per-slot tables' size; slots outside it are ignored
@@ -141,13 +134,11 @@ public:
         return true;
     }
 
-    /// The queued gap warning lines; the command thread writes them.  Nothing queued answers without the lock.
+    /// The queued gap warning lines; the command thread writes them.
     std::vector<std::string> take_lines() {
-        if (!queued_.load(std::memory_order_relaxed)) return {};
-        std::lock_guard<std::mutex> lk(mu_);
+        if (pending_.empty()) return {};
         std::vector<std::string> out;
         out.swap(pending_);
-        queued_.store(false, std::memory_order_relaxed);
         return out;
     }
 
@@ -180,7 +171,7 @@ public:
         char buf[64];
         std::string s = "XGAP v=1 enabled=";
         s += enabled_ ? "1" : "0";
-        std::snprintf(buf, sizeof buf, " bar_ms=%.0f now_ms=%lld start_ms=%lld", bar_ms_,
+        std::snprintf(buf, sizeof buf, " bar_ms=%g now_ms=%lld start_ms=%lld", bar_ms_,
                       (long long) steady_ms(now), (long long) steady_ms(start));
         s += buf;
         s += " counts=";
@@ -297,23 +288,21 @@ private:
             const char* site = r.site ? r.site : "";
             line = r.have_parts
                        ? basalt::log::render(basalt::log::Level::warning, "basalt gap",
-                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%.0f site=%s window_ms=%.1f round_ms=%.1f "
+                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f gpu_wait_ms=%.1f "
                                              "cpu_offload_ms=%.1f t=%lld suppressed=%lld",
                                              r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.parts.gpu_wait_ms,
                                              r.parts.cpu_offload_ms, (long long) now, (long long) sup)
                        : basalt::log::render(basalt::log::Level::warning, "basalt gap",
-                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%.0f site=%s window_ms=%.1f round_ms=%.1f "
+                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f t=%lld "
                                              "suppressed=%lld",
                                              r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, (long long) now,
                                              (long long) sup);
         }
-        std::lock_guard<std::mutex> lk(mu_);
         pending_.push_back(std::move(line));
-        queued_.store(true, std::memory_order_relaxed);
     }
 
     bool enabled_ = false;
@@ -334,9 +323,7 @@ private:
     uint64_t sent_version_ = 0;     ///< version_ when the last XGAP line was taken
     bool first_xgap_ = true;
     GapClock::time_point xgap_at_{};
-    std::mutex mu_;
     std::vector<std::string> pending_;
-    std::atomic<bool> queued_{false};   ///< pending_ holds a line: take_lines' lock-free "nothing queued" answer
 };
 
 }  // namespace basalt::program::serve
