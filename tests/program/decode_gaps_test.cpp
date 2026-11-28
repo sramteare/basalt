@@ -262,7 +262,7 @@ void parts_difference() {
 
 void xgap_text() {
     GapWarnings e;
-    CHECK(e.xgap_line(tp(5), tp(1), 0, 0) ==
+    CHECK(e.xgap_line(tp(5), tp(1)) ==
           "XGAP v=1 enabled=0 bar_ms=50 now_ms=5 start_ms=1 "
           "counts=window_gpu:0,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0 "
           "gap_max_ms=0.0 decode_busy_s=0.000 decode_tokens=0 last=- slots=-\n");
@@ -284,16 +284,18 @@ void xgap_text() {
     g.emitted = tp(1100);
     g.gap_ms = 10;   // under the bar: only its last gap shows
     CHECK(!h.on_window(g));
-    CHECK(h.xgap_line(tp(2000), tp(0), 0.5, 10) ==
+    h.add_busy(0.5);
+    h.add_tokens(10);
+    CHECK(h.xgap_line(tp(2000), tp(0)) ==
           "XGAP v=1 enabled=1 bar_ms=50 now_ms=2000 start_ms=0 "
           "counts=window_gpu:1,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0 "
           "gap_max_ms=120.0 decode_busy_s=0.500 decode_tokens=10 "
           "last=0:1000:120.0:window_gpu:decode_window slots=0:120.0,3:10.0\n");
     GapWarnings f;   // bar_ms is printed with %g: a fractional bar shows whole, 50 still prints as 50
     f.configure(true, 12.5);
-    CHECK(f.xgap_line(tp(1), tp(0), 0, 0).find(" bar_ms=12.5 ") != std::string::npos);
+    CHECK(f.xgap_line(tp(1), tp(0)).find(" bar_ms=12.5 ") != std::string::npos);
     f.configure(true, 50);
-    CHECK(f.xgap_line(tp(1), tp(0), 0, 0).find(" bar_ms=50 ") != std::string::npos);
+    CHECK(f.xgap_line(tp(1), tp(0)).find(" bar_ms=50 ") != std::string::npos);
 }
 
 void due_rule() {

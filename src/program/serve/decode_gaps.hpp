@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/thread_annotations.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/log.hpp"
 
@@ -93,8 +94,10 @@ inline GapCause pick_cause(const WindowRecord& r) {
 }
 
 /// The gap warning lines of the decode gaps that went over the bar, their counters and their limiter: at most 1000
-/// lines per hour, then one capped line; at the next hour one line with how many were dropped.  One per engine, used
-/// from the command thread only (its callers: end_slot, the request finish and the stats tick).
+/// lines per hour, then one capped line; at the next hour one line with how many were dropped.  One per engine; its
+/// callers are end_slot, the request finish and the stats tick, on the command thread and on card workers.  Its mutex
+/// is a leaf: no other lock is taken under it and nothing is written under it (its methods return the strings; the
+/// callers write them after the lock is gone).
 class GapWarnings {
 public:
     static constexpr int kMaxSlots = 64;       ///< the fixed per-slot tables' size; slots outside it are ignored
@@ -103,6 +106,7 @@ public:
     static constexpr int64_t kRateMs = 1000;   ///< the per-(slot, cause) line limit
 
     GapWarnings() {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         for (int s = 0; s < kMaxSlots; ++s) {
             last_gap_[s] = -1;
             for (int c = 0; c < kCauses; ++c) {
@@ -114,6 +118,7 @@ public:
 
     /// Gap warnings on/off, the bar in ms (default 50), `all` = no per-slot limit (the process cap still holds).
     void configure(bool enabled, double bar_ms = 50, bool all = false) {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         enabled_ = enabled;
         bar_ms_ = bar_ms;
         all_ = all;
@@ -123,6 +128,7 @@ public:
     /// windows, of gaps without a previous emit and of slots outside the tables count nothing.  The counters run
     /// whether gap warnings are on or not; only the lines need `enabled`.
     bool on_window(const WindowRecord& r) {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         if (r.excluded || r.gap_ms < 0 || r.slot < 0 || r.slot >= kMaxSlots) return false;
         last_gap_[r.slot] = r.gap_ms;
         ++version_;   // every judged window moves the XGAP gauge, also the ones under the bar
@@ -140,6 +146,7 @@ public:
 
     /// The queued gap warning lines; the command thread writes them.
     std::vector<std::string> take_lines() {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         if (pending_.empty()) return {};
         std::vector<std::string> out;
         out.swap(pending_);
@@ -148,12 +155,14 @@ public:
 
     /// A request starts in `slot`: its tally (the over-bar gaps by cause and the max gap) starts from zero.
     void request_begin(int slot) {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         if (slot >= 0 && slot < kMaxSlots) req_[slot] = RequestTally{};
     }
 
     /// One warning line with the request's over-bar gaps by cause; empty when gap warnings are off or it had none.
     /// Takes the slot's tally with it: reset whether or not a line came out, so the summary can print only once.
     std::string take_request_summary(int slot) {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         if (slot < 0 || slot >= kMaxSlots) return "";
         const RequestTally q = req_[slot];
         req_[slot] = RequestTally{};
@@ -170,8 +179,8 @@ public:
     }
 
     /// The XGAP state line: the counters, the latest over-bar gaps and the last gap of every slot that had one.
-    std::string xgap_line(GapClock::time_point now, GapClock::time_point start, double decode_busy_s,
-                           int64_t decode_tokens) const {
+    std::string xgap_line(GapClock::time_point now, GapClock::time_point start) const {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         char buf[64];
         std::string s = "XGAP v=1 enabled=";
         s += enabled_ ? "1" : "0";
@@ -186,7 +195,7 @@ public:
             s += std::to_string(counts_[c]);
         }
         std::snprintf(buf, sizeof buf, " gap_max_ms=%.1f decode_busy_s=%.3f decode_tokens=%lld", gap_max_ms_,
-                      decode_busy_s, (long long) decode_tokens);
+                      decode_busy_s_, (long long) decode_tokens_);
         s += buf;
         s += " last=";
         if (last_n_ == 0) {
@@ -211,6 +220,7 @@ public:
     /// Whether an XGAP line is due: at most once a second and only when a window was judged since the last line
     /// (or on the first call).  The caller that gets true writes the xgap_line.
     bool xgap_due(GapClock::time_point now) {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         if (!first_xgap_) {
             if (steady_ms(now) - steady_ms(xgap_at_) < kRateMs) return false;
             if (version_ == sent_version_) return false;
@@ -222,11 +232,29 @@ public:
     }
 
     int64_t counts(GapCause c) const {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         const int i = (int) c;
         return i >= 0 && i < (int) GapCause::kCount ? counts_[i] : 0;
     }
-    double gap_max_ms() const { return gap_max_ms_; }
-    double last_gap_ms(int slot) const { return slot >= 0 && slot < kMaxSlots ? last_gap_[slot] : -1; }
+    double gap_max_ms() const {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
+        return gap_max_ms_;
+    }
+    double last_gap_ms(int slot) const {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
+        return slot >= 0 && slot < kMaxSlots ? last_gap_[slot] : -1;
+    }
+
+    /// The XGAP line's decode busy total and token count: running totals every thread that runs a window adds to (a
+    /// card worker, or the command thread), so xgap_line reads them itself.  add_busy takes seconds (`win_ms / 1000`).
+    void add_busy(double ms) {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
+        decode_busy_s_ += ms;
+    }
+    void add_tokens(int64_t n) {
+        const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
+        decode_tokens_ += n;
+    }
 
 private:
     static constexpr int kCauses = 7;      ///< the named causes, in the enum's order
@@ -255,7 +283,7 @@ private:
     }
 
     /// The newest over-bar gaps, oldest first; the ring overwrites its oldest entry when full.
-    void note_last(const WindowRecord& r, GapCause cause) {
+    BASALT_REQUIRES(mu_) void note_last(const WindowRecord& r, GapCause cause) {
         LastGap g;
         g.slot = r.slot;
         g.t_ms = steady_ms(r.emitted);
@@ -272,7 +300,7 @@ private:
 
     /// The limiter and the queue of one over-bar gap's line (never called for `kv`).  A line dropped by the
     /// per-(slot, cause) limit adds 1 to that pair's suppressed count; the next line for it says so and resets.
-    void warn_line(const WindowRecord& r, GapCause cause) {
+    BASALT_REQUIRES(mu_) void warn_line(const WindowRecord& r, GapCause cause) {
         const int64_t now = steady_ms(r.emitted);
         if (budget_start_ms_ == kNoLine)
             budget_start_ms_ = now;   // the first line opens the hour's budget window
@@ -322,27 +350,30 @@ private:
         pending_.push_back(std::move(line));
     }
 
-    bool enabled_ = false;
-    double bar_ms_ = 50;
-    bool all_ = false;
-    double gap_max_ms_ = 0;
-    int64_t counts_[(int) GapCause::kCount] = {};
-    double last_gap_[kMaxSlots];               ///< the slot's last gap, -1 when it had none
-    RequestTally req_[kMaxSlots];              ///< the current request's tally per slot
-    int64_t last_line_ms_[kMaxSlots][kCauses]; ///< when the pair last made a line
-    int64_t suppressed_[kMaxSlots][kCauses];   ///< lines dropped for the pair since its last line
-    int64_t lines_ = 0;                        ///< gap warning lines made in the current hour window, against the cap
-    bool capped_ = false;                      ///< the hour's cap is hit: its further lines count into capped_dropped_
-    int64_t budget_start_ms_ = kNoLine;        ///< the current hour window's start, on the records' own emitted clock
-    int64_t capped_dropped_ = 0;               ///< lines the cap dropped within the current window
-    LastGap last_[kLastRing];
-    int last_n_ = 0;
-    int last_head_ = 0;
-    uint64_t version_ = 0;          ///< grows with every judged window (over the bar or not)
-    uint64_t sent_version_ = 0;     ///< version_ when the last XGAP line was taken
-    bool first_xgap_ = true;
-    GapClock::time_point xgap_at_{};
-    std::vector<std::string> pending_;
+    mutable basalt::core::Mutex mu_;   ///< a leaf: guards all the state below; nothing is taken or written under it
+    BASALT_GUARDED_BY(mu_) bool enabled_ = false;
+    BASALT_GUARDED_BY(mu_) double bar_ms_ = 50;
+    BASALT_GUARDED_BY(mu_) bool all_ = false;
+    BASALT_GUARDED_BY(mu_) double gap_max_ms_ = 0;
+    BASALT_GUARDED_BY(mu_) double decode_busy_s_ = 0;   ///< the decode busy seconds, added by add_busy
+    BASALT_GUARDED_BY(mu_) int64_t decode_tokens_ = 0;  ///< the decode tokens, added by add_tokens
+    BASALT_GUARDED_BY(mu_) int64_t counts_[(int) GapCause::kCount] = {};
+    BASALT_GUARDED_BY(mu_) double last_gap_[kMaxSlots];               ///< the slot's last gap, -1 when it had none
+    BASALT_GUARDED_BY(mu_) RequestTally req_[kMaxSlots];              ///< the current request's tally per slot
+    BASALT_GUARDED_BY(mu_) int64_t last_line_ms_[kMaxSlots][kCauses]; ///< when the pair last made a line
+    BASALT_GUARDED_BY(mu_) int64_t suppressed_[kMaxSlots][kCauses];   ///< lines dropped for the pair since its last line
+    BASALT_GUARDED_BY(mu_) int64_t lines_ = 0;                        ///< gap warning lines made in the current hour window, against the cap
+    BASALT_GUARDED_BY(mu_) bool capped_ = false;                      ///< the hour's cap is hit: its further lines count into capped_dropped_
+    BASALT_GUARDED_BY(mu_) int64_t budget_start_ms_ = kNoLine;        ///< the current hour window's start, on the records' own emitted clock
+    BASALT_GUARDED_BY(mu_) int64_t capped_dropped_ = 0;               ///< lines the cap dropped within the current window
+    BASALT_GUARDED_BY(mu_) LastGap last_[kLastRing];
+    BASALT_GUARDED_BY(mu_) int last_n_ = 0;
+    BASALT_GUARDED_BY(mu_) int last_head_ = 0;
+    BASALT_GUARDED_BY(mu_) uint64_t version_ = 0;          ///< grows with every judged window (over the bar or not)
+    BASALT_GUARDED_BY(mu_) uint64_t sent_version_ = 0;     ///< version_ when the last XGAP line was taken
+    BASALT_GUARDED_BY(mu_) bool first_xgap_ = true;
+    BASALT_GUARDED_BY(mu_) GapClock::time_point xgap_at_{};
+    BASALT_GUARDED_BY(mu_) std::vector<std::string> pending_;
 };
 
 }  // namespace basalt::program::serve

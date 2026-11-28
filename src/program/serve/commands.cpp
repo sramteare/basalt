@@ -64,7 +64,7 @@ void Runtime::gaps_flush() {
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);
     const Clock::time_point now = Clock::now();
     if (stats.on && gaps.xgap_due(now)) {
-        std::fputs(gaps.xgap_line(now, gap_start, decode_busy_s, decode_tokens).c_str(), stdout);
+        std::fputs(gaps.xgap_line(now, gap_start).c_str(), stdout);
         std::fflush(stdout);
     }
 }

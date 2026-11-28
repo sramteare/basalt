@@ -264,7 +264,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         sl.work0 = gap_work_ms;
         sl.emit0 = gap_emit_ms;
         sl.gap_armed = true;
-        decode_tokens += w.kept;
+        gaps.add_tokens(w.kept);
     }
     basalt::core::progress_beat();
     if (w.drafting) {
@@ -398,7 +398,7 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
             if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
             if (!r.ok()) return failed(r.message);
             if (w.have_parts) slot_session(b).window_parts(wp1);
-            decode_busy_s += win_ms / 1000;
+            gaps.add_busy(win_ms / 1000);
             gap_work_ms += win_ms;   // once per decode_window call
             w.win_ms = win_ms;
             if (w.have_parts) w.parts = parts_diff(wp1, wp0);
@@ -468,7 +468,7 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         }
         if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
         if (have_parts) ss[0]->window_parts(wp1);
-        decode_busy_s += win_ms / 1000;
+        gaps.add_busy(win_ms / 1000);
         gap_work_ms += win_ms;   // once per call: a group counts once, not once per slot
         for (const size_t i : group) {
             wins[i].win_ms = win_ms;

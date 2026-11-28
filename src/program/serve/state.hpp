@@ -221,14 +221,13 @@ public:
     void stats_tick(bool force = false);
     /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
     void gaps_flush();
-    // ---- decode gap warnings (decode_gaps.hpp), the command thread only
+    // ---- decode gap warnings (decode_gaps.hpp); the baseline totals below are per thread
     GapWarnings gaps{};   ///< configured once here from diagnostics()
     Clock::time_point gap_start = Clock::now();
-    double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
-    double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
-    double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
-    int64_t decode_tokens = 0;
-    Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
+    static inline thread_local double gap_idle_ms = 0, gap_between_ms = 0;   // the thread that runs a slot's rounds
+    static inline thread_local double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
+    static inline thread_local double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
+    static inline thread_local Clock::time_point round_end_{};   ///< end of this thread's last batch round (zero: none yet)
     basalt::program::CommonOptions& o;
     basalt::core::ModelFile& model_file;
     std::string& err;

@@ -111,7 +111,8 @@ bool QfnRuntime::pool_worker_gate(std::string& why) {
 // workers[ci].mu before stdout, ConsoleStats, busy_mu and card_holds_mu_, never the other way; the worker holds it
 // while no other lock but those, and never while waiting for anything but workers[ci].cv.  The CPU pool's run_mu_
 // (pool.hpp) is taken under a card's workers[ci].mu and under CardHold, never the other way, and held for one pool
-// batch only.
+// batch only.  The gap warnings' mutex (decode_gaps.hpp) is a leaf: taken under workers[ci].mu or alone; nothing is
+// taken and nothing is written under it.
 
 QfnRuntime::~QfnRuntime() {
     for (int ci = 1; ci >= 0; --ci) card_stop(ci);   // the error path never calls at_exit; a joinable thread would abort
@@ -233,12 +234,15 @@ void QfnRuntime::card_loop(int ci) {
                     t.reset();
                 }
                 if (!w.pro_ms.empty()) report_pro_ms(ci, w.pro_ms);   // this thread's own prologue samples
+                round_end_ = {};   // idle from here: a later first round is not a between-rounds gap
+                const Clock::time_point idle_t0 = Clock::now();
                 w.cv.wait_for(lk, std::chrono::milliseconds(100), [this, &c, &w, last] {
                     if (w.quit) return true;
                     for (int b = c.first; b <= last; ++b)
                         if (bs[(size_t) b].active) return true;
                     return false;
                 });
+                gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - idle_t0).count();
             } else {
                 // the elastic K/V prologue for this card's slots, under the same lock as the round: it ends the slots
                 // the expert cache's floor stops (BDONE) and marks the ones that must wait; today's replica cards have
@@ -277,7 +281,10 @@ void QfnRuntime::card_loop(int ci) {
                             rt_bt_out_max = 0; rt_emit_max = 0;   // this thread's own BT-write samples, afresh
                             rt_parts = RoundParts{};   // rtrace: the round's batch_round_part step totals, afresh
                         }
+                        if (round_end_.time_since_epoch().count() != 0)
+                            gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
                         ok = batch_round_part(act);
+                        round_end_ = Clock::now();   // the round ends on the way out, at every return path
                         if (ok) {
                             if (rt) rt_ts = Clock::now();
                             ok = commit_settle(c, round_err);

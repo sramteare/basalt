@@ -47,6 +47,8 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             if (!ke.empty() && kv_short) {   // the expert cache's floor: this slot's reply ends here
                 BSlot& sl = bs[(size_t) b];
                 basalt::log::warn("basalt batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
+                for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
+                if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
                 basalt::protocol::emit("BDONE %d %lld length %.1f %lld %lld %lld\n", b, (long long) sl.produced,
                                        std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                                        (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
