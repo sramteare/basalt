@@ -86,6 +86,8 @@ Flow Request::complete() {
         std::printf("ERR %s\n", msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
+    for (const std::string& l : runtime_.gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
+    if (const std::string sum = runtime_.gaps.request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
     if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
                 (long long) produced_n,

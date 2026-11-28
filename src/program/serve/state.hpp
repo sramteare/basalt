@@ -3,6 +3,7 @@
 
 #include "../cli/tokens.hpp"
 #include "console_stats.hpp"
+#include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_memory.hpp"
@@ -121,7 +122,10 @@ class Runtime {
 public:
     Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
             std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
-        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {}
+        : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {
+        gaps.configure(basalt::core::diagnostics().gap_warnings, basalt::core::diagnostics().gap_warnings_bar_ms,
+                        basalt::core::diagnostics().gap_warnings_all);
+    }
     // the stdin reader thread uses this object's state: it ends before the object does
     virtual ~Runtime() {
         reader_stop_.store(true);
@@ -215,6 +219,14 @@ public:
     void stats_lookups_end(int card = 0) { if (stats.on) stats.lookups_end(card, lookup_counts(card)); }
     /// Writes the XSLOT and XMAP lines when due (`force`: now, as a request ends).
     void stats_tick(bool force = false);
+    /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
+    void gaps_flush();
+    // ---- decode gap warnings (decode_gaps.hpp), the command thread only
+    GapWarnings gaps{};   ///< configured once here from diagnostics()
+    Clock::time_point gap_start = Clock::now();
+    double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
+    int64_t decode_tokens = 0;
+    Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
     basalt::program::CommonOptions& o;
     basalt::core::ModelFile& model_file;
     std::string& err;
@@ -349,6 +361,11 @@ public:
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
+        // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
+        // `sl = BSlot{}`, which resets these: the first window after admission is never judged
+        bool gap_armed = false;
+        Clock::time_point last_emit{};
+        double idle0 = 0, between0 = 0;
     };
     std::vector<BSlot> bs{};
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model

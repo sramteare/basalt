@@ -37,6 +37,10 @@ struct SlotWin {
     int want = 0;
     bool drafting = false;
     bool solo = true;
+    // the decode gap warnings: the window's Scope time and the model's parts over it
+    double win_ms = 0;
+    bool have_parts = false;
+    basalt::core::WindowParts parts{};
 };
 
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, or as its drafter's
@@ -212,11 +216,12 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
     static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
     static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on
+    double emit_ms_w = 0;   // the write itself, the gap warning's emit
     const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the end, end_slot timed apart
     if (rt_on) {   // rtrace: bt_out = line ready → emit done; emit = the stdout lock + fwrite + fflush
         const Clock::time_point te0 = Clock::now();
         {
-            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit);
+            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
             basalt::protocol::emit_text(w.line + "\n");
         }
         const Clock::time_point te1 = Clock::now();
@@ -226,9 +231,32 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (bt_ms > rt_bt_out_max) rt_bt_out_max = bt_ms;
     } else {
         {
-            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit);
+            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
             basalt::protocol::emit_text(w.line + "\n");
         }
+    }
+    {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
+        const Clock::time_point now = Clock::now();
+        WindowRecord rec;
+        rec.slot = b;
+        rec.site = "batch_window";
+        rec.emitted = now;
+        rec.emit_ms = emit_ms_w;
+        rec.gap_ms = sl.gap_armed ? std::chrono::duration<double, std::milli>(now - sl.last_emit).count() : -1;
+        rec.window_ms = w.win_ms;
+        rec.kv_ms = 0;
+        rec.idle_ms = gap_idle_ms - sl.idle0;
+        // the between-rounds span holds the idle wait too: the command time is what is left of it
+        rec.command_ms = std::max(0.0, (gap_between_ms - sl.between0) - rec.idle_ms);
+        rec.have_parts = w.have_parts;
+        rec.parts = w.parts;
+        rec.excluded = s.window_cold();
+        if (gaps.on_window(rec)) basalt::core::trace::mark(basalt::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
+        sl.last_emit = now;
+        sl.idle0 = gap_idle_ms;
+        sl.between0 = gap_between_ms;
+        sl.gap_armed = true;
+        decode_tokens += w.kept;
     }
     basalt::core::progress_beat();
     if (w.drafting) {
@@ -260,6 +288,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
+    if (const std::string sum = gaps.request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     basalt::protocol::emit("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
                            std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                            (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
@@ -275,6 +305,14 @@ void Runtime::end_slot(int b, const char* fin) {
 // weights, a lone window as a solo one; each group's sessions learn the rows they keep, then draft as one pass, and every
 // slot then finishes as above.
 bool Runtime::batch_round() {
+    // the command thread's work between two rounds (decode_gaps.hpp): the span from the last round's end to here;
+    // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
+    if (round_end_.time_since_epoch().count() != 0)
+        gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
+    struct RoundOut {
+        Runtime& rt;
+        ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
+    } const round_out{*this};
     std::vector<int> act;
     for (int b = 0; b < (int) bs.size(); ++b) {
         if (slot_on_worker(b)) continue;   // its own thread runs this slot's rounds, and ends its stopped requests
@@ -284,7 +322,10 @@ bool Runtime::batch_round() {
             end_slot(b, "cancel");
             continue;
         }
-        if (bs[(size_t) b].active && slot_ready(b)) act.push_back(b);
+        if (bs[(size_t) b].active) {
+            if (slot_ready(b)) act.push_back(b);
+            else bs[(size_t) b].gap_armed = false;   // a KV wait is not a judged gap: its next window starts fresh
+        }
     }
     if (act.empty()) return true;
     // gpu-mode pool: a round never mixes cards (a group's sessions must share one card's batch driver), so the slots are
@@ -331,14 +372,21 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin(slot_card(b));
+            basalt::core::WindowParts wp0{}, wp1{};
+            w.have_parts = slot_session(b).window_parts(wp0);
+            double win_ms = 0;
             const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the solo window
             basalt::model::Result r;
             {
-                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
+                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                 r = slot_session(b).decode_window(w.d);
             }
             if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
             if (!r.ok()) return failed(r.message);
+            if (w.have_parts) slot_session(b).window_parts(wp1);
+            decode_busy_s += win_ms / 1000;   // once per decode_window call
+            w.win_ms = win_ms;
+            if (w.have_parts) w.parts = parts_diff(wp1, wp0);
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end(slot_card(b));
         }
@@ -391,16 +439,26 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         std::vector<basalt::model::ModelSession*> ss;
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
         const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the group's decode
+        basalt::core::WindowParts wp0{}, wp1{};
+        const bool have_parts = ss[0]->window_parts(wp0);
+        double win_ms = 0;
         if (group.size() == 1) {
-            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
+            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
             if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
         } else {
             std::vector<basalt::model::DecodeRequest> rq;
             for (const size_t i : group) rq.push_back(wins[i].d);
-            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window);
+            const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
             if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
         }
         if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
+        if (have_parts) ss[0]->window_parts(wp1);
+        decode_busy_s += win_ms / 1000;   // once per call: a group counts once, not once per slot
+        for (const size_t i : group) {
+            wins[i].win_ms = win_ms;
+            wins[i].have_parts = have_parts;
+            if (have_parts) wins[i].parts = parts_diff(wp1, wp0);
+        }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;

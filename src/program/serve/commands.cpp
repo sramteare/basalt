@@ -60,7 +60,17 @@ bool Runtime::card_slot_active(int card) const {
     return false;
 }
 
+void Runtime::gaps_flush() {
+    for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);
+    const Clock::time_point now = Clock::now();
+    if (stats.on && gaps.xgap_due(now)) {
+        std::fputs(gaps.xgap_line(now, gap_start, decode_busy_s, decode_tokens).c_str(), stdout);
+        std::fflush(stdout);
+    }
+}
+
 void Runtime::stats_tick(bool force) {
+    gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
     int64_t total = 0;
@@ -109,6 +119,7 @@ Flow Runtime::dispatch() {
             return Flow::next;
         }
     } else {
+        round_end_ = {};   // idle: the gap from here to a later first round is not command work
         {   // it reads card 0's sessions' backed cells, and card 0's round grows them: hold its lock across the read
             const CardHold hold(*this, 0);
             kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
