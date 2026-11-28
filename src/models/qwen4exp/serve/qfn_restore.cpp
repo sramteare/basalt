@@ -327,7 +327,7 @@ void QfnRequest::draft_begin() {
 void QfnRequest::prompt_parts_reset() {
     runtime_.pp_next_check = resume + runtime_.o.prompt_cache_every;
     {
-        std::lock_guard<std::mutex> lk(runtime_.part_mu);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(runtime_.part_mu);
         runtime_.part_at.clear();
         std::fill(runtime_.part_next.begin(), runtime_.part_next.end(), runtime_.pp_next_check);
     }

@@ -692,7 +692,7 @@ int QfnRuntime::init_conversations() {
             if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
                 std::vector<ConvCheckpoint> parts;
                 {
-                    std::lock_guard<std::mutex> lk(part_mu);
+                    basalt::core::LockGuard<basalt::core::Mutex> lk(part_mu);
                     auto it = part_at.find(done);
                     if (it != part_at.end()) parts = std::move(it->second);
                     part_at.erase(part_at.begin(), part_at.upper_bound(done));
@@ -725,7 +725,7 @@ int QfnRuntime::init_conversations() {
                 ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
                 part.ids.assign(cur.begin(), cur.begin() + done);
                 if (!checkpoint_save(part, stage_ss, g)) { e = "saving a checkpoint part failed"; return false; }
-                std::lock_guard<std::mutex> lk(part_mu);
+                basalt::core::LockGuard<basalt::core::Mutex> lk(part_mu);
                 auto& v = part_at[done];
                 v.resize(stages.size() + 1);
                 v[i] = std::move(part);

@@ -497,6 +497,13 @@ if(BUILD_TESTING)
   if(NOT WIN32)
     add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
+    # the serve plain locks: clang's thread-safety analysis over the files that use them
+    # (rc 77 = skipped: no clang++ 21, or no configured build tree)
+    add_test(NAME thread_safety COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_thread_safety.sh)
+    set_property(TEST thread_safety APPEND PROPERTY LABELS cpu)
+    list(GET CUDAToolkit_INCLUDE_DIRS 0 _ts_cuda_inc)
+    set_tests_properties(thread_safety PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
+      ENVIRONMENT "BASALT_STAMP_DIR=${CMAKE_BINARY_DIR}/stamp;BASALT_CUDA_INCLUDE=${_ts_cuda_inc}")
   endif()
   # the logit_bias protocol key: what parses and what is refused (host only)
   add_executable(logit_bias_test tests/core/logit_bias_test.cpp)

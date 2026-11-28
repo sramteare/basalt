@@ -115,7 +115,7 @@ Flow Request::parse() {
     if (endp != nullptr) {
         while (*endp == ' ') ++endp;
         if (*endp == '@') {
-            std::lock_guard<std::mutex> lk(runtime_.gent_mu);
+            basalt::core::LockGuard<basalt::core::Mutex> lk(runtime_.gent_mu);
             const auto it = runtime_.gent_ids.find(std::strtoull(endp + 1, nullptr, 10));
             if (it != runtime_.gent_ids.end()) {
                 ids.assign(it->second.begin(), it->second.end());
@@ -126,7 +126,7 @@ Flow Request::parse() {
             }
         } else if (*endp == '#') {   // a prompt held by handle, then the ids this request adds after it
             char* after = nullptr;
-            std::lock_guard<std::mutex> lk(runtime_.gent_mu);
+            basalt::core::LockGuard<basalt::core::Mutex> lk(runtime_.gent_mu);
             const auto it = runtime_.prompts.find(std::strtoull(endp + 1, &after, 10));
             if (it == runtime_.prompts.end()) {
                 pe = "the held prompt is gone";

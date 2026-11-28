@@ -229,7 +229,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     const int64_t aside_rows = std::max<int64_t>(0, before_last.hand_rows() - chunk);
     int aside_buf = 0;
     int64_t aside_at = 0;
-    std::mutex relay_mu;
+    basalt::core::Mutex relay_mu;
     // mid-prompt checkpoints at the positions one card takes them: the main card saves its state when it
     // hands such a chunk on, each stage puts its layers' state in once it has read that chunk, the last one
     // files it
@@ -246,7 +246,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             ce = "saving a conversation checkpoint failed";
             return false;
         }
-        std::lock_guard<std::mutex> lk(relay_mu);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(relay_mu);
         ck_main[done] = std::move(part);
         return true;
     };
@@ -254,7 +254,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         if (stp == &last) continue;
         stp->sp.on_stage_chunk = [&, stp](int64_t done, std::string& ce) -> bool {
             if (!ck_on) return true;
-            std::lock_guard<std::mutex> lk(relay_mu);
+            basalt::core::LockGuard<basalt::core::Mutex> lk(relay_mu);
             const auto it = ck_main.find(done);
             std::string se;
             if (it != ck_main.end() &&
@@ -310,7 +310,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                 ce = "prompt split: reading the draft layer's rows back failed";
                 return false;
             }
-            std::lock_guard<std::mutex> lk(relay_mu);
+            basalt::core::LockGuard<basalt::core::Mutex> lk(relay_mu);
             relays.push_back({p0 + r, nr, dst});
             aside_at += nr;
             r += nr;
@@ -323,12 +323,12 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                 ce = "prompt split: reading the draft layer's rows back failed";
                 return false;
             }
-            std::lock_guard<std::mutex> lk(relay_mu);
+            basalt::core::LockGuard<basalt::core::Mutex> lk(relay_mu);
             relays.push_back({p0 + r0, T - r0, h + (size_t) r0 * HCN});
         }
         std::vector<ConvCheckpoint> whole(1);
         {
-            std::lock_guard<std::mutex> lk(relay_mu);
+            basalt::core::LockGuard<basalt::core::Mutex> lk(relay_mu);
             const auto it = ck_main.find(p0 + T);
             if (it != ck_main.end()) {
                 whole[0] = std::move(it->second);

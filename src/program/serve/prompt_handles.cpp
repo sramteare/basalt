@@ -40,7 +40,7 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
 }
 
 uint64_t Runtime::hold_prompt(HeldPrompt&& p) {
-    std::lock_guard<std::mutex> lk(gent_mu);
+    basalt::core::LockGuard<basalt::core::Mutex> lk(gent_mu);
     const uint64_t handle = ++gent_seq;
     while (prompts.size() >= kPromptsMax) prompts.erase(prompts.begin());   // a request that never freed its prompt
     prompts[handle] = std::move(p);
@@ -72,13 +72,13 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
 void Runtime::prompt_command(const std::string& cmd) {
     const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
     if (cmd.rfind("PFREE ", 0) == 0) {
-        std::lock_guard<std::mutex> lk(gent_mu);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(gent_mu);
         prompts.erase(handle);
         return;
     }
     HeldPrompt p;
     {
-        std::lock_guard<std::mutex> lk(gent_mu);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(gent_mu);
         const auto it = prompts.find(handle);
         if (it == prompts.end()) {
             std::printf("ERR the held prompt is gone\n");

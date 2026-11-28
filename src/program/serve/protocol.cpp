@@ -166,7 +166,10 @@ int Runtime::init_protocol() {
         }
     }
 
-    gent_seq = 0;
+    {   // uncontended at init: the lock only satisfies the thread-safety analysis (gent_mu guards gent_seq)
+        basalt::core::LockGuard<basalt::core::Mutex> lk(gent_mu);
+        gent_seq = 0;
+    }
     stop_req.store(false);
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running
 
@@ -269,7 +272,7 @@ int Runtime::init_protocol() {
                 line_out.clear();
                 return true;
             }
-            std::lock_guard<std::mutex> lk(gent_mu);
+            basalt::core::LockGuard<basalt::core::Mutex> lk(gent_mu);
             const uint64_t seq = ++gent_seq;
             gent_ids[seq] = std::move(tids);
             while (gent_ids.size() > 8) gent_ids.erase(gent_ids.begin());   // a request that never claimed its ids

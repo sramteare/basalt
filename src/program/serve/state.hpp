@@ -12,6 +12,7 @@
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/thread_annotations.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -269,9 +270,9 @@ public:
         return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size()
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
-    std::mutex gent_mu{};
-    std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
-    uint64_t gent_seq{};
+    basalt::core::Mutex gent_mu{};
+    BASALT_GUARDED_BY(gent_mu) std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
+    BASALT_GUARDED_BY(gent_mu) uint64_t gent_seq{};   // gent_mu guards it (init_protocol resets it under it too, before the reader thread starts)
     // ---- --batch: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
@@ -280,7 +281,7 @@ public:
         std::vector<int32_t> ids;
         bool media = false;   ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
     };
-    std::map<uint64_t, HeldPrompt> prompts{};
+    BASALT_GUARDED_BY(gent_mu) std::map<uint64_t, HeldPrompt> prompts{};
     static constexpr size_t kPromptsMax = 64;
     /// The tokens an idle slot's conversation holds for its next turn; null when it holds none (or is decoding).
     const std::vector<int32_t>* idle_ids(int b) const;
@@ -386,7 +387,7 @@ public:
     /// One command-thread hold of `card`'s lock (`ms` long, taken at `site`: a literal, null counts as "other")
     /// recorded for card_hold_report.
     void note_card_hold(int card, double ms, const char* site) const {
-        std::lock_guard<std::mutex> lk(card_holds_mu_);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(card_holds_mu_);
         if ((int) card_holds_.size() <= card) card_holds_.resize((size_t) card + 1);
         card_holds_[(size_t) card].push_back(HoldSample{site, (float) ms});
         static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
@@ -408,7 +409,7 @@ public:
     /// the record); false when none was recorded.  A card's round reads it under its worker mutex: the pool's
     /// documented order, worker mutex before card_holds_mu_ (pool_cards.cpp).
     bool last_card_hold(int card, const char*& site, double& ms, Clock::time_point& end) const {
-        std::lock_guard<std::mutex> lk(card_holds_mu_);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(card_holds_mu_);
         if (card < 0 || (size_t) card >= last_hold_.size() || !last_hold_[(size_t) card].any) return false;
         site = last_hold_[(size_t) card].site;
         ms = last_hold_[(size_t) card].ms;
@@ -420,7 +421,7 @@ public:
     /// two go in one string joined, not stacked. Sites come ordered by their max, at most 8; one-sample sites show
     /// their max only.
     std::string card_hold_report(int card) const {
-        std::lock_guard<std::mutex> lk(card_holds_mu_);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(card_holds_mu_);
         if (card < 0 || (size_t) card >= card_holds_.size() || card_holds_[(size_t) card].empty()) return {};
         std::vector<HoldSample> v = card_holds_[(size_t) card];
         card_holds_[(size_t) card].clear();
@@ -527,23 +528,23 @@ public:
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
     // the busy clock: seconds some request or batch slot ran (dispatch counts them); busy_mu guards all three
-    double busy_s{};
-    Clock::time_point busy_from{};
-    bool busy_on{};
-    mutable std::mutex busy_mu{};
+    BASALT_GUARDED_BY(busy_mu) double busy_s{};
+    BASALT_GUARDED_BY(busy_mu) Clock::time_point busy_from{};
+    BASALT_GUARDED_BY(busy_mu) bool busy_on{};
+    mutable basalt::core::Mutex busy_mu{};
     double busy_now() const {
-        std::lock_guard<std::mutex> lk(busy_mu);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(busy_mu);
         return busy_s + (busy_on ? std::chrono::duration<double>(Clock::now() - busy_from).count() : 0.0);
     }
     // gpu-mode pool: the command thread's CardHold times on each card's worker lock (grown on demand), for the report
     /// One recorded hold: the call site's label (a string literal kept, not copied; null: "other") and its ms.
     struct HoldSample { const char* site; float ms; };
-    mutable std::mutex card_holds_mu_{};
-    mutable std::vector<std::vector<HoldSample>> card_holds_{};
+    mutable basalt::core::Mutex card_holds_mu_{};
+    BASALT_GUARDED_BY(card_holds_mu_) mutable std::vector<std::vector<HoldSample>> card_holds_{};
     /// rtrace (`round_trace`): the command thread's last hold of each card's lock, recorded and read only while the
     /// trace is on, under card_holds_mu_.
     struct LastHold { const char* site = nullptr; double ms = 0; Clock::time_point end{}; bool any = false; };
-    mutable std::vector<LastHold> last_hold_{};
+    BASALT_GUARDED_BY(card_holds_mu_) mutable std::vector<LastHold> last_hold_{};
     /// card_fair: cumulative counts of command-thread CardHolds that gave way to a waiting worker, and of those that
     /// ran to the `card_fair_ms` limit; relaxed, incremented only while card_fair is on, read in card_hold_report.
     mutable std::atomic<uint64_t> card_fair_gave_way_{0};

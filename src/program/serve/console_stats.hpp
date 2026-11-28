@@ -15,6 +15,8 @@
 // several slots share (a batch round) counts its lookups for each of them.
 #pragma once
 
+#include "basalt/core/thread_annotations.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -47,7 +49,7 @@ public:
 
     /// A request's engine run starts in `slot`: its counts start from zero.
     void start(int slot) {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         if (slot < 0) slot = 0;
         SlotTally& t = at(slot);
         t = SlotTally{};
@@ -55,7 +57,7 @@ public:
     }
     /// One decode window of `slot` on `card`: `offered` drafts, the first `accepted` of them kept, `tokens` sent.
     void window(int card, int slot, int offered, int accepted, int tokens) {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         if (slot < 0) slot = 0;
         SlotTally& t = at(slot);
         ++t.windows;
@@ -71,14 +73,14 @@ public:
     }
     /// A window or round of `card` starts: the counts its lookups are measured from.
     void lookups_begin(int card, const LookupCounts& c) {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         const size_t ci = (size_t) card_at(card);
         look0_[ci] = c;
         round_[ci].clear();
     }
     /// It ended: the lookups since lookups_begin go to every slot of that card that had a window in it.
     void lookups_end(int card, const LookupCounts& c) {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         const size_t ci = (size_t) card_at(card);
         const LookupCounts& l0 = look0_[ci];
         const LookupCounts d{c.hits - l0.hits, c.lookups - l0.lookups, c.offloaded - l0.offloaded, c.files - l0.files};
@@ -94,7 +96,7 @@ public:
     }
     /// Whether the lines are due now (half a second since the last ones), or `force`d.
     bool due(Clock::time_point now, bool force) {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         if (!on) return false;
         if (!force && std::chrono::duration<double>(now - last_).count() < kEverySeconds) return false;
         last_ = now;
@@ -102,7 +104,7 @@ public:
     }
     /// The XSLOT lines of the slots whose counts moved since the last call.
     std::string slot_lines() {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         std::string out;
         for (size_t b = 0; b < tally_.size(); ++b) {
             if (!tally_[b].changed) continue;
@@ -112,7 +114,7 @@ public:
         return out;
     }
     std::string slot_line(int slot) const {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         const SlotTally& t = tally_[(size_t) slot];
         std::string s = "XSLOT " + std::to_string(slot) + " " + std::to_string(t.windows) + " " + std::to_string(t.tokens) +
                         " " + std::to_string(t.look.hits) + " " + std::to_string(t.look.lookups) + " " +
@@ -123,8 +125,9 @@ public:
         return s + "\n";
     }
     /// Slot `b`'s tally, null past its end. The pointer stands until a call grows `tally_` (a slot above it starting).
+    /// Unchecked by the thread-safety analysis: the caller reads it after the lock is gone; tests only today (single thread).
     const SlotTally* slot(int b) const {
-        std::lock_guard<std::recursive_mutex> lk(mu_);
+        basalt::core::LockGuard<basalt::core::RecursiveMutex> lk(mu_);
         return b >= 0 && (size_t) b < tally_.size() ? &tally_[(size_t) b] : nullptr;
     }
 
@@ -137,13 +140,13 @@ public:
     }
 
 private:
-    SlotTally& at(int slot) {
+    BASALT_REQUIRES(mu_) SlotTally& at(int slot) {
         if (slot < 0) slot = 0;
         if ((size_t) slot >= tally_.size()) tally_.resize((size_t) slot + 1);
         return tally_[(size_t) slot];
     }
     /// `round_` and `look0_` grown to hold `card`: the index to use for it.
-    int card_at(int card) {
+    BASALT_REQUIRES(mu_) int card_at(int card) {
         if (card < 0) card = 0;
         if ((size_t) card >= round_.size()) {
             round_.resize((size_t) card + 1);
@@ -155,11 +158,11 @@ private:
         for (const int b : rnd) if (b == slot) return true;
         return false;
     }
-    mutable std::recursive_mutex mu_;   ///< slot_lines calls slot_line: recursive; guards all the state below
-    std::vector<SlotTally> tally_;
-    std::vector<std::vector<int>> round_;   ///< one round per card: its slots that had a window in it
-    std::vector<LookupCounts> look0_;       ///< per card: the counts its last lookups_begin/end read
-    Clock::time_point last_{};
+    mutable basalt::core::RecursiveMutex mu_;   ///< slot_lines calls slot_line: recursive; guards all the state below
+    BASALT_GUARDED_BY(mu_) std::vector<SlotTally> tally_;
+    BASALT_GUARDED_BY(mu_) std::vector<std::vector<int>> round_;   ///< one round per card: its slots that had a window in it
+    BASALT_GUARDED_BY(mu_) std::vector<LookupCounts> look0_;       ///< per card: the counts its last lookups_begin/end read
+    BASALT_GUARDED_BY(mu_) Clock::time_point last_{};
 };
 
 }  // namespace basalt::program::serve

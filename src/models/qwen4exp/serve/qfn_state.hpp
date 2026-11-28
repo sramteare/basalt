@@ -32,6 +32,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
+#include "basalt/core/thread_annotations.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/core/model_file.hpp"
@@ -395,8 +396,11 @@ private:
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
     // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
     // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
-    std::mutex part_mu{};
-    std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
+    basalt::core::Mutex part_mu{};
+    BASALT_GUARDED_BY(part_mu) std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
+    // not GUARDED_BY: set at init (conversation.cpp:633), refilled under part_mu in prompt_parts_reset
+    // (qfn_restore.cpp:332); each layer-split stage's on_stage_chunk reads and writes only its own element [i]
+    // (conversation.cpp:723-724), which GUARDED_BY cannot express
     std::vector<int64_t> part_next{};
     bool all_experts_resident{};
     // --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays empty

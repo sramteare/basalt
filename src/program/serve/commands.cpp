@@ -10,15 +10,18 @@ struct BusyClock {
     double& total;
     bool& on;
     Clock::time_point t0;
-    std::mutex& mu;   // guards `total` and `on` (busy_now reads them from another thread), taken around the writes only
-    BusyClock(double& total_, bool& on_, Clock::time_point& from, std::mutex& mu_)
+    basalt::core::Mutex& mu;   // guards `total` and `on` (busy_now reads them from another thread), taken around the writes only
+    // not analysed: call sites bind `total`/`on` by reference before the lock is taken (it is taken here),
+    // which -Wthread-safety flags although the analysis cannot follow the writes through the references
+    BASALT_NO_THREAD_SAFETY_ANALYSIS
+    BusyClock(double& total_, bool& on_, Clock::time_point& from, basalt::core::Mutex& mu_)
         : total(total_), on(on_), t0(Clock::now()), mu(mu_) {
-        std::lock_guard<std::mutex> lk(mu);
+        basalt::core::LockGuard<basalt::core::Mutex> lk(mu);
         from = t0;
         on = true;
     }
-    ~BusyClock() {
-        std::lock_guard<std::mutex> lk(mu);
+    ~BusyClock() BASALT_NO_THREAD_SAFETY_ANALYSIS {
+        basalt::core::LockGuard<basalt::core::Mutex> lk(mu);
         total += std::chrono::duration<double>(Clock::now() - t0).count();
         on = false;
     }
