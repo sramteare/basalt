@@ -1658,6 +1658,28 @@ target_link_libraries(console_stats_test PRIVATE warnings)
 basalt_embed_manifest(console_stats_test)
 basalt_cpu_test(NAME console_stats_test COMMAND console_stats_test)
 set_tests_properties(console_stats_test PROPERTIES TIMEOUT 60)
+# the command thread's card lock (CardHold vs a fake card worker): a stress of the lock code itself (CPU only).
+# tiers supplies the Runtime base's out-of-line member constructors (ConversationStore, CheckpointDeferral) and the
+# CUDA runtime headers state.hpp includes; no model library (the precedent is host_registration_test's tiers link).
+add_executable(card_hold_test tests/program/card_hold_test.cpp)
+target_include_directories(card_hold_test PRIVATE src/program/serve)
+target_link_libraries(card_hold_test PRIVATE tiers warnings)
+basalt_embed_manifest(card_hold_test)
+basalt_cpu_test(NAME card_hold_test COMMAND card_hold_test)
+set_tests_properties(card_hold_test PROPERTIES TIMEOUT 60)
+if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+# the same stress under ThreadSanitizer, so a data race in the lock dance fails the run. The libraries it links are
+# not instrumented, so a race inside THEM may go unseen; the test's code and state.hpp's inline CardHold are.
+add_executable(card_hold_tsan_test tests/program/card_hold_test.cpp)
+target_include_directories(card_hold_tsan_test PRIVATE src/program/serve)
+target_link_libraries(card_hold_tsan_test PRIVATE tiers warnings)
+target_compile_options(card_hold_tsan_test PRIVATE -fsanitize=thread -g -O1)
+target_link_options(card_hold_tsan_test PRIVATE -fsanitize=thread)
+basalt_embed_manifest(card_hold_tsan_test)
+basalt_cpu_test(NAME card_hold_tsan_test COMMAND card_hold_tsan_test)
+set_tests_properties(card_hold_tsan_test PROPERTIES TIMEOUT 120 ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:exitcode=66")
+set_property(TEST card_hold_tsan_test APPEND PROPERTY LABELS tsan)
+endif()
 # a sent pick's log probability and the row's likeliest tokens (CPU only)
 add_executable(logprobs_test tests/program/logprobs_test.cpp)
 target_include_directories(logprobs_test PRIVATE src/program/serve include)
