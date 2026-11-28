@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <sstream>
 
@@ -98,16 +99,19 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (!eq && i + 1 < argc) {   // the server splits --flag=VALUE into two words: consume the next only when it is a value
                 const std::string nx = argv[i + 1];
                 char* e = nullptr;
-                const double x = std::strtod(nx.c_str(), &e);
-                if (nx == "all" || (e != nx.c_str() && *e == '\0' && x > 0.0)) { v = nx; ++i; }
+                std::strtod(nx.c_str(), &e);   // whatever its value: a number is this flag's word, judged below
+                if (nx == "all" || (e != nx.c_str() && *e == '\0')) { v = nx; ++i; }
             }
             if (eq && v.empty()) { basalt::log::error("basalt", "--gap-warnings: N > 0 or all"); return 2; }
-            if (!v.empty()) {   // =all: no per-slot limit; =N: the bar in ms
+            if (!v.empty()) {   // all: no per-slot limit; N: the bar in ms, a finite number > 0
                 if (v == "all") d.gap_warnings_all = true;
                 else {
                     char* end = nullptr;
                     const double bar = std::strtod(v.c_str(), &end);
-                    if (!(end != v.c_str() && *end == '\0' && bar > 0.0)) { basalt::log::error("basalt", "--gap-warnings: N > 0 or all"); return 2; }
+                    if (!(end != v.c_str() && *end == '\0' && std::isfinite(bar) && bar > 0.0)) {
+                        basalt::log::error("basalt", "--gap-warnings: N > 0 or all");
+                        return 2;
+                    }
                     d.gap_warnings_bar_ms = bar;
                 }
             }

@@ -211,24 +211,25 @@ void all_and_cap() {
 void request_summaries() {
     GapWarnings h;
     h.configure(true);
-    CHECK(h.request_summary(0).empty());
+    CHECK(h.take_request_summary(0).empty());
     h.request_begin(0);
-    CHECK(h.request_summary(0).empty());
+    CHECK(h.take_request_summary(0).empty());
     CHECK(h.on_window(rec(0, 100, tp(0))));   // cause other
     WindowRecord k = rec(0, 80, tp(100));
     k.window_ms = 5;
     k.kv_ms = 70;   // cause kv
     CHECK(h.on_window(k));
     CHECK(!h.on_window(rec(0, 20, tp(200))));   // under the bar: not in the request tally
-    CHECK(h.request_summary(0) ==
+    CHECK(h.take_request_summary(0) ==
           "basalt gap: warning: summary slot=0 over_bar=2 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=1 "
           "emit=0 idle=0 command=0 other=1\n");
-    CHECK(h.request_summary(1).empty());   // per slot
+    CHECK(h.take_request_summary(0).empty());   // taking it resets the tally: it prints once
+    CHECK(h.take_request_summary(1).empty());   // per slot
     h.request_begin(0);
-    CHECK(h.request_summary(0).empty());   // a new request starts from zero
+    CHECK(h.take_request_summary(0).empty());   // a new request starts from zero
     h.configure(false);
     CHECK(h.on_window(rec(2, 100, tp(300))));
-    CHECK(h.request_summary(2).empty());   // gap warnings off: no summary
+    CHECK(h.take_request_summary(2).empty());   // gap warnings off: no summary
 }
 
 void parts_difference() {

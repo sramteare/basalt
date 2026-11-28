@@ -225,8 +225,10 @@ Flow Request::decode_loop(B& b) {
         prev_emit = emitted;
         idle0 = runtime_.gap_idle_ms;
         armed = true;
-        runtime_.decode_busy_s += rec.window_ms / 1000;
-        runtime_.decode_tokens += produced_n - sent0;
+        if (!first_win) {
+            runtime_.decode_busy_s += rec.window_ms / 1000;
+            runtime_.decode_tokens += produced_n - sent0;
+        }
         tier.finish();
         runtime_.stats_window(slot_b, T - 1 - e0, a - e0, (int) (produced_n - sent0));
         runtime_.stats_lookups_end();

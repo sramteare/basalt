@@ -157,9 +157,12 @@ public:
     }
 
     /// One warning line with the request's over-bar gaps by cause; empty when gap warnings are off or it had none.
-    std::string request_summary(int slot) const {
-        if (!enabled_ || slot < 0 || slot >= kMaxSlots) return "";
-        const RequestTally& q = req_[slot];
+    /// Takes the slot's tally with it: reset whether or not a line came out, so the summary can print only once.
+    std::string take_request_summary(int slot) {
+        if (slot < 0 || slot >= kMaxSlots) return "";
+        const RequestTally q = req_[slot];
+        req_[slot] = RequestTally{};
+        if (!enabled_) return "";
         int64_t over = 0;
         for (int c = 0; c < kCauses; ++c) over += q.counts[c];
         if (over == 0) return "";

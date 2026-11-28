@@ -299,7 +299,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
-    if (const std::string sum = gaps.request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
+    if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     basalt::protocol::emit("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
                            std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                            (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
@@ -397,7 +397,8 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
             if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
             if (!r.ok()) return failed(r.message);
             if (w.have_parts) slot_session(b).window_parts(wp1);
-            decode_busy_s += win_ms / 1000; gap_work_ms += win_ms;   // once per decode_window call
+            decode_busy_s += win_ms / 1000;
+            gap_work_ms += win_ms;   // once per decode_window call
             w.win_ms = win_ms;
             if (w.have_parts) w.parts = parts_diff(wp1, wp0);
             if (!slot_window_finish(b, w)) return false;
@@ -466,7 +467,8 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         }
         if (rt_on) rt_call.decode += std::chrono::duration<double, std::milli>(Clock::now() - rt_t0).count();
         if (have_parts) ss[0]->window_parts(wp1);
-        decode_busy_s += win_ms / 1000; gap_work_ms += win_ms;   // once per call: a group counts once, not once per slot
+        decode_busy_s += win_ms / 1000;
+        gap_work_ms += win_ms;   // once per call: a group counts once, not once per slot
         for (const size_t i : group) {
             wins[i].win_ms = win_ms;
             wins[i].have_parts = have_parts;
