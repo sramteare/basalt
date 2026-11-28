@@ -7,7 +7,7 @@
         the expert map's sample: one home digit per sampled expert (0 VRAM, 1 peer card, 2 RAM, 3 file) and its
         lookups since the last XMAP line
     XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
-        decode_tokens=... last=... slots=...
+        decode_tokens=... last=... last_cards=... slots=...
         the decode-gap warnings (src/program/serve/decode_gaps.hpp): the over-bar gap counts by cause, the latest
         gaps and the last gap of every slot, at most once a second.
         decode_busy_s and decode_tokens cover the decode windows only (not prompt reads, not a solo request's
@@ -63,7 +63,10 @@ def parse_xgap(line: str) -> dict | None:
     """An XGAP line as its fields, the times still the engine's steady ms; None when it is not one, a field does
     not parse or a required counts name is repeated or missing.  An optional cause (GAP_OPTIONAL) is read when the
     line has it and 0 when it does not, so the result's counts hold every cause name.  An unknown key or an unknown
-    counts name is ignored: a newer engine's addition.  A last= site is kept whole even when it holds a ':'."""
+    counts name is ignored: a newer engine's addition.  A last= site is kept whole even when it holds a ':'.  Each
+    last= entry carries its "card" read from last_cards= (the same entries' cards, -1: None); the key is a newer
+    engine's addition: when it is absent, an entry is not an int, or its entry count differs from last=,
+    every card is None."""
     f = line.split()
     if not f or f[0] != "XGAP":
         return None
@@ -93,6 +96,18 @@ def parse_xgap(line: str) -> dict | None:
         last = [] if w["last"] == "-" else [
             {"slot": int(p[0]), "t_ms": int(p[1]), "gap_ms": float(p[2]), "cause": p[3], "site": p[4]}
             for p in (e.split(":", 4) for e in w["last"].split(";"))]
+        lcards = w.get("last_cards")   # the cards of the same last= entries: an older engine prints no such key
+        cards = lcards.split(";") if lcards is not None else None
+        if cards is not None and len(cards) != len(last):
+            cards = None                # an entry count that does not match last=: unusable, every card None
+        if cards is not None:
+            try:
+                cards = [int(c) for c in cards]   # an entry that is not an int: unusable too, every card None
+            except ValueError:
+                cards = None
+        for i, g in enumerate(last):
+            c = cards[i] if cards is not None else -1
+            g["card"] = None if c == -1 else c
         slots = {} if w["slots"] == "-" else {p[0]: float(p[1]) for p in (e.split(":") for e in w["slots"].split(","))}
         return {"v": int(w["v"]), "enabled": w["enabled"] == "1", "bar_ms": float(w["bar_ms"]),
                 "now_ms": int(w["now_ms"]), "start_ms": int(w["start_ms"]),

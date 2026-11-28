@@ -3,13 +3,13 @@
 // slot and calls on_window; the cause picker, the counters, the line limiter and the XGAP text live here.  The
 // gap warning lines wait in a queue the command thread drains with take_lines().
 //
-//   slot=... cause=... gap_ms=... bar_ms=... site=... window_ms=... round_ms=... ... t=... suppressed=...
+//   slot=... cause=... gap_ms=... bar_ms=... site=... card=... window_ms=... round_ms=... ... t=... suppressed=...
 //       a warning line per over-bar gap: at most one per (slot, cause) per second (unless `all`) and at most 1000
 //       lines per hour, then one "gap warnings capped for this hour" line; at the next hour one line with how many
 //       were dropped.  A `kv` gap is counted but never makes a line (making KV room is normal work); a `loan`
 //       gap does: the wait happened while a prompt or encoder read held the slot's card cache.
 //   XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
-//       decode_tokens=... last=... slots=...
+//       decode_tokens=... last=... last_cards=... slots=...
 //       the state line, at most once a second and only when a window was judged since the last line (xgap_due,
 //       xgap_line) - its slots= and decode totals are a live gauge, so they refresh while decoding runs under the
 //       bar too
@@ -55,6 +55,7 @@ inline const char* cause_name(GapCause c) {
 /// One decode window of one slot, filled once by the shared serve code and passed by reference.  Times in ms.
 struct WindowRecord {
     int slot = 0;
+    int card = -1;               ///< the slot's card, -1 when not known (solo windows, a model without cards)
     const char* site = "";             ///< trace::site_name of the window ("decode_window" solo, "batch_window")
     GapClock::time_point emitted{};   ///< when its token line was written (end of the emit)
     double gap_ms = -1;                ///< since the slot's previous emit; < 0: no previous emit (no gap to judge)
@@ -126,6 +127,7 @@ public:
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         for (int s = 0; s < kMaxSlots; ++s) {
             last_gap_[s] = -1;
+            req_card_[s] = -1;
             for (const GapCause c : kNamed) {
                 last_line_ms_[s][(int) c] = kNoLine;
                 suppressed_[s][(int) c] = 0;
@@ -148,6 +150,7 @@ public:
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         if (r.excluded || r.gap_ms < 0 || r.slot < 0 || r.slot >= kMaxSlots) return false;
         last_gap_[r.slot] = r.gap_ms;
+        req_card_[r.slot] = r.card;   // the request's card: the latest judged window's
         ++version_;   // every judged window moves the XGAP gauge, also the ones under the bar
         if (r.gap_ms <= bar_ms_) return false;
         const GapCause cause = pick_cause(r);
@@ -173,7 +176,9 @@ public:
     /// A request starts in `slot`: its tally (the over-bar gaps by cause and the max gap) starts from zero.
     void request_begin(int slot) {
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
-        if (slot >= 0 && slot < kMaxSlots) req_[slot] = RequestTally{};
+        if (slot < 0 || slot >= kMaxSlots) return;
+        req_[slot] = RequestTally{};
+        req_card_[slot] = -1;
     }
 
     /// One warning line with the request's over-bar gaps by cause; empty when gap warnings are off or it had none.
@@ -182,15 +187,17 @@ public:
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         if (slot < 0 || slot >= kMaxSlots) return "";
         const RequestTally q = req_[slot];
+        const int card = req_card_[slot];
         req_[slot] = RequestTally{};
+        req_card_[slot] = -1;
         if (!enabled_) return "";
         int64_t over = 0;
         for (const GapCause c : kNamed) over += q.counts[(int) c];
         if (over == 0) return "";
         return basalt::log::render(basalt::log::Level::warning, "basalt gap",
-                                   "summary slot=%d over_bar=%lld gap_max_ms=%.1f window_gpu=%lld cpu_offload=%lld "
+                                   "summary slot=%d card=%d over_bar=%lld gap_max_ms=%.1f window_gpu=%lld cpu_offload=%lld "
                                    "kv=%lld emit=%lld idle=%lld command=%lld other=%lld loan=%lld",
-                                   slot, (long long) over, q.gap_max_ms, (long long) q.counts[0],
+                                   slot, card, (long long) over, q.gap_max_ms, (long long) q.counts[0],
                                    (long long) q.counts[1], (long long) q.counts[2], (long long) q.counts[3],
                                    (long long) q.counts[4], (long long) q.counts[5], (long long) q.counts[6],
                                    (long long) q.counts[(int) GapCause::loan]);
@@ -226,6 +233,13 @@ public:
                 s += (i ? ";" : "") + std::to_string(g.slot) + ":" + std::to_string(g.t_ms) + ":" + num1(g.gap_ms) +
                      ":" + cause_name(g.cause) + ":" + g.site;
             }
+        }
+        s += " last_cards=";   // the same entries' cards, same order: -1 unknown, - when last= is -
+        if (last_n_ == 0) {
+            s += "-";
+        } else {
+            for (int i = 0; i < last_n_; ++i)
+                s += (i ? ";" : "") + std::to_string(last_[(last_head_ + i) % kLastRing].card);
         }
         s += " slots=";
         int shown = 0;
@@ -289,6 +303,7 @@ private:
     };
     struct LastGap {
         int slot = 0;
+        int card = -1;
         int64_t t_ms = 0;
         double gap_ms = 0;
         GapCause cause = GapCause::other;
@@ -308,6 +323,7 @@ private:
     BASALT_REQUIRES(mu_) void note_last(const WindowRecord& r, GapCause cause) {
         LastGap g;
         g.slot = r.slot;
+        g.card = r.card;
         g.t_ms = steady_ms(r.emitted);
         g.gap_ms = r.gap_ms;
         g.cause = cause;
@@ -354,18 +370,18 @@ private:
             const char* site = r.site ? r.site : "";
             line = r.have_parts
                        ? basalt::log::render(basalt::log::Level::warning, "basalt gap",
-                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
+                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s card=%d window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f gpu_wait_ms=%.1f "
                                              "cpu_offload_ms=%.1f host_ms=%.1f launch_ms=%.1f t=%lld suppressed=%lld",
-                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
+                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.card, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.parts.gpu_wait_ms,
                                              r.parts.cpu_offload_ms, r.parts.host_ms, r.parts.launch_ms,
                                              (long long) now, (long long) sup)
                        : basalt::log::render(basalt::log::Level::warning, "basalt gap",
-                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
+                                             "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s card=%d window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f t=%lld "
                                              "suppressed=%lld",
-                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.window_ms, r.round_ms,
+                                             r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.card, r.window_ms, r.round_ms,
                                              r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, (long long) now,
                                              (long long) sup);
         }
@@ -382,6 +398,7 @@ private:
     BASALT_GUARDED_BY(mu_) int64_t counts_[(int) GapCause::kCount] = {};
     BASALT_GUARDED_BY(mu_) double last_gap_[kMaxSlots];               ///< the slot's last gap, -1 when it had none
     BASALT_GUARDED_BY(mu_) RequestTally req_[kMaxSlots];              ///< the current request's tally per slot
+    BASALT_GUARDED_BY(mu_) int req_card_[kMaxSlots];                  ///< the current request's card per slot: the latest judged window's
     BASALT_GUARDED_BY(mu_) int64_t last_line_ms_[kMaxSlots][(int) GapCause::kCount];   ///< when the pair last made a line
     BASALT_GUARDED_BY(mu_) int64_t suppressed_[kMaxSlots][(int) GapCause::kCount];   ///< lines dropped for the pair since its last line
     BASALT_GUARDED_BY(mu_) int64_t lines_ = 0;                        ///< gap warning lines made in the current hour window, against the cap

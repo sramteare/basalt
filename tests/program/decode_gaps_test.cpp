@@ -182,7 +182,7 @@ void lines_and_limits() {
     const std::vector<std::string> l = h.take_lines();
     CHECK(l.size() == 1);
     CHECK(l.empty() ||
-          l[0] == "basalt gap: warning: slot=0 cause=window_gpu gap_ms=200.0 bar_ms=50 site=decode_window "
+          l[0] == "basalt gap: warning: slot=0 cause=window_gpu gap_ms=200.0 bar_ms=50 site=decode_window card=-1 "
                   "window_ms=120.0 round_ms=0.0 emit_ms=10.0 kv_ms=0.0 idle_ms=0.0 command_ms=0.0 gpu_wait_ms=85.0 "
                   "cpu_offload_ms=30.0 host_ms=7.0 launch_ms=3.0 t=1000 suppressed=0\n");
     WindowRecord s = rec(0, 100, tp(1500));
@@ -260,14 +260,24 @@ void request_summaries() {
     k.window_ms = 5;
     k.kv_ms = 70;   // cause kv
     CHECK(h.on_window(k));
-    CHECK(!h.on_window(rec(0, 20, tp(200))));   // under the bar: not in the request tally
+    WindowRecord u = rec(0, 20, tp(200));
+    u.card = 2;   // under the bar: not in the request tally, but the latest judged window: its card shows
+    CHECK(!h.on_window(u));
     CHECK(h.take_request_summary(0) ==
-          "basalt gap: warning: summary slot=0 over_bar=2 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=1 "
+          "basalt gap: warning: summary slot=0 card=2 over_bar=2 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=1 "
+          "emit=0 idle=0 command=0 other=1 loan=0\n");
+    CHECK(h.on_window(rec(0, 100, tp(210))));   // taking the summary resets the card too: this window has none
+    CHECK(h.take_request_summary(0) ==
+          "basalt gap: warning: summary slot=0 card=-1 over_bar=1 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=0 "
           "emit=0 idle=0 command=0 other=1 loan=0\n");
     CHECK(h.take_request_summary(0).empty());   // taking it resets the tally: it prints once
     CHECK(h.take_request_summary(1).empty());   // per slot
     h.request_begin(0);
     CHECK(h.take_request_summary(0).empty());   // a new request starts from zero
+    CHECK(h.on_window(rec(0, 100, tp(250))));   // the card resets with the request: this window has none
+    CHECK(h.take_request_summary(0) ==
+          "basalt gap: warning: summary slot=0 card=-1 over_bar=1 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=0 "
+          "emit=0 idle=0 command=0 other=1 loan=0\n");
     h.configure(false);
     CHECK(h.on_window(rec(2, 100, tp(300))));
     CHECK(h.take_request_summary(2).empty());   // gap warnings off: no summary
@@ -295,7 +305,7 @@ void xgap_text() {
     CHECK(e.xgap_line(tp(5), tp(1)) ==
           "XGAP v=1 enabled=0 bar_ms=50 now_ms=5 start_ms=1 "
           "counts=window_gpu:0,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0 "
-          "gap_max_ms=0.0 decode_busy_s=0.000 decode_tokens=0 last=- slots=-\n");
+          "gap_max_ms=0.0 decode_busy_s=0.000 decode_tokens=0 last=- last_cards=- slots=-\n");
 
     GapWarnings h;
     h.configure(true);
@@ -320,7 +330,19 @@ void xgap_text() {
           "XGAP v=1 enabled=1 bar_ms=50 now_ms=2000 start_ms=0 "
           "counts=window_gpu:1,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0 "
           "gap_max_ms=120.0 decode_busy_s=0.500 decode_tokens=10 "
-          "last=0:1000:120.0:window_gpu:decode_window slots=0:120.0,3:10.0\n");
+          "last=0:1000:120.0:window_gpu:decode_window last_cards=-1 slots=0:120.0,3:10.0\n");
+    std::vector<std::string> w0 = h.take_lines();   // slot 0's warning line: its card stayed the default -1
+    CHECK(w0.size() == 1 && !w0.empty() && w0[0].find("site=decode_window card=-1 ") != std::string::npos);
+    WindowRecord c1 = r;
+    c1.slot = 1;
+    c1.card = 1;
+    c1.emitted = tp(2100);   // over the bar on card 1: the next line holds both entries' cards
+    CHECK(h.on_window(c1));
+    const std::string x = h.xgap_line(tp(3000), tp(0));
+    CHECK(x.find("last=0:1000:120.0:window_gpu:decode_window;1:2100:120.0:window_gpu:decode_window "
+                 "last_cards=-1;1 slots=") != std::string::npos);
+    const std::vector<std::string> w1 = h.take_lines();
+    CHECK(w1.size() == 1 && !w1.empty() && w1[0].find("site=decode_window card=1 ") != std::string::npos);
     GapWarnings f;   // bar_ms is printed with %g: a fractional bar shows whole, 50 still prints as 50
     f.configure(true, 12.5);
     CHECK(f.xgap_line(tp(1), tp(0)).find(" bar_ms=12.5 ") != std::string::npos);

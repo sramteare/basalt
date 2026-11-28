@@ -246,6 +246,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         const Clock::time_point now = Clock::now();
         WindowRecord rec;
         rec.slot = b;
+        rec.card = slot_card(b);
         rec.site = "batch_window";
         rec.emitted = now;
         rec.emit_ms = std::max(0.0, gap_emit_ms - sl.emit0);

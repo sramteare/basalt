@@ -141,9 +141,9 @@ class Lines(unittest.TestCase):
                                        "command": 0, "other": 0, "loan": 0})   # no loan on the line: the parser gives 0
         self.assertEqual((h["gap_max_ms"], h["decode_busy_s"], h["decode_tokens"]), (12.5, 3.25, 812))
         self.assertEqual(h["last"], [{"slot": 2, "t_ms": 4900, "gap_ms": 60.0, "cause": "window_gpu",
-                                      "site": "decode_window"},
+                                      "site": "decode_window", "card": None},
                                      {"slot": 0, "t_ms": 4000, "gap_ms": 51.5, "cause": "emit",
-                                      "site": "batch_window"}])
+                                      "site": "batch_window", "card": None}])
         self.assertEqual(h["slots"], {"0": 12.5, "2": 9.0})
         empty = parse_xgap(XGAP.replace("last=2:4900:60.0:window_gpu:decode_window;0:4000:51.5:emit:batch_window",
                                         "last=-").replace("slots=0:12.5,2:9.0", "slots=-"))
@@ -166,6 +166,15 @@ class Lines(unittest.TestCase):
         self.assertEqual(parse_xgap(with_loan)["counts"]["loan"], 4)
         self.assertEqual(parse_xgap(with_loan)["counts"]["other"], 0)
         self.assertIsNone(parse_xgap(with_loan.replace("loan:4", "loan:4,loan:5")))   # loan repeated: reject the line
+
+    def test_the_xgap_parser_reads_the_cards_of_the_last_entries(self):
+        with_cards = XGAP.replace(" slots=", " last_cards=1;-1 slots=")   # the pool's engine: slot 2 ran on card 1
+        self.assertEqual([g["card"] for g in parse_xgap(with_cards)["last"]], [1, None])
+        short = XGAP.replace(" slots=", " last_cards=1 slots=")   # fewer entries than last=: the key is unusable
+        self.assertEqual([g["card"] for g in parse_xgap(short)["last"]], [None, None])
+        junk = XGAP.replace(" slots=", " last_cards=1;zz slots=")   # an entry that is not an int: unusable too
+        self.assertEqual([g["card"] for g in parse_xgap(junk)["last"]], [None, None])
+        self.assertEqual([g["card"] for g in parse_xgap(XGAP)["last"]], [None, None])   # origin format: no key
 
     def test_the_gaps_place_the_engine_clock_on_the_receive_time(self):
         c = ConsoleLines(clock=lambda: 1000.0)
