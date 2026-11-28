@@ -3,7 +3,7 @@
 // Three settings mean the same in the server, the engine, basalt-bench and basalt-probe:
 //   gpu         unset: the first visible card alone (one warning names the others when there are any);
 //               A,B,...: exactly these cards, in this order, the first is the main card; all: every visible card, in order;
-//   gpu-mode    peer, split or tensor: what the cards do together. Required with two or more cards, refused with one;
+//   gpu-mode    peer, split, pool or tensor: what the cards do together. Required with two or more cards, refused with one;
 //   gpu-share   one positive number per card, in the order of gpu: their relative shares. Refused with one card.
 // Nothing is picked for the user: a setting the run cannot honour is refused with the reason (design/multi-gpu.md).
 // Cards are numbered as nvidia-smi numbers them; under CUDA_VISIBLE_DEVICES the numbers count within that list. The
@@ -28,8 +28,8 @@ struct GpuCard {
 };
 
 /// What the cards do together: One is a single card (no gpu-mode).
-enum class GpuMode { One, Peer, Split, Tensor };
-/// "" for One, else "peer", "split" or "tensor".
+enum class GpuMode { One, Peer, Split, Tensor, Pool };
+/// "" for One, else "peer", "split", "pool" or "tensor".
 const char* gpu_mode_name(GpuMode m);
 
 /// The `gpu` setting as written.
@@ -43,7 +43,7 @@ struct GpuSpec {
 /// Parses "", "all" or "A,B,..."; false with `err` naming what is wrong.
 bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err);
 
-/// Parses "" (One) or "peer", "split" or "tensor"; false with `err` for anything else.
+/// Parses "" (One) or "peer", "split", "pool" or "tensor"; false with `err` for anything else.
 bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
 /// Whether the card can be the main card: compute capability 12.0, or unknown (nothing to check against).
@@ -74,6 +74,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    int pool = 0;                   ///< its most cards in pool mode: one full replica of the model on each card
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the

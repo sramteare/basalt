@@ -116,7 +116,7 @@ NvmlCards read_nvml() {
 }  // namespace
 
 const char* gpu_mode_name(GpuMode m) {
-    return m == GpuMode::Peer ? "peer" : m == GpuMode::Split ? "split" : m == GpuMode::Tensor ? "tensor" : "";
+    return m == GpuMode::Peer ? "peer" : m == GpuMode::Split ? "split" : m == GpuMode::Tensor ? "tensor" : m == GpuMode::Pool ? "pool" : "";
 }
 
 bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err) {
@@ -145,9 +145,9 @@ bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err) {
     out = GpuMode::One;
     const std::string t = trim(text);
     if (t.empty()) return true;
-    for (GpuMode m : {GpuMode::Peer, GpuMode::Split, GpuMode::Tensor})
+    for (GpuMode m : {GpuMode::Peer, GpuMode::Split, GpuMode::Tensor, GpuMode::Pool})
         if (t == gpu_mode_name(m)) { out = m; return true; }
-    err = "gpu-mode \"" + t + "\": expected peer, split or tensor; see docs/configuration/gpus.md";
+    err = "gpu-mode \"" + t + "\": expected peer, split, pool or tensor; see docs/configuration/gpus.md";
     return false;
 }
 
@@ -247,8 +247,11 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         return c;
     }
     if (mode == GpuMode::One)
-        return refuse("gpu " + shown + " names " + std::to_string(count) + " cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        return refuse("gpu " + shown + " names " + std::to_string(count) + " cards: set gpu-mode to peer, split, pool or tensor; see docs/configuration/gpus.md");
     c.mode = mode;
+    // pool places every session on one whole card: the shares would mean nothing
+    if (mode == GpuMode::Pool && !trim(share_text).empty())
+        return refuse("gpu-share: gpu-mode pool places sessions by card load; it takes no shares");
     if (!trim(share_text).empty()) {
         std::vector<double> shares;
         if (!parse_shares(share_text, count, shares))
@@ -258,7 +261,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         for (double v : shares) sum += v;
         for (double v : shares) c.shares.push_back(v / sum);
     }
-    // the cards after the main one: a peer takes this build's capability, or sm_89 in a -DPEER_ADA=ON build; split and tensor this capability only
+    // the cards after the main one: a peer takes this build's capability, or sm_89 in a -DPEER_ADA=ON build; split, pool and tensor this capability only
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
@@ -268,7 +271,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
                               (ada ? "; peer takes sm_89 in a -DPEER_ADA=ON build" : "; peer runs on " + core::cuda_cc_name() + " cards"));
         } else if (!gpu_main_supported(g)) {
-            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
+            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split, pool and tensor run on " + core::cuda_cc_name() + " cards" +
                           (ada ? " (peer takes sm_89 in a -DPEER_ADA=ON build)" : ""));
         }
     }
@@ -278,13 +281,13 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const GpuModes& m, const std::vector<GpuCard>& visible) {
     if (c.mode == GpuMode::One) return {};
     const char* name = gpu_mode_name(c.mode);
-    const int most = c.mode == GpuMode::Peer ? m.peer : c.mode == GpuMode::Split ? m.split : m.tensor;
+    const int most = c.mode == GpuMode::Peer ? m.peer : c.mode == GpuMode::Split ? m.split : c.mode == GpuMode::Pool ? m.pool : m.tensor;
     const std::string head = std::string("gpu-mode ") + name + ": " + model;
     if (most == 0) {
         std::string runs;
-        const char* names[3] = {"peer", "split", "tensor"};
-        const int takes[3] = {m.peer, m.split, m.tensor};
-        for (int i = 0; i < 3; ++i)
+        const char* names[4] = {"peer", "split", "pool", "tensor"};
+        const int takes[4] = {m.peer, m.split, m.pool, m.tensor};
+        for (int i = 0; i < 4; ++i)
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
         return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
     }

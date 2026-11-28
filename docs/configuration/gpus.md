@@ -9,7 +9,7 @@ in `basalt` itself, in `basalt-bench` and in `basalt-probe`.
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `pool`, `tensor` | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -36,15 +36,16 @@ the shares, and checks the model's modes without loading it.
   experts of a mixture of experts, read the last layers of a long prompt, or both.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
+- **pool:** a full copy of the model on each card; each session runs on one card, placed by load. No shares.
 - **tensor:** every layer sharded across the cards. The name is reserved; no model runs it yet.
 
-| Model | peer | split | tensor |
-| --- | --- | --- | --- |
-| [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#cards) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | refused | refused |
-| [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | refused | refused |
-| [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | 2 cards | refused |
-| [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
+| Model | peer | split | pool | tensor |
+| --- | --- | --- | --- | --- |
+| [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#cards) | up to 4 cards: experts and prompt layers | up to 8 cards | up to 2 cards (being built) | refused |
+| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | refused | refused | refused |
+| [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | refused | refused | refused |
+| [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | 2 cards | refused | refused |
+| [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: Hy4-flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
@@ -132,7 +133,7 @@ What such a peer does:
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
   on the Blackwell card, so an NVFP4 pack's FP4 experts are main-card only.
 - Only Flash-Next's peer kernels are built for it; the other models refuse an sm_89 card. Split and tensor need sm_120 cards
-  (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
+  (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split, pool and tensor run on sm_120 cards`).
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
 welcome ([community](../community.md)).

@@ -22,14 +22,14 @@ void slot_counts() {
     ConsoleStats s;
     s.on = true;
     // a solo window of slot 0: 3 drafts, 2 kept, 3 tokens sent; its lookups are its own
-    s.lookups_begin({0, 0, 0, 0});
-    s.window(0, 3, 2, 3);
-    s.lookups_end({8, 10, 2, 1});
+    s.lookups_begin(0, {0, 0, 0, 0});
+    s.window(0, 0, 3, 2, 3);
+    s.lookups_end(0, {8, 10, 2, 1});
     // a round of slots 0 and 2: both get its lookups
-    s.lookups_begin({8, 10, 2, 1});
-    s.window(0, 2, 2, 3);
-    s.window(2, 1, 0, 1);
-    s.lookups_end({14, 20, 2, 1});
+    s.lookups_begin(0, {8, 10, 2, 1});
+    s.window(0, 0, 2, 2, 3);
+    s.window(0, 2, 1, 0, 1);
+    s.lookups_end(0, {14, 20, 2, 1});
     const SlotTally* a = s.slot(0);
     const SlotTally* c = s.slot(2);
     CHECK(a && c && s.slot(1) && s.slot(1)->windows == 0);
@@ -49,10 +49,10 @@ void slot_counts() {
     CHECK(s.slot(0)->windows == 0 && s.slot(0)->positions == 0);
     CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 -\n");
     // accepted never above offered, positions past the table clipped
-    s.window(0, 40, 50, 41);
+    s.window(0, 0, 40, 50, 41);
     CHECK(s.slot(0)->positions == SlotTally::kPositions && s.slot(0)->accepted[SlotTally::kPositions - 1] == 1);
     // a window outside any round adds no lookups
-    s.window(1, 0, 0, 1);
+    s.window(0, 1, 0, 0, 1);
     CHECK(s.slot(1)->look.lookups == 0);
 }
 

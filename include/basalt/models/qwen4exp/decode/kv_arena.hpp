@@ -6,12 +6,18 @@
 // layout is page-major ([page][kv_head][page_size][...]), so the first `n` pages of every array are a prefix of it.
 #pragma once
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace basalt::core {
+
+/// Where the wall time of one `KvArena::map` went: the driver calls that back the pages (`vmm_ms`), and the zeroing and
+/// the table fill issued after them (`fill_ms`), including the caller's wait for the stream that carries them.
+struct KvMapTimes { double vmm_ms = 0, fill_ms = 0; };
 
 class KvArena {
 public:
@@ -50,7 +56,14 @@ public:
     /// Backs at least the first `cells` cells (whole pages, at most the context).  The new bytes are zeroed on the
     /// legacy stream before this returns, so a fresh page reads as a page a fresh session zeroed.  On failure what was
     /// mapped stays and `err` says why.
-    bool map(int64_t cells, std::string& err);
+    ///
+    /// With a `stream`, the zeroing and the fill of a table array are ISSUED on it and the device is NOT synchronized:
+    /// the caller synchronizes the stream.  `contents` is pageable host memory, so the async copy returns once the
+    /// bytes are staged into the driver's buffer rather than when they have landed, and stays ordered on `stream`
+    /// behind the memset; it is deliberately not pinned here.  Without a stream (null, the default) the bytes are
+    /// zeroed and copied on the legacy stream and the whole device is synchronized before this returns, as before.
+    /// `times`, when given, adds up the milliseconds of the driver calls and of the fill.
+    bool map(int64_t cells, std::string& err, cudaStream_t stream = nullptr, KvMapTimes* times = nullptr);
     /// Gives back the backing past the first `cells` cells, as far as whole mappings allow (a mapping that also holds
     /// cells below `cells` stays).  Waits for the device first.
     bool unmap(int64_t cells, std::string& err);

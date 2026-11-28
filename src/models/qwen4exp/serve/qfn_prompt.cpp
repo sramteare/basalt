@@ -10,6 +10,7 @@ bool QfnRequest::prompt_begin() {
     batch_fatal = false;
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
+    const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's cache and residency: the swaps in flight land and the pending queue uploads
     runtime_.apply_pending(true);
     return runtime_.xq_drain();
 }
@@ -60,7 +61,7 @@ void QfnRequest::limit_parts() {
     // side-thread costs again, and a checkpoint stalls the windows.  One that runs alone stops at its root,
     // and at its turn boundary only past --prompt-cache-root tokens since the root: a short history is
     // cheaper to read again than the extra part costs.  The rest of a read that gave way keeps its parts.
-    if (in_slot && runtime_.batch_on() && resumed_chunk <= 0 && n - 1 - read_from <= std::max<int64_t>(runtime_.sp.chunk(), 1)) {
+    if (in_slot && runtime_.reads_beside_decoding() && resumed_chunk <= 0 && n - 1 - read_from <= std::max<int64_t>(runtime_.sp.chunk(), 1)) {
         if (n - 1 - read_from > runtime_.kReadAlone) {
             turn_at = -1;
             root_at = -1;
@@ -85,7 +86,21 @@ Flow QfnRequest::read_to(int64_t to) {
         return t == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd;
     };
     runtime_.err.clear();
+    std::optional<basalt::program::serve::CardHold> win_hold;
     const bool win = windows_ok(at, to);
+    // the decision precedes the hold on purpose: only this thread admits, so no card 0 slot can turn active between
+    // the check and the hold, or while it is held - a windowed read never yields to the command loop.
+    if (win && runtime_.slot_on_worker(0)) win_hold.emplace(runtime_, 0);
+    struct WinReadFlag {
+        int& on;
+        explicit WinReadFlag(int& x) : on(x) {}
+        ~WinReadFlag() { on = 0; }
+    };
+    std::optional<WinReadFlag> win_read_flag;   // BADM aborts if a card 0 slot activates while this read holds card 0
+    if (win_hold) {
+        runtime_.card0_win_read = 1;
+        win_read_flag.emplace(runtime_.card0_win_read);
+    }
     int64_t rto = to;
     if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
@@ -103,7 +118,7 @@ Flow QfnRequest::read_to(int64_t to) {
     }
     // beside slots: a window between the serial steps of a short read keeps them from stopping
     auto ov_window = [&]() -> bool {
-        if (!runtime_.batch_on()) return true;
+        if (!runtime_.batch_on_here()) return true;
         if (!runtime_.next_batch_window()) { batch_fatal = true; runtime_.err = "a batch window failed"; return false; }
         if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) return false;
         return true;
@@ -124,6 +139,8 @@ Flow QfnRequest::read_to(int64_t to) {
     };
     runtime_.pp_part_ckpt = part_checkpoint(to) ? to : -1;
     bool split_ran = true;
+    if (to - at <= runtime_.o.short_read)   // the path a short read takes: windows, beside the decoding slots, or alone
+        basalt::log::info("basalt serve", "prompt read path: %s, %lld tokens", win ? "windows" : beside_ ? "beside" : "alone", (long long) (to - at));
     bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
                              : read_part(at, to, runtime_.err);
@@ -152,7 +169,7 @@ Flow QfnRequest::read_to(int64_t to) {
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
     runtime_.ov_post = nullptr;
-    if (part_checkpoint(to) && !runtime_.ov_post_done && !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.batch_on(), source_at(to))) {
+    if (part_checkpoint(to) && !runtime_.ov_post_done && !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.reads_beside_decoding(), source_at(to))) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;
     }

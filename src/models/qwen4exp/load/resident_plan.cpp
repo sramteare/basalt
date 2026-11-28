@@ -248,6 +248,8 @@ int resident_plan(Context& context) {
         basalt::log::info("basalt generate", "%d expert-pool workers%s + the host thread%s", pool.workers(), quota_note,
                      o.no_pool ? " (UNUSED: --no-pool)" : "");
         drive.d.pool = &pool;
+        // gpu-mode pool: the replicas share this one CPU pool (a later step adds its lock)
+        if (*context.pool_mode) for (auto& r : *context.replicas) r->drive.d.pool = &pool;
     }
     auto& pool = *pool_store;
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)

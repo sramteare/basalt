@@ -104,6 +104,13 @@ bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err) {
     return true;
 }
 
+void MtpDrafter::drop_pending(int id) {
+    if (id < 0 || id >= (int) pend_tok_.size()) return;
+    // an empty pend_tok_ is what marks a store as having nothing deferred (defer_rows, flush and copy_store all
+    // read it first); pend_cell0_ and pend_R_'s bytes only mean anything with tokens in front of them
+    pend_tok_[(size_t) id].clear();
+}
+
 bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::string& err) {
     if (n_stores_ == 0) return conversation_kv_save(out, st_, *g_, cells, false, err);
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }

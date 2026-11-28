@@ -222,6 +222,8 @@ int QfnRuntime::capture_windows() {
         basalt::log::error("basalt serve", "capturing the draft graphs failed: %s", err.c_str());
         return 1;
     }
+    // gpu-mode pool: the replica cards are ready before READY says so (it reads S and S_mtp, set just above)
+    if (const int code = init_pool_cards()) return code;
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
     // the tiers' placement at READY, which PROBE adapt puts back
     res_at_start = host_res;

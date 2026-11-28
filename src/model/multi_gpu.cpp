@@ -36,7 +36,8 @@ std::string card_name(const GpuCards::Card& c) {
 
 // the mode's name as the settings spell it (gpu_select.cpp's, which this library does not link)
 const char* mode_name(program::GpuMode m) {
-    return m == program::GpuMode::Peer ? "peer" : m == program::GpuMode::Split ? "split" : m == program::GpuMode::Tensor ? "tensor" : "";
+    return m == program::GpuMode::Peer ? "peer" : m == program::GpuMode::Split ? "split" : m == program::GpuMode::Tensor ? "tensor"
+           : m == program::GpuMode::Pool ? "pool" : "";
 }
 
 }  // namespace
@@ -204,6 +205,12 @@ std::vector<int> stage_cuts(const GpuCards& c, int n_layers, int lo) {
 std::string gpu_start_line(const GpuCards& c) {
     if (c.cards.empty()) return "gpus: none";
     if (c.cards.size() == 1) return "gpus: " + card_name(c.cards[0]);
+    if (c.mode == program::GpuMode::Pool) {   // one full copy of the model per card: the shares would mean nothing
+        std::string line = "gpus: pool";
+        for (size_t i = 0; i < c.cards.size(); ++i)
+            line += "; " + card_name(c.cards[i]) + (i == 0 ? std::string(" main") : std::string(" replica"));
+        return line;
+    }
     const char* mode = mode_name(c.mode);
     Shares sh;
     if (c.mode == program::GpuMode::Peer) sh = shares_for(c, ShareUse::Stages);

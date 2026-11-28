@@ -11,6 +11,11 @@
 
 namespace basalt::program::serve {
 
+void Runtime::round_error(const std::string& m) {
+    if (on_round_worker) basalt::log::error("basalt batch", "card round thread: %s", m.c_str());
+    else basalt::protocol::emit("ERR %s\n", m.c_str());
+}
+
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
 struct SlotWin {
     int T = 1;
@@ -40,15 +45,15 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
                                               own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int own = s.own_window(sl.dprob, sl.n_dr);
-    w.T = std::max(1, std::min(own > 0 ? own : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(own > 0 ? own : batch_policy(b).window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0])) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+            const basalt::spec::DraftPolicy::Pick pk = own > 0 ? batch_policy(b).choose(w.T, k, w.match)
+                                                           : batch_policy(b).choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
@@ -84,13 +89,13 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     if (!slot_window_accept(b, w)) return false;
     basalt::model::ModelSession* s = &slot_session(b);
     if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        round_error(r.message);
         return false;
     }
     if (w.want > 0) {
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
-            std::printf("ERR %s\n", r.message.c_str());
+            round_error(r.message);
             return false;
         }
         w.drafting = r.ok();
@@ -103,7 +108,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<float> lp_rows;   // a logprobs slot's kept rows (row_logprobs)
     bool grammar_dead = false;    // the grammar allowed no token: the slot ends as an error after this window
     const auto failed = [&](const std::string& m) {
-        std::printf("ERR %s\n", m.c_str());
+        round_error(m);
         return false;
     };
     BSlot& sl = bs[(size_t) b];
@@ -188,27 +193,26 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || bpolicy->may_verify(c, j, m); };
+        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || batch_policy(b).may_verify(c, j, m); };
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
+            round_error(r.message);
             return false;
         }
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
-            if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
-            else bpolicy->observe_window(w.chance, T, a, ms);
+            if (w.from_sfx) batch_policy(b).observe(true, T, a, w.match, ms);
+            else batch_policy(b).observe_window(w.chance, T, a, ms);
         }
     }
     if (fin != nullptr) end_slot(b, fin);
-    std::fflush(stdout);
     return true;
 }
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
-                std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
-                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
+    basalt::protocol::emit("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
+                           std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
+                           (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
     sl.active = false;
     sl.cached = o.prompt_cache > 0;
     sl.idle_busy = busy_now();
@@ -223,18 +227,40 @@ void Runtime::end_slot(int b, const char* fin) {
 bool Runtime::batch_round() {
     std::vector<int> act;
     for (int b = 0; b < (int) bs.size(); ++b) {
+        if (slot_on_worker(b)) continue;   // its own thread runs this slot's rounds, and ends its stopped requests
         // a stopped request ends before another window feeds a token: the solo loop ends at the window boundary the same
         // way, so what the slot keeps is the tokens its client saw (the client continues the conversation from there)
         if (bs[(size_t) b].active && bs[(size_t) b].stop) {
             end_slot(b, "cancel");
-            std::fflush(stdout);
             continue;
         }
         if (bs[(size_t) b].active && slot_ready(b)) act.push_back(b);
     }
     if (act.empty()) return true;
+    // gpu-mode pool: a round never mixes cards (a group's sessions must share one card's batch driver), so the slots are
+    // partitioned by slot_card and each card's slots get their own budget and groups, card after card, on this thread.
+    // One card (every model today): the fast path, `act` goes to the round as it stands.
+    const int card0 = slot_card(act[0]);
+    bool one_card = true;
+    for (const int b : act) one_card = one_card && slot_card(b) == card0;
+    if (one_card) return batch_round_part(act);
+    std::vector<int> cards;
+    for (const int b : act)
+        if (std::find(cards.begin(), cards.end(), slot_card(b)) == cards.end()) cards.push_back(slot_card(b));
+    std::sort(cards.begin(), cards.end());
+    for (const int c : cards) {
+        std::vector<int> part;
+        for (const int b : act)
+            if (slot_card(b) == c) part.push_back(b);
+        if (!batch_round_part(part)) return false;
+    }
+    return true;
+}
+
+// One card's slots' round: `act` (all on that card) share the card's rows, and every group runs as one batch on its sessions.
+bool Runtime::batch_round_part(const std::vector<int>& act) {
     const auto failed = [&](const std::string& m) {
-        std::printf("ERR %s\n", m.c_str());
+        round_error(m);
         return false;
     };
     const int cap = slot_session(act[0]).batch_rows();
@@ -243,10 +269,10 @@ bool Runtime::batch_round() {
         for (const int b : act) {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
-            stats_lookups_begin();
+            stats_lookups_begin(slot_card(b));
             if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
             if (!slot_window_finish(b, w)) return false;
-            stats_lookups_end();
+            stats_lookups_end(slot_card(b));
         }
         return true;
     }
@@ -282,7 +308,7 @@ bool Runtime::batch_round() {
             const BSlot& sl = bs[(size_t) act[(size_t) i]];
             double all = 1.0;
             const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
-            for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+            for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= batch_policy(act[(size_t) i]).chance_rate(sl.dprob[k]));
         }
         const std::vector<int> share = batch_shares(joint, row_cap);
         for (int i = 0; i < n_act; ++i) {
@@ -292,7 +318,7 @@ bool Runtime::batch_round() {
     }
     for (const std::vector<size_t>& group : batch_groups(rows, cap)) {
         const Clock::time_point t0 = Clock::now();
-        stats_lookups_begin();
+        stats_lookups_begin(slot_card(act[0]));
         std::vector<basalt::model::ModelSession*> ss;
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
         if (group.size() == 1) {
@@ -330,7 +356,7 @@ bool Runtime::batch_round() {
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
-        stats_lookups_end();
+        stats_lookups_end(slot_card(act[0]));
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
     }

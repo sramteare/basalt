@@ -14,6 +14,7 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
 std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
+    auto holds = other_card_holds(*this);   // PMATCH reads every slot's ids/cached/checks: a card 1 worker moves them
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
@@ -34,6 +35,7 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         }
         out[b].match = match;
     }
+    holds.clear();   // the per-card reads above were a quiescent snapshot; the holds go right after the loop
     return out;
 }
 

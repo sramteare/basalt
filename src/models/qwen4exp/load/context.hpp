@@ -65,6 +65,8 @@ struct Context {
     basalt::vision::CudaEncoder* vis_enc = nullptr;
     float ** d_parts = nullptr;
     std::vector<std::unique_ptr<GpuStage>>* stages = nullptr;
+    std::vector<std::unique_ptr<engine_local::Replica>>* replicas = nullptr;   ///< gpu-mode pool: a full model copy on each card after CUDA0
+    const bool* pool_mode = nullptr;   ///< gpu-mode pool: one full copy of the model per card, no layer split
     GpuStage *const* last_st = nullptr;
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>* profile_all = nullptr;
@@ -152,6 +154,10 @@ int layer_plan(Context& context);
 int weights(Context& context);
 int vision(Context& context);
 int sessions(Context& context);
+
+/// The six `blk.1.ple_*` tensors of a weight table into `w`; false with `err` set to why they cannot be wired.
+/// (CUDA0's copy in vision.cpp logs `err`; the pool's replicas use it for their own weight tables.)
+bool ple_weights_from(const basalt::core::WeightTable& wt, basalt::kernels::PleWeights& w, std::string& err);
 int sources(Context& context);
 int cache_size(Context& context);
 int cache_fill(Context& context);

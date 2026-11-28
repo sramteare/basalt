@@ -45,9 +45,11 @@ int model(Context& context) {
     std::vector<std::function<bool(std::string&)>> after;
     basalt::core::Loader loader;
     {   // its copy streams on the cards whose weights are read before their caches are sized (the main card, a layer
-        // split's stages), before anything is sized there; a tier card's come with its experts, after its slots are sized
+        // split's stages, a pool replica's card), before anything is sized there; a tier card's come with its experts,
+        // after its slots are sized
         std::vector<int> devices;
         if (*context.multi_gpu) devices = o.gpus.peers();   // (the cut comes later; every card runs a stage)
+        if (*context.pool_mode) devices.push_back(1);   // gpu-mode pool: card 1's replica loads its whole copy
         devices.push_back(0);
         std::sort(devices.begin(), devices.end());
         devices.erase(std::unique(devices.begin(), devices.end()), devices.end());

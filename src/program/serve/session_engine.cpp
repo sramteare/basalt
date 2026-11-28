@@ -237,7 +237,7 @@ public:
         std::printf("INFO elastic_kv_ceiling=%lld\n", (long long) n);
         std::fflush(stdout);
     }
-    LookupCounts lookup_counts() override {
+    LookupCounts lookup_counts(int /*card*/) override {   // one card's session engine: the card is ignored
         const basalt::model::ModelSession::ExpertCounts c = sessions_[0]->expert_counts();
         return {c.hits, c.lookups, c.offloaded, c.files};
     }
@@ -302,7 +302,8 @@ public:
     }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
     // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
-    bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override {
+    bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e,
+                      std::optional<CardHold>* /*keep*/ = nullptr) override {
         if (b == 0) return true;
         e = "this model's slots copy no cells";
         return false;

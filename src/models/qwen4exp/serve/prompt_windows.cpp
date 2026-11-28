@@ -4,6 +4,10 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+bool QfnRequest::reads_as_worker0() const {
+    return runtime_.slot_on_worker(0) || basalt::core::exp_flag("read_as_worker0", 0) == 1;
+}
+
 // A short part of the prompt - the new message of a chat that continues from a checkpoint, the assistant
 // header - goes through the verify windows, S tokens at a time, as decode reads them.  The batched path has
 // a high fixed cost per run however few tokens it has (it streams every expert the chunk routes to that is
@@ -12,6 +16,9 @@ namespace basalt::models::qwen4exp::serve {
 // and its header still goes through the windows.  Picture rows need the batched path.
 bool QfnRequest::windows_ok(int64_t a, int64_t b) {
     if ((in_slot && !solo_req) || b - a > runtime_.o.short_read) return false;   // (the verifier is bound to this request's state)
+    // the windows are card 0's round state: barred only while a card 0 slot is active for its round thread to use;
+    // with none active, read_to holds card 0 for the read (only the command thread admits, so none can activate)
+    if (reads_as_worker0() && runtime_.card_slot_active(0)) return false;   // (gpu-mode pool: card 0's worker runs its slots, slot 0 is one)
     if (runtime_.sp.embd_rows != nullptr)
         for (int64_t i = a; i < b; ++i)
             if (runtime_.sp.embd_rows[i] != nullptr) return false;

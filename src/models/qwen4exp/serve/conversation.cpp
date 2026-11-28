@@ -3,6 +3,7 @@
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/core/copy_stream.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -159,9 +160,52 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         }
         basalt::core::SavedConversation image;
         size_t reused_bytes = 0;
-        if (draft0 != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
-        if (!basalt::core::conversation_snapshot_save(image, view, *rsp, g, draft0, err,
-                std::move(reuse), &reused_bytes)) return false;
+        // The capture in two phases, never nested (the copy_to_slot pattern): card 0's drafter under card 0's
+        // lock on the legacy copy path, then rsp unlocked on this thread's own copy stream, which stops no round.
+        basalt::core::ConversationKv draft_img;
+        const basalt::core::OnDevice on0(0);   // rsp and card 0's drafter are device 0's
+        if (draft0 != nullptr) {
+            // (P1) card 0's drafter - its working state, stores and ring - under card 0's lock, no scope open.
+            const basalt::program::serve::CardHold hold(*this, 0);
+            if (!mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
+            // The sync_device equivalent, one wait short of it: the drafter's stream (the only writer of the
+            // state saved below; a no-op when empty) and the legacy stream, neither of which stops a round.
+            // The save copies synchronously (the legacy path: cudaMemcpy): its image is whole at the phase's end.
+            if (!mtp.idle(err)) return false;
+            const cudaError_t le = cudaStreamSynchronize(cudaStreamLegacy);
+            if (le != cudaSuccess) {
+                err = std::string("park: the legacy stream failed: ") + cudaGetErrorString(le);
+                return false;
+            }
+            // The draft layer's K/V with exactly the arguments conversation_snapshot_save used for it: *draft0
+            // at the view's length, no indexer, one page short of the main prefix (the output cap can leave its
+            // last cell uncomputed).  The reuse's draft entry travels with it: the whole reuse was validated
+            // above, empty or the owned layers plus this one.
+            const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
+            if (reuse.kv.size() == (size_t) std::max<int64_t>(rsp->qsa_alloc, 0) + 1) {
+                draft_img = std::move(reuse.kv.back());
+                reuse.kv.pop_back();
+            }
+            if (!basalt::core::conversation_kv_save(draft_img, *draft0, g, (int64_t) view.ids.size(), false, err,
+                                                    std::max<int64_t>(0, unchanged - 1), &reused_bytes)) return false;
+        }   // the hold ends here: a round may run before P2 - it writes the drafter's working state, nothing P2 reads
+        {
+            // (P2) rsp, unlocked: the command thread's own session, and nothing advanced it since P1 (it owns
+            // rsp): the draft image is of this conversation at the same position as the K/V saved here.
+            if (!rsp_settled(err)) return false;   // the one wait for everything that wrote rsp
+            const cudaStream_t cs = basalt::core::thread_copy_stream();
+            const basalt::core::ConversationCopyStream cscope(cs);
+            if (!basalt::core::conversation_snapshot_save(image, view, *rsp, g, nullptr, err,
+                    std::move(reuse), &reused_bytes)) return false;
+            if (const cudaError_t ce = cudaStreamSynchronize(cs); ce != cudaSuccess) {   // the image's bytes landed
+                err = std::string("park: the copy stream failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            if (draft0 != nullptr) {   // the draft entry last, as in the one-save image
+                image.kv.reserve(image.kv.size() + 1);   // its capacity too: image.bytes() counts the directory
+                image.kv.push_back(std::move(draft_img));
+            }
+        }   // the scope closes before the stages loop: each later stage switches device, which a scope forbids
         for (size_t k = 0; k < n_st; ++k) {   // the later stages
             auto& st = stages[k];
             const basalt::core::OnDevice on(st->dev);
@@ -302,7 +346,10 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (solo_holds && !at_exit && batch_spec) return written;   // the main store holds its draft K/V
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
-        if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+        // gpu-mode pool: a replica slot's conversation stays on its card: the capture, its draft store and the
+        // views are card 0's
+        if (slot_card(b) != 0 || !sl.cached || sl.active || sl.partial ||
+            disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
         if (batch_spec && !mtp.copy_store(b, mtp.main_store(), (int64_t) sl.ids.size(), se)) {
             se.clear();
             continue;
@@ -338,7 +385,9 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const basalt::core::Se
     };
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        if (sl.cached && !sl.active && !sl.partial && b != park_keep && holds(*bslot_ss[0][(size_t) b], sl.idle_busy))
+        // gpu-mode pool: a replica slot's K/V is fixed: it holds nothing the elastic KV can take back
+        if (slot_card(b) == 0 && sl.cached && !sl.active && !sl.partial && b != park_keep &&
+            holds(*bslot_ss[0][(size_t) b], sl.idle_busy))
             idle.emplace_back(sl.idle_busy, b);
     }
     const bool solo = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
@@ -353,6 +402,11 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const basalt::core::Se
 // moved out whole by park_one.  Returns the bytes given back, -1 when cells could not be given back.  The device is
 // idle.
 int64_t QfnRuntime::park_idle(const basalt::core::SessionState* s, int64_t need, bool any, std::string& e) {
+    if (Runtime::on_round_worker) {   // 6d8: a park from a round thread could save or unmap a session the command
+                                      // thread is copying (it copies without card 0's lock): the command thread parks
+        basalt::log::error("basalt serve", "park_idle ran on a card round thread: only the command thread parks");
+        std::abort();
+    }
     int64_t given = 0;
     for (const auto& idle : idle_list(s, any)) {
         if (given >= need) break;
@@ -381,10 +435,50 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
     return true;
 }
 
+// gpu-mode pool (6d8): card 0's round worker refused a grow that only a park could fit and asked for one (kv_fit's
+// may_park false set park_want): parking is the command thread's alone, because it copies into and out of sessions
+// without card 0's lock (copy_to_slot, a parked or restored `rsp`/`ss`) and idle_list could pick exactly those.
+// dispatch calls this between commands and between the worker-slice waits - never inside a copy - so no park can
+// save or unmap a session it is using.  The worker's next prologue retries the grow, as after any wake-up.
+void QfnRuntime::card0_park_service() {
+    const int64_t need = park_want.load(std::memory_order_acquire);
+    if (need <= 0) return;
+    const bool any = park_want_any.load(std::memory_order_relaxed);   // the asks' policy, the old park(any)'s `any`
+    const int64_t asked_at = park_want_at.load(std::memory_order_relaxed);   // steady-clock ns, set with the ask
+    const auto t0 = Clock::now();
+    std::string e;
+    int64_t given = 0;
+    {
+        const basalt::program::serve::CardHold hold(*this, 0);
+        given = park_idle(nullptr, need, any, e);
+    }
+    // the result, for the asking slots: a service past their park_ask_served mark that gave <= 0 ends their wait.
+    // Ordering: the release bump of park_served and the release clear of park_want pair with the acquire loads in
+    // ask_park - a slot that reads the bump, or reads park_want cleared, also sees this service's park_last_given -
+    // and the acquire load of park_want above pairs with ask_park's release raise, the one that published
+    // park_want_any and park_want_at with it.
+    park_last_given.store(given, std::memory_order_relaxed);
+    park_served.fetch_add(1, std::memory_order_release);
+    park_want.store(0, std::memory_order_release);
+    park_want_any.store(false, std::memory_order_relaxed);
+    workers[0].cv.notify_one();   // as slot_admitted wakes a worker: the waiting slot's next prologue retries
+    const auto t1 = Clock::now();
+    basalt::log::info("basalt serve", "elastic KV: parked %lld MiB for card 0's worker in %.1f ms (it waited %.1f ms)",
+                      (long long) (given > 0 ? given >> 20 : 0),
+                      std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                      (double) (std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count() -
+                                asked_at) / 1e6);
+    if (!e.empty()) basalt::log::warn("basalt serve", "elastic KV: parking for card 0's worker: %s", e.c_str());
+}
+
 // Idle conversation `b` (a batch slot; -1: the solo session's) out of VRAM, its K/V cells beyond the base back to the
 // driver: into the RAM tier when the RAM a capture must leave admits it, else nothing is copied when the disk tier
 // holds it.  False when it stays in VRAM (`e` empty) or its cells could not be given back (`e` set).
 bool QfnRuntime::park_one(int b, std::string& e) {
+    if (Runtime::on_round_worker) {   // as park_idle above: parking is the command thread's alone (6d8)
+        basalt::log::error("basalt serve", "park_one ran on a card round thread: only the command thread parks");
+        std::abort();
+    }
     const auto t0 = Clock::now();
     basalt::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;

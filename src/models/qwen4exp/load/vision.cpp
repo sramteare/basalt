@@ -3,6 +3,59 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+bool ple_weights_from(const basalt::core::WeightTable& wt, basalt::kernels::PleWeights& w, std::string& err) {
+    const basalt::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
+    const basalt::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
+    const basalt::core::WeightRef* wnk = wt.find("blk.1.ple_norm_key.weight");
+    const basalt::core::WeightRef* wnq = wt.find("blk.1.ple_norm_query.weight");
+    const basalt::core::WeightRef* wnc = wt.find("blk.1.ple_norm_conv.weight");
+    const basalt::core::WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
+    if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
+        err = "the model has no blk.1.ple_* tensors, so the PLE cannot be wired";
+        return false;
+    }
+    // `ple_key` is S2 and the loader has already widened its scales to f32, so the two planes are located
+    // by the sizes the `WeightRef` records rather than re-derived - the same rule `plane_ptrs` follows.
+    if (!wk->quantized()) {
+        // a BF16 key
+        w.key_bf16 = (const uint16_t*) wk->data;
+    } else if (wk->data != nullptr) {
+        w.key_codes = (const uint8_t*) wk->data;
+        w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
+    }
+    if (wk->quantized()) {
+        if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23 &&
+                                 wk->native_type != 8) || !wk->native_q8_1) {
+            err = "native PLE key is absent or incompatible";
+            return false;
+        }
+        w.key_native_data = wk->native_data;
+        w.key_native_type = wk->native_type;
+        w.key_native_q8_1 = wk->native_q8_1;
+    }
+    w.value_bf16 = (const uint16_t*) wv->data;
+    w.norm_key = (const float*) wnk->data;
+    w.norm_query = (const float*) wnq->data;
+    w.norm_conv = (const float*) wnc->data;
+    // The conv1d kernel reads F16, so this cast is a claim about the stored form.  A tensor kept as F32 would hand
+    // the kernel the low halves of the f32 words: a plausible wrong layer-1 routing, not an error.  The converter
+    // narrows it (index kind 3); a file that was not converted that way is refused here.  BF16 (kind 4) has the
+    // same size and is not F16.
+    const bool f16 = wc->kind == basalt::core::WeightKind::F16InF32 ||
+                     (wc->kind == basalt::core::WeightKind::Verbatim && wc->code_bits == 0);
+    if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
+        char msg[512];
+        std::snprintf(msg, sizeof msg, "blk.1.ple_conv1d.weight is not stored as F16 (index kind %d, "
+                      "%llu B for %lld values); the PLE conv1d kernel reads F16 - convert the model again "
+                      "with tools/convert/convert.py",
+                      (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
+        err = msg;
+        return false;
+    }
+    w.conv1d_f16 = (const uint16_t*) wc->data;
+    return true;
+}
+
 int vision(Context& context) {
     auto& o = *context.o;
     auto& multi_gpu = *context.multi_gpu;
@@ -59,53 +112,7 @@ int vision(Context& context) {
                                  "%.0f ms without a read, until %.0f s after the last request ", pio.keepalive_ms, pio.keepalive_window_s);
         else if (pio.mode == basalt::kernels::PleIo::Direct)
             basalt::log::info("basalt generate", "SSD keep-alive off: the SSD may fall asleep between reads");
-        const basalt::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
-        const basalt::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
-        const basalt::core::WeightRef* wnk = wt.find("blk.1.ple_norm_key.weight");
-        const basalt::core::WeightRef* wnq = wt.find("blk.1.ple_norm_query.weight");
-        const basalt::core::WeightRef* wnc = wt.find("blk.1.ple_norm_conv.weight");
-        const basalt::core::WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
-        if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            basalt::log::error("basalt generate", "the model has no blk.1.ple_* tensors, so the PLE cannot be wired");
-            return 1;
-        }
-        // `ple_key` is S2 and the loader has already widened its scales to f32, so the two planes are located
-        // by the sizes the `WeightRef` records rather than re-derived - the same rule `plane_ptrs` follows.
-        if (!wk->quantized()) {
-            // a BF16 key
-            ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
-        } else if (wk->data != nullptr) {
-            ss.ple.w.key_codes = (const uint8_t*) wk->data;
-            ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
-        }
-        if (wk->quantized()) {
-            if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23 &&
-                                     wk->native_type != 8) || !wk->native_q8_1) {
-                basalt::log::error("basalt generate", "native PLE key is absent or incompatible");
-                return 1;
-            }
-            ss.ple.w.key_native_data = wk->native_data;
-            ss.ple.w.key_native_type = wk->native_type;
-            ss.ple.w.key_native_q8_1 = wk->native_q8_1;
-        }
-        ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
-        ss.ple.w.norm_key = (const float*) wnk->data;
-        ss.ple.w.norm_query = (const float*) wnq->data;
-        ss.ple.w.norm_conv = (const float*) wnc->data;
-        // The conv1d kernel reads F16, so this cast is a claim about the stored form.  A tensor kept as F32 would hand
-        // the kernel the low halves of the f32 words: a plausible wrong layer-1 routing, not an error.  The converter
-        // narrows it (index kind 3); a file that was not converted that way is refused here.  BF16 (kind 4) has the
-        // same size and is not F16.
-        const bool f16 = wc->kind == basalt::core::WeightKind::F16InF32 ||
-                         (wc->kind == basalt::core::WeightKind::Verbatim && wc->code_bits == 0);
-        if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
-            basalt::log::error("basalt generate", "blk.1.ple_conv1d.weight is not stored as F16 (index kind %d, "
-                                 "%llu B for %lld values); the PLE conv1d kernel reads F16 - convert the model again "
-                                 "with tools/convert/convert.py",
-                         (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
-            return 1;
-        }
-        ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
+        if (!ple_weights_from(wt, ss.ple.w, err)) { basalt::log::error("basalt generate", "%s", err.c_str()); return 1; }
         ss.ple.consts = basalt::kernels::ple_artifact_consts();
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;

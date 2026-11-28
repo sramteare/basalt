@@ -109,16 +109,32 @@ Flow Request::complete() {
             basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
             cont = false;
         }
+        // gpu-mode pool: the hold covers the activation below through the BADM line, so the slot's card cannot see
+        // the slot active (or write a BT line for it) before BADM is out. For the copy branch it now runs without a
+        // gap from copy_to_slot's last phase on the target card through the BADM line (copy_to_slot hands that
+        // phase's card hold straight into card_hold), so no round of that card runs between the drafter rebind
+        // (begin_request) and the activation; the earlier copy phases, the prompt read and admit_draft() stay
+        // unlocked, so the card keeps decoding through them.
+        std::optional<CardHold> card_hold;
         if (cont && in_slot) {   // the slot holds the prompt already; only its draft K/V is staged
+            card_hold.emplace(runtime_, runtime_.slot_card(runtime_.admit_slot));   // its card must not round over the rebind and the staging
             slot_state_back(runtime_.admit_slot);
             if (!slot_draft_keep(runtime_.admit_slot)) {
                 basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
                 cont = false;
             }
-        } else if (cont && !runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err)) {
-            basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
-            runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
-            cont = false;
+        } else if (cont) {   // cont && !in_slot: the prompt's state copies into the slot on its card
+            // copy_to_slot hands its last phase's card hold straight into card_hold, so the card's lock runs from
+            // the copy's last phase through the BADM line with no gap.
+            if (!runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err, &card_hold)) {
+                basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
+                runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
+                card_hold.reset();   // a failed copy may have left the card's lock held: drop it at once
+                cont = false;
+            }
+            // safety net: a true copy always left the target card's hold in card_hold; take it here if it ever did
+            // not, so the activation below is covered the same way.
+            if (cont && !card_hold) card_hold.emplace(runtime_, runtime_.slot_card(runtime_.admit_slot));
         }
         if (cont) {
             if (runtime_.slot0_solo() && runtime_.admit_slot == 0) runtime_.live_ok = false;   // the batch windows move the state on
@@ -127,6 +143,10 @@ Flow Request::complete() {
             auto sfx = std::move(sl.sfx);
             sl = BSlot{};
             sl.sfx = std::move(sfx);
+            if (runtime_.slot_card(runtime_.admit_slot) == 0 && runtime_.card0_win_read) {   // (qfn_prompt.cpp read_to)
+                basalt::log::error("basalt serve", "a card 0 slot was activated during a windows read under card 0's hold");
+                std::abort();
+            }
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
@@ -147,12 +167,22 @@ Flow Request::complete() {
                                         return basalt::core::conversation_ids_equal(a, n_ids, b);
                                     },
                                     sl.checks);
-            basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
-                         (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
+            // gpu-mode pool: a card 1 target's copy ran phase C in three parts (slots.cpp): the short locked
+            // waits, the unlocked restores on the card's own copy stream and the kept drafter hold; only the
+            // first and the last hold the card.
+            char split[80] = "";
+            if (!in_slot && runtime_.slot_card(runtime_.admit_slot) != 0)
+                std::snprintf(split, sizeof split, " (C1 %.1f + C2 %.1f unlocked + C3 %.1f ms)",
+                              runtime_.last_copy_ms[0], runtime_.last_copy_ms[1], runtime_.last_copy_ms[2]);
+            basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)%s", runtime_.admit_slot,
+                         (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count(),
+                         split);
         }
         if (!ram_out)   // (after ERR the server reads no BADM)
             std::printf("BADM %d %d\n", runtime_.admit_slot, cont ? (in_slot ? 2 : 1) : 0);   // 2: no token yet
         std::fflush(stdout);
+        card_hold.reset();   // the slot's card's worker can take its rounds back now BADM is out
+        if (cont) runtime_.slot_admitted(runtime_.admit_slot);   // wake the thread running the slot's rounds
         runtime_.admit_slot = -1;
     }
     if (solo_req) {   // the conversation stays in the slot it ran in

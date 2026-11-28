@@ -85,6 +85,13 @@ bool QfnRuntime::home_given_up(int64_t live, std::string& e) {
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
 bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+    // gpu-mode pool: a VRAM command moves only card 0's cache; card 1's would be left out.  The internal calls
+    // pass `for_sleep` (SLEEP's own, refused there, and the video decode's image loan: card 0 lending its own
+    // cache to NVDEC), and reach past this.
+    if (pool_mode && !for_sleep) {
+        e = "gpu-mode pool: VRAM moves only the main card's cache; not supported in pool mode yet";
+        return false;
+    }
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;

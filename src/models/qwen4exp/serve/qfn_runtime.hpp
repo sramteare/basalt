@@ -54,6 +54,8 @@ struct Context {
     basalt::vision::CudaEncoder& vis_enc;
     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
     engine_local::GpuStage* const& last_st;
+    std::vector<std::unique_ptr<engine_local::Replica>>& replicas;   ///< gpu-mode pool: a full copy of the model on each card after CUDA0
+    const bool& pool_mode;   ///< gpu-mode pool
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>& profile_all;
     const int64_t& kv_floor;

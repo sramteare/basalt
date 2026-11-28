@@ -36,6 +36,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
     0.06221 on one card, top-1 91.84% against 91.80%.
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
     weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)).
+  - `pool` (up to two cards): a full copy of the model on each card, sessions placed by load; being built.
   - `tensor` is refused.
 - **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or `gpu-mode split`), each session
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does

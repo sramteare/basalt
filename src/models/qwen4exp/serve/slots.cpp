@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/slots.cpp - slots operations.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "basalt/core/copy_stream.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -13,7 +14,51 @@ bool sync_device(const char* what, std::string& e) {
     }
     return true;
 }
+
+// The in-scope copy stream's own wait: with no stream open the copy helpers took the legacy path, where every
+// copy has landed when it returns, so there is nothing to wait for.
+bool sync_stream(const char* what, cudaStream_t s, std::string& e) {
+    if (s == nullptr) return true;
+    const cudaError_t ce = cudaStreamSynchronize(s);
+    if (ce != cudaSuccess) {
+        e = std::string(what) + ": " + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
 }  // namespace
+
+// Everything that wrote the solo session (rsp) before a copy reads it, waited for.  Replaces the copy paths' leading
+// cudaDeviceSynchronize, which stopped card 0's round streams too: each producer's own stream or event is enough.
+bool QfnRuntime::rsp_settled(std::string& e) {
+    // The first token's verifier window and its commit: the commit graph waits for the window's compute stream
+    // (ev_commit_go_ on it, verify/commit.cpp), writes the state on its own stream and the lazy GDN layers on it
+    // too (apply_lazy re-records the event), so the commit's event covers the window's writes to rsp as well as the
+    // commit's - no separate sync of the verifier's compute stream. The pipelined chain's same commit.
+    if (!ver.wait_commit(e)) return false;
+    if (pipe_on && !ver_b.wait_commit(e)) return false;
+    // The drafter: the prompt's draft-K/V rows (the prompt path syncs its stream, prefill/draft_kv.cpp) and
+    // admit_draft's prefill (prefill.cpp syncs the drafter's stream at its end, with the last window's draft chain
+    // queued behind it).  None of it writes rsp, but the draft store's save and copy_store read the state it wrote,
+    // so wait for its stream here too (a no-op when it is empty).
+    if (batch_spec && !mtp.idle(e)) return false;
+    // The prompt read's prefill streams: nothing to wait for - Prefill::run's finish synchronizes its compute
+    // stream and its expert copy stream (prefill/run.cpp), so every write to rsp has landed when the read returns.
+    // The checkpoint copies: nothing to wait for either - checkpoint_at device-syncs before it snapshots
+    // (serve/conversation.cpp), a save still on its way to the host was finished by ckd_finish() before the
+    // admission (program/serve/request_finish.cpp), and a save only ever reads rsp.
+    // Legacy-stream work the command thread itself queued that writes rsp: a plain cudaMemcpy/device_copy H2D from
+    // pageable memory can return before the bytes land, and a nullptr-stream kernel (settle_resident's) runs there
+    // too.  A non-blocking copy stream is not ordered after the legacy stream, so wait for it here.  This syncs ONLY
+    // the legacy stream; every round stream (verifier, drafter, the penalty upload since its own step) is
+    // non-blocking, so it waits for no card's round.
+    const cudaError_t ce = cudaStreamSynchronize(cudaStreamLegacy);
+    if (ce != cudaSuccess) {
+        e = std::string("batch admission: the legacy stream failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
 
 // a view of the solo session carrying slot b's state: what the request path and the solo verifier work on for a
 // request that runs in that slot
@@ -31,17 +76,179 @@ void QfnRuntime::make_view(basalt::core::SessionState& v, int b) {
     v.ple.prev = v.ple_prev;
 }
 
+// gpu-mode pool: slot b's own session, on its card (card 0's: the same object as *bslot_ss[0][b])
+basalt::core::SessionState& QfnRuntime::slot_state(int b) {
+    SlotCard& c = card_of(b);
+    return *c.states[(size_t) (b - c.first)];
+}
+
 // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
-bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) {
+bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e,
+                              std::optional<basalt::program::serve::CardHold>* keep) {
     const int64_t upto = (int64_t) ids.size();
+    // The hold the function takes for its LAST phase is handed out through `keep` when one is given, so it outlives
+    // the call: BADM keeps the target card's lock from the copy's last phase on that card through activation and the
+    // BADM line, with no gap for a round of that card to run between the drafter rebind (begin_request) and the
+    // activation. Without `keep` it is a local that goes when the function returns, exactly as before. A false
+    // return after the last phase took its hold leaves `*keep` held (BADM resets it on the failure path); a false
+    // return before it leaves `*keep` empty.
+    std::optional<basalt::program::serve::CardHold> local_hold;
+    std::optional<basalt::program::serve::CardHold>& last = keep != nullptr ? *keep : local_hold;
+    if (slot_card(b) != 0) {
+        // gpu-mode pool: the slot is another card's: its K/V is fixed and the state copies through host memory.
+        // Save from the request's session on card 0, then restore on the slot's card.
+        SlotCard& c = card_of(b);
+        const int j = b - c.first;
+        basalt::core::ConversationCheckpoint ck;
+        std::vector<basalt::core::ConversationKv> imgs;
+        basalt::core::ConversationKv img_draft;
+        {
+            // (A) card 0's side, unlocked: rsp is the command thread's and the target slot stays inactive until
+            // BADM, so no round touches either. The copies issue on this thread's own stream and sync only it: a
+            // device sync here would wait for card 0's round streams too, with or without a lock.
+            const basalt::core::OnDevice on0(0);
+            if (!rsp_settled(e)) return false;   // the one wait for everything that wrote rsp
+            ck.ids = ids;
+            const cudaStream_t cs = basalt::core::thread_copy_stream();
+            const basalt::core::ConversationCopyStream cscope(cs);
+            if (!basalt::core::conversation_checkpoint_save(ck, *rsp, g, e)) return false;
+            imgs.resize((size_t) rsp->qsa_alloc);
+            for (int64_t l = 0; l < rsp->qsa_alloc; ++l)
+                if (!basalt::core::conversation_kv_save(imgs[(size_t) l], rsp->qsa_states[rsp->qsa_ord0 + l], g, upto,
+                                                        true, e))
+                    return false;
+            // the stream's own sync in place of the per-layer device syncs: the host images are whole before
+            // anything reads them - phase (C) restores them on card 1
+            if (!sync_stream("batch admission: copy stream failed", cs, e)) return false;
+        }   // the copy-stream scope is closed before the drafter phase and before any device switch
+        // (A) -> (B) invariant: nothing may advance rsp or card 0's drafter main store between them. The command
+        // thread owns rsp and runs (A) and (B) back to back, and no round (worker 0's included) touches either, so
+        // card 1's drafter store is at the same position as its K/V - otherwise it would be from another position.
+        // (B) card 0's drafter: the draft layer's K/V out of its main store - `mtp` is card 0's, so under card
+        // 0's lock, and on the legacy copy path (no scope open), which is fine while the hold keeps the round off
+        if (batch_spec) {
+            const basalt::core::OnDevice on0(0);
+            const basalt::program::serve::CardHold hold(*this, 0);
+            // the (A) -> (B) check: admit_draft wrote the main store's last cell (for the prompt's last token, the one
+            // pairing the first generated token), so its end is `upto` - the same position phase (A) saved the K/V to.
+            // A different number means the drafter advanced between them, so img_draft would be from another position.
+            const int64_t written = mtp.store_cells(mtp.main_store());
+            if (written != upto)
+                basalt::log::warn("basalt serve", "batch admission: card 0's drafter main store holds %lld cells, the "
+                                  "slot copies %lld (slot %d: its draft K/V would be from another position)",
+                                  (long long) written, (long long) upto, b);
+            if (!mtp.save_store(mtp.main_store(), upto, img_draft, e)) return false;
+        }
+        // (C) the slot's card, in three phases the way copy_from_slot's (1a)/(1b)/(3) does it: (C1) the card's
+        // lock held short for the producer waits and the inactive check, (C2) the checkpoint and K/V restores
+        // unlocked on this thread's copy stream - an inactive slot is none of its worker's and card 1's K/V is
+        // fixed, so nothing writes slot_state(b) under them -, (C3) the drafter rebind under the kept hold,
+        // held through activation and the BADM line. The card-to-card path stays host-staged in this step:
+        // card 0 -> host images -> card 1; peer access is enabled on both ordered pairs, and cudaMemcpyPeerAsync
+        // is a later, measured change.
+        double c2_ms = 0.0;
+        {
+            // (C1) the slot's card under its lock, kept short: the producer waits replace the device sync that
+            // used to stop card 1's round streams too - the previous conversation's last window and commit (a
+            // batch commit lands on its streams before its worker frees the lock), the drafter's own stream
+            // (store j is written on it: the rounds that drafted this slot drain it at their end, this wait
+            // makes that the phase's own guarantee, and it is a no-op when empty), and the legacy stream; all
+            // of card 1's round streams are non-blocking, so these wait for no round.
+            const Clock::time_point t0 = Clock::now();
+            const basalt::program::serve::CardHold hold(*this, slot_card(b));
+            const basalt::core::OnDevice on_c(c.dev);
+            if (!c.ver->wait_commit(e)) return false;             // the slot's last window and its commit
+            if (batch_spec && !c.mtp->idle(e)) return false;      // the drafter's stream: store j is written on it
+            const cudaError_t le = cudaStreamSynchronize(cudaStreamLegacy);
+            if (le != cudaSuccess) {
+                e = std::string("batch admission: the legacy stream failed: ") + cudaGetErrorString(le);
+                return false;
+            }
+            if (bs[(size_t) b].active) {   // only this thread admits: false here stays false until BADM activates
+                e = "batch admission: slot " + std::to_string(b) + " is still active";
+                return false;
+            }
+            last_copy_ms[0] = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        }   // the hold and the device close here: card 1's worker may round its OTHER active slots while (C2) moves the bytes
+        {
+            // (C2) unlocked: the target slot stays inactive until BADM activates it, and its worker rounds
+            // active slots only, so no round reads or writes slot_state(b) under these copies; card 1's K/V is
+            // fixed: no map or unmap. They issue on this thread's own stream and sync only it: the one
+            // sync_stream in place of the old device sync waits for no card's round, and lands the session
+            // before (C3) and before the images go out of scope.
+            const Clock::time_point t0 = Clock::now();
+            const basalt::core::OnDevice on_c(c.dev);
+            const cudaStream_t cs = basalt::core::thread_copy_stream();
+            const basalt::core::ConversationCopyStream cscope(cs);
+            basalt::core::SessionState& to = slot_state(b);
+            if (!basalt::core::conversation_checkpoint_restore(ck, to, g, e)) return false;
+            for (int64_t l = 0; l < to.qsa_alloc; ++l)
+                if (!basalt::core::conversation_kv_restore(imgs[(size_t) l], to.qsa_states[to.qsa_ord0 + l], g, upto,
+                                                           true, e))
+                    return false;
+            if (!sync_stream("batch admission: copy stream failed", cs, e)) return false;
+            c2_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        }   // the copy-stream scope and the device close before (C3) takes the card's lock again
+        // (C3) the card's lock again, handed out through `keep` as before: the drafter is shared by every card 1
+        // slot, so its rebind stays held, and the hold runs through activation and the BADM line - no round of
+        // the card starts between `begin_request` and the activation. The worker's own end-of-round waits (its
+        // commit settle, and its drain of the drafter's stream at each draft pass) leave the rebind a quiet
+        // drafter, exactly what the old device sync under the same hold had left.
+        const Clock::time_point t3 = Clock::now();
+        const basalt::core::OnDevice on_c(c.dev);
+        last.emplace(*this, slot_card(b));   // the (C3) hold: the last phase for a card 1 target, kept alive
+                                             // through `keep` so the rebind is covered up to the BADM line
+        if (batch_spec) {   // store j: its ended sequence's deferred rows are dropped (they would only be
+                            // overwritten), then the working state holds slot j
+            c.mtp->drop_pending(j);
+            if (!c.mtp->use_store(j, e)) return false;
+            if (!basalt::core::conversation_kv_restore(img_draft, c.mtp->kv_state(), g, upto, false, e)) return false;
+            c.mtp->wrote(0, upto);   // the working state goes back to store j on its next use_store
+            // this card's drafter never saw the request: as card 0's `draft_begin` does at its start, clear the
+            // draft head's extra context rows (the previous reply's notes) and queue this conversation's tokens
+            // the draft subset lacks; `begin_request` switches to its own device
+            const std::vector<int64_t> prompt_ids(ids.begin(), ids.end());
+            c.mtp->begin_request(prompt_ids.data(), (int64_t) prompt_ids.size());
+            if (!sync_device("batch admission: device sync failed", e)) return false;
+        }
+        last_copy_ms[1] = c2_ms;
+        last_copy_ms[2] = std::chrono::duration<double, std::milli>(Clock::now() - t3).count();
+        return true;
+    }
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
         basalt::core::SessionState& from = k == 0 ? *rsp : stages[k - 1]->ss;
         basalt::core::SessionState& to = *bslot_ss[k][(size_t) b];
         if (from.gdn_state == to.gdn_state) continue;   // the same state (slot 0, or the request's own slot)
         const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-        // the elastic KV: the slot backs the copied cells and its room past them, and gives back the rest
-        if (k == 0 && (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)))
-            return false;
+        if (k == 0) {   // card 0's own target (pool mode has no stages): the copy below is for a split's stages
+            // the elastic KV changes card 0's cache, so it changes under card 0's lock: the slot backs the
+            // copied cells and its room past them, and gives back the rest
+            {
+                const basalt::program::serve::CardHold hold(*this, 0);
+                if (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)) return false;
+            }
+            // the copies run unlocked, on this thread's stream and no one else's: the target slot stays inactive
+            // until BADM activates it, and rsp belongs to the command thread, so no round is reading either
+            if (!rsp_settled(e)) return false;   // the one wait for everything that wrote rsp
+            const cudaStream_t cs = basalt::core::thread_copy_stream();
+            const basalt::core::ConversationCopyStream cscope(cs);
+            basalt::core::ConversationCheckpoint ck;
+            ck.ids = ids;
+            if (!basalt::core::conversation_checkpoint_save(ck, from, g, e) ||
+                !basalt::core::conversation_checkpoint_restore(ck, to, g, e))   // the restore syncs the stream
+                return false;
+            for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                basalt::core::ConversationKv img;
+                // save and restore on the one stream order themselves; its sync in place of the old device
+                // sync waits for no round, and lands the image before it goes out of scope
+                if (!basalt::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e) ||
+                    !basalt::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                    return false;
+                if (!sync_stream("batch admission: copy stream failed", cs, e)) return false;
+            }
+            continue;
+        }
+        // a stage's part of the state (a layer split, never a pool card): exactly as today
         if (!sync_device("batch admission: device sync failed", e)) return false;
         basalt::core::ConversationCheckpoint ck;
         ck.ids = ids;
@@ -58,15 +265,46 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
         }
         if (!sync_device("batch admission: device sync failed", e)) return false;
     }
-    if (batch_spec && !mtp.copy_store(mtp.main_store(), b, upto, e)) return false;   // the draft layer's K/V
+    // The last card 0 hold: kept alive through `keep` so BADM holds card 0 from here through activation and the BADM
+    // line with no gap (harmless today - card 0 has no worker, so the hold locks and records nothing). Taken even
+    // when batch_spec is off and there is no copy_store to cover, so `*keep` always holds the target card's lock on
+    // a true return.
+    last.emplace(*this, 0);
+    if (batch_spec) {   // the draft layer's K/V: card 0's drafter, so under card 0's lock, on the legacy path
+        if (!mtp.copy_store(mtp.main_store(), b, upto, e)) return false;
+    }
     return true;
 }
 
 bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
     slot_held = SlotHeld{};
-    const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
     slot_held.ck.resize(bslot_ss.size());
     slot_held.kv.resize(bslot_ss.size());
+    if (slot_card(b) != 0) {
+        // gpu-mode pool: the slot is another card's: the host images are saved from its session on that card
+        // (one entry, k = 0: a pool card holds the whole model, no stages)
+        const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+        const basalt::core::OnDevice on_c(card_of(b).dev);
+        basalt::core::SessionState& from = slot_state(b);
+        if (!sync_device("batch slot hold: device sync failed", e)) return false;
+        if (at == nullptr) {
+            slot_held.ck[0].ids = bs[(size_t) b].ids;
+            if (!basalt::core::conversation_checkpoint_save(slot_held.ck[0], from, g, e)) return false;
+        }
+        for (int64_t l = 0; l < from.qsa_alloc; ++l) {
+            slot_held.kv[0].emplace_back();
+            if (!basalt::core::conversation_kv_save(slot_held.kv[0].back(), from.qsa_states[from.qsa_ord0 + l], g,
+                                                    upto, true, e))
+                return false;
+            if (!sync_device("batch slot hold: device sync failed", e)) return false;
+        }
+        slot_held.b = b;
+        return true;
+    }
+    // card 0's worker parks idle card 0 slots in its round prologue (kv_fit -> park_idle -> park_one): only this
+    // hold keeps it from parking this one mid-save, and its device syncs, under the hold, wait for no running round.
+    const basalt::program::serve::CardHold hold(*this, 0);
+    const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
         basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
         const basalt::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
@@ -93,9 +331,138 @@ bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
 // conversation an idle slot holds reads on from there.  Every stage, the same calls.
 // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
 bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) {
-    const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
     if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
     const bool held = slot_held.b == b;
+    if (slot_card(b) != 0) {
+        // gpu-mode pool: the slot is another card's: save from its session (a held slot's K/V is already a host
+        // image), restore into the request's session on card 0; the checkpoints are host images and restore as is.
+        // The card-to-card path stays host-staged in this step: card 1 -> host images -> card 0; peer access is
+        // enabled on both ordered pairs, and cudaMemcpyPeerAsync is a later, measured change.
+        // Three phases in this order, never nested: (1) the slot's card - (1a) under its lock, short, then (1b) its
+        // session's saves unlocked while the slot is not active -, (2) rsp unlocked on this thread's copy stream,
+        // (3) card 0's drafter under card 0's lock - card 1 is free to round between them.
+        SlotCard& c = card_of(b);
+        const int j = b - c.first;
+        basalt::core::ConversationCheckpoint ck;
+        std::vector<basalt::core::ConversationKv> imgs;
+        basalt::core::ConversationKv img_draft;
+        int64_t upto = 0;
+        bool src_active = false;
+        const Clock::time_point t_save0 = Clock::now();
+        {
+            // (1a) the slot's card under its lock, kept short: `bs[b]` cannot move while `upto` reads its ids, the
+            // drafter - shared by every card 1 slot - is saved here, and the producer waits replace the device
+            // sync that used to stop card 1's round streams too: the verifier's last window and commit (a batch
+            // commit lands on its streams before its worker frees the lock), the drafter's own stream, and the
+            // legacy stream - all of card 1's round streams are non-blocking, so these wait for no round.
+            const basalt::program::serve::CardHold hold(*this, slot_card(b));
+            upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+            src_active = bs[(size_t) b].active;   // only this thread admits, and it is here: false stays false
+            const basalt::core::OnDevice on_c(c.dev);
+            if (!c.ver->wait_commit(e)) return false;          // the slot's last window and its commit
+            if (batch_spec && !c.mtp->idle(e)) return false;   // the drafter's stream: save_store reads what it wrote
+            const cudaError_t le = cudaStreamSynchronize(cudaStreamLegacy);
+            if (le != cudaSuccess) {
+                e = std::string("batch slot restore: the legacy stream failed: ") + cudaGetErrorString(le);
+                return false;
+            }
+            if (batch_spec && !c.mtp->save_store(j, upto, img_draft, e)) return false;   // the draft layer's K/V
+            basalt::core::SessionState& from = slot_state(b);
+            if (!held && src_active) {
+                // (1b) under the hold after all: a checkpoint source in a slot that is still decoding - the save
+                // reads the partial last page and the indexer's moving spare row (conversation_snapshot.cpp:180),
+                // cells >= upto its worker writes. Exactly the old saves, the worker kept off.
+                if (at == nullptr) {
+                    ck.ids = bs[(size_t) b].ids;
+                    if (!basalt::core::conversation_checkpoint_save(ck, from, g, e)) return false;
+                }
+                imgs.resize((size_t) from.qsa_alloc);
+                for (int64_t l = 0; l < from.qsa_alloc; ++l) {
+                    if (!basalt::core::conversation_kv_save(imgs[(size_t) l], from.qsa_states[from.qsa_ord0 + l], g,
+                                                            upto, true, e))
+                        return false;
+                    if (!sync_device("batch slot restore: device sync failed", e)) return false;
+                }
+            }
+        }   // the hold and the device close here: card 1's worker may round again while (1b) and (2) move the bytes
+        const double save_locked_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_save0).count();
+        double save_unlocked_ms = 0.0;
+        if (!held && !src_active) {
+            // (1b) unlocked: an inactive slot is none of its worker's (it rounds active slots only, and only this
+            // thread admits), and card 1's K/V is fixed: nothing writes slot_state(b) under these saves. The
+            // copies issue on this thread's own stream; the one sync_stream in place of the per-layer device syncs
+            // waits for no card's round, and lands the host images whole before (2) reads them.
+            const Clock::time_point t_unl0 = Clock::now();
+            const basalt::core::OnDevice on_c(c.dev);
+            const cudaStream_t cs = basalt::core::thread_copy_stream();
+            const basalt::core::ConversationCopyStream cscope(cs);
+            basalt::core::SessionState& from = slot_state(b);
+            if (at == nullptr) {
+                ck.ids = bs[(size_t) b].ids;
+                if (!basalt::core::conversation_checkpoint_save(ck, from, g, e)) return false;
+            }
+            imgs.resize((size_t) from.qsa_alloc);
+            for (int64_t l = 0; l < from.qsa_alloc; ++l)
+                if (!basalt::core::conversation_kv_save(imgs[(size_t) l], from.qsa_states[from.qsa_ord0 + l], g,
+                                                        upto, true, e))
+                    return false;
+            if (!sync_stream("batch slot restore: copy stream failed", cs, e)) return false;
+            save_unlocked_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_unl0).count();
+        }   // the copy-stream scope and the device close before (2) switches to card 0
+        const double save_ms = save_locked_ms + save_unlocked_ms;
+        const Clock::time_point t_rest0 = Clock::now();
+        double rest_ms = 0.0;
+        {
+            // (2) rsp, unlocked: the command thread's own session, and the host images of (1) (and of a held slot)
+            // are read here and nobody else's.  A round of card 1 in the gap above can only grow an active slot past
+            // `upto` - the K/V before it and these images never change.  The copies issue on this thread's own
+            // stream and sync only it: a device sync here would wait for card 0's round streams too, with or
+            // without a lock.
+            const basalt::core::OnDevice on0(0);
+            if (!rsp_settled(e)) return false;   // the one wait for everything that wrote rsp before it is overwritten
+            const cudaStream_t cs = basalt::core::thread_copy_stream();
+            const basalt::core::ConversationCopyStream cscope(cs);
+            if (at != nullptr) {
+                if (!basalt::core::conversation_checkpoint_restore(*at, *rsp, g, e)) return false;
+            } else if (held) {
+                if (!basalt::core::conversation_checkpoint_restore(slot_held.ck[0], *rsp, g, e)) return false;
+            } else if (!basalt::core::conversation_checkpoint_restore(ck, *rsp, g, e)) return false;
+            for (int64_t l = 0; l < rsp->qsa_alloc; ++l) {
+                // the slot's cells into the request's session (a held slot's from its RAM copy)
+                if (!basalt::core::conversation_kv_restore(held ? slot_held.kv[0][(size_t) l] : imgs[(size_t) l],
+                                                           rsp->qsa_states[rsp->qsa_ord0 + l], g, upto, true, e))
+                    return false;
+            }
+            // the stream's own sync in place of the device sync: it waits for no card's round, and lands every
+            // restore into rsp - and every image read on it - before the drafter phase and before they go out of
+            // scope
+            if (!sync_stream("batch slot restore: copy stream failed", cs, e)) return false;
+        }   // the copy-stream scope is closed before the drafter phase and before any lock
+        rest_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_rest0).count();
+        if (held) slot_held = SlotHeld{};
+        const Clock::time_point t_draft0 = Clock::now();
+        if (batch_spec) {   // (3) card 0's drafter: the main store takes the slot's draft K/V back, the way a
+                            // conversation restore writes it - `mtp` is card 0's, so under card 0's lock, with no
+                            // scope open: the legacy copy path is right while the hold keeps card 0's round off
+            const basalt::core::OnDevice on0(0);
+            const basalt::program::serve::CardHold hold(*this, 0);
+            if (!mtp.use_main(e)) return false;
+            if (!basalt::core::conversation_kv_restore(img_draft, mtp.kv_state(), g, upto, false, e)) return false;
+            mtp.wrote(0, upto);
+            if (!sync_device("batch slot restore: device sync failed", e)) return false;
+        }
+        const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_draft0).count();
+        basalt::log::info("basalt batch", "slot %d's %lld tokens copied back from CUDA%d in %.1f ms (%.1f A1 locked "
+                          "+ %.1f A2 unlocked save on its card, %.1f restore on CUDA0, %.1f drafter)%s", b,
+                          (long long) upto, c.dev, save_ms + rest_ms + draft_ms, save_locked_ms, save_unlocked_ms,
+                          rest_ms, draft_ms, held ? ", from its RAM copy" : "");
+        return true;
+    }
+    // card 0's own source: the whole branch under card 0's lock - the slot's sessions, its ids and the drafter's
+    // slot store are all card 0's - exactly the coverage the caller's src_hold gave this path before; a later
+    // step splits it
+    const basalt::program::serve::CardHold hold(*this, 0);
+    const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
         basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
         basalt::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
@@ -135,6 +502,7 @@ void QfnRuntime::solo_draft_back(bool keep) {
     if (!solo_draft_in0) return;
     solo_draft_in0 = false;
     std::string e;
+    const basalt::program::serve::CardHold hold(*this, 0);   // card 0's drafter (mtp): slot 0's store back into the main one
     if (keep && live_ok && !live.empty() && !mtp.copy_store(0, mtp.main_store(), (int64_t) live.size(), e))
         basalt::log::warn("basalt serve", "the solo conversation's draft K/V: %s", e.c_str());
 }

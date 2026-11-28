@@ -181,6 +181,9 @@ private:
     int64_t req_look{};
     int64_t req_offload{};
     bool windows_ok(int64_t a, int64_t b);
+    /// the read decisions card 0's worker forces: true with a card 0 worker, or with --exp read_as_worker0=1 (a debug
+    /// switch that measures that path while card 0 has none; the card holds stay no-ops, so it is not a worker test)
+    bool reads_as_worker0() const;
     bool read_windows(int64_t a, int64_t b, std::string& e);
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);

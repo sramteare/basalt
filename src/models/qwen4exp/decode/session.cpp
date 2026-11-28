@@ -167,12 +167,58 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     return b;
 }
 
-bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
+namespace {
+/// The stream this thread maps and zeroes new KV pages on: non-blocking, one per (thread, device), made on first use
+/// and never destroyed (it lives as long as the thread).  The current device is the session's card - every caller of
+/// `session_kv_map` is on the device its session's arenas were carved on (`OnDevice` of its card), and a stream of
+/// that device is what its work wants.  Null when there is no device or no room here: `KvArena::map` then keeps
+/// today's legacy-stream path with its device sync.
+cudaStream_t kv_map_stream() {
+    struct Entry { int dev = -1; cudaStream_t s = nullptr; };
+    thread_local Entry table[8];
+    thread_local int n = 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    for (int i = 0; i < n; ++i)
+        if (table[i].dev == dev) return table[i].s;
+    if (n >= (int) (sizeof(table) / sizeof(table[0]))) return nullptr;
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    table[n] = {dev, s};
+    ++n;
+    return s;
+}
+}  // namespace
+
+bool session_kv_map(SessionState& s, int64_t cells, std::string& err, KvMapTimes* times) {
+    // One non-blocking stream for all the session's arenas, and ONE wait for it: a grow beside a prompt read waits for
+    // its own pages, not for everything queued on the card by every other thread.
+    //
+    // ORDERING.  The host returns only after the stream is synchronized, so the zeroed or filled pages are in place
+    // before any later launch from this thread on any stream.  Kernels already in flight never address cells past the
+    // old mapping: the new pages start above every address a launched kernel was given.
+    const cudaStream_t stream = kv_map_stream();
+    const uint64_t had = stream == nullptr ? 0 : session_kv_mapped_bytes(s);
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->map(cells, err)) return false;
+            if (!a->map(cells, err, stream, times)) return false;
     for (KvArena* a : s.kv_extra)
-        if (!a->map(cells, err)) return false;
+        if (!a->map(cells, err, stream, times)) return false;
+    if (stream == nullptr || session_kv_mapped_bytes(s) == had) return true;   // nothing was backed: nothing to wait for
+    const auto t_sync = std::chrono::steady_clock::now();
+    const cudaError_t e = cudaStreamSynchronize(stream);
+    if (times != nullptr)
+        times->fill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sync).count();
+    if (e != cudaSuccess) {
+        err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(e);
+        return false;
+    }
     return true;
 }
 

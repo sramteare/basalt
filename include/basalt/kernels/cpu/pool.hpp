@@ -195,6 +195,9 @@ private:
     alignas(64) std::atomic<uint32_t> sleepers_{0};
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
+    /// Serializes threads that enter the pool at once (a card's worker, the command thread, a read's side thread);
+    /// uncontended by design, as every caller is already serialized by card 0's lock or excluded by construction.
+    std::mutex run_mu_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
     // idle work (mode 7): one job per worker index

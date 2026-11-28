@@ -477,6 +477,18 @@ void QfnRequest::decode_end() {
     copy_live = false;
 }
 
-Flow QfnRequest::decode() { return decode_loop(*this); }
+Flow QfnRequest::decode() {
+    // once card 0 runs its rounds on a worker, this hold stalls them for the whole generation: the server's _may_go_solo,
+    // stop_when and ctl lock keep a solo generation from starting over an active slot, so a hit here is a server bug
+    for (size_t i = 0; i < runtime_.bs.size(); ++i)
+        if (runtime_.bs[i].active)
+            basalt::log::warn("basalt serve", "solo generation while slot %d is active: card 0's rounds wait for it "
+                              "(the server should not do this)", (int) i);
+    // card 0, held over the whole loop: it samples on ver's bound session (the solo session here, and the first
+    // window of a BGEN admission too - in pool mode this loop is the solo path), reads the drafter and resizes
+    // the elastic KV (long until 6d splits the loop into per-window holds)
+    const basalt::program::serve::CardHold hold(runtime_, 0);
+    return decode_loop(*this);
+}
 
 }  // namespace basalt::models::qwen4exp::serve

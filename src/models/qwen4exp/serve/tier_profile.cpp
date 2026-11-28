@@ -3,6 +3,7 @@
 #include "qfn_state.hpp"
 
 #include <functional>
+#include <optional>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -114,6 +115,10 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
             if (i < rank_new.size() && rank_new[i] == (int32_t) q.size()) rank_new[i] = (int32_t) r;
         }
     }
+    // card 0's cache and residency: the probe's drains, KV give-backs, placement copies and table upload move the
+    // cache (one hold over the whole region: the split into short locked parts is step 6d)
+    std::optional<basalt::program::serve::CardHold> cache_hold;
+    cache_hold.emplace(*this, 0);
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "PROBE adapt: an adaptive swap failed"; return false; }
@@ -253,6 +258,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
         pair_up(pwant, pres, pholder, pw, fits_in(peer.cache()));
         if (!peer.place(pw, peer_moved, e)) { e = "PROBE adapt: " + e; return false; }
     }
+    cache_hold.reset();   // card 0's cache work ends here: the policy reset below is host state only
     // the adaptation and the draft policy start again, as after a load
     std::fill(drive.d.usage.begin(), drive.d.usage.end(), 0.0f);
     std::fill(heat.begin(), heat.end(), 0.0);

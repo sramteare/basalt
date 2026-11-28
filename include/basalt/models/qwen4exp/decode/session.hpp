@@ -27,6 +27,8 @@
 
 namespace basalt::core {
 
+struct KvMapTimes;   ///< kv_arena.hpp: where one elastic grow's milliseconds went
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
@@ -107,12 +109,16 @@ void session_release(SessionState& s);
 /// The elastic KV of a session's QSA layers (qsa_set_kv_elastic).  `session_kv_cells`: the cells every layer has
 /// backed (-1: not elastic, every cell is).  `session_kv_grow_bytes`: the VRAM backing `cells` would add.  `map`
 /// backs at least `cells` cells in every layer (zeroed); `unmap` gives back what lies past `cells`.
+/// `map` issues the zeroing and the table fill of every arena on ONE non-blocking stream of this thread and waits for
+/// that stream, so a grow beside other work on the card waits for its own pages and not for the whole device; the
+/// wait is device-wide only where the stream cannot be made.  `times` splits what it measured into the driver calls
+/// and the fill.
 int64_t session_kv_cells(const SessionState& s);
 uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells);
 uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 /// The VRAM backing the session's elastic KV now (0 when it is not elastic).
 uint64_t session_kv_mapped_bytes(const SessionState& s);
-bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
+bool session_kv_map(SessionState& s, int64_t cells, std::string& err, KvMapTimes* times = nullptr);
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.

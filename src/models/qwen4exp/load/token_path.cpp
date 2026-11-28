@@ -82,6 +82,56 @@ int token_path(Context& context) {
         drive.d.hit_done = (void*) hit_done;
         drive.d.h_dst.resize((size_t) K);
         basalt::log::info("basalt generate", "R4 hit path ON - resident experts are computed on the GPU");
+        // gpu-mode pool: the replica's own Drive on its card - the same six hit-path buffers with the same sizes, its
+        // own `parts` buffer and probe event.  Its `routing` stays null: the routing trace is CUDA0's.  Nothing serves
+        // from it yet; `host_res` comes with the residency table below.
+        if (*context.pool_mode)
+            for (auto& rp : *context.replicas) {
+                engine_local::Replica& r = *rp;
+                const basalt::core::OnDevice on(r.st.dev);
+                r.drive.d.src = srcp;
+                r.drive.d.n_expert = g.n_expert;
+                const uint64_t sb = basalt::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, basalt::kernels::cpu::FF);
+                void* r_hit_scratch = nullptr;
+                int32_t* r_hit_slot = nullptr;
+                int32_t* r_hit_dst = nullptr;
+                uint8_t* r_hit_q8 = nullptr;
+                float* r_hit_q8_scale = nullptr;   ///< the fp32 activation scales the CPU path also uses
+                float* r_hit_out = nullptr;
+                if (cudaMalloc(&r_hit_scratch, (size_t) sb) != cudaSuccess ||
+                    cudaMalloc((void**) &r_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc((void**) &r_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc((void**) &r_hit_q8, (size_t) (g.n_embd / 32) * 34) != cudaSuccess ||
+                    cudaMalloc((void**) &r_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc((void**) &r_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess ||
+                    cudaMalloc((void**) &r.d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
+                    cudaMemset(r.d_parts, 0, (size_t) K * g.n_embd * 4) != cudaSuccess) {
+                    basalt::log::error("basalt generate", "pool, CUDA1: the hit path could not allocate its device buffers");
+                    return 1;
+                }
+                r.drive.d.cache = &r.st.cache;
+                r.drive.d.cache_stream = r.st.stream;
+                r.drive.d.cache_base = (const uint8_t*) r.st.cache.device_slot(0);
+                r.drive.d.cache_blob = (int64_t) basalt::kernels::cpu::expert_layout().max_blob;
+                r.drive.d.cache_slot_off = r.st.cache.slot_offsets();
+                r.drive.d.hit_scratch = r_hit_scratch;
+                r.drive.d.parts_out = r.d_parts;
+                r.drive.d.hit_out = r_hit_out;
+                r.drive.d.parts_elems = K * g.n_embd;
+                r.drive.d.mixed = r.st.ss.block.mixed;
+                r.drive.d.x_q8_0_hit = r_hit_q8;
+                r.drive.d.x_q8_0_hit_scale = r_hit_q8_scale;
+                r.drive.d.d_slot = r_hit_slot;
+                r.drive.d.d_dst = r_hit_dst;
+                r.drive.d.h_slot.resize((size_t) K);
+                cudaEvent_t r_hit_done = nullptr;
+                if (cudaEventCreate(&r_hit_done) != cudaSuccess) {
+                    basalt::log::error("basalt generate", "pool, CUDA1: the hit path could not create its probe event");
+                    return 1;
+                }
+                r.drive.d.hit_done = (void*) r_hit_done;
+                r.drive.d.h_dst.resize((size_t) K);
+            }
     }
     // ---- the routing trace.  Only meaningful with the pool running, because the ids arrive through the doorbell that
     // the pool consumes - so `--no-pool` is refused rather than silently producing an empty file that would read as
@@ -249,6 +299,35 @@ int token_path(Context& context) {
             basalt::log::error("basalt generate", "the device residency table could not be staged");
             return 1;
         }
+        // gpu-mode pool: the replica's own residency table on its card, staged the same way (its own legacy-stream
+        // sync, as `res_put`), and its Drive's host copy.  The release and prefetch loops below read both tables.
+        if (*context.pool_mode) {
+            auto res_put_dev = [](const std::vector<int32_t>& table, int32_t* dst) -> cudaError_t {
+                const cudaError_t e = basalt::core::device_copy(dst, table.data(), table.size() * sizeof(int32_t),
+                                                                cudaMemcpyHostToDevice);
+                return e != cudaSuccess ? e : cudaStreamSynchronize(cudaStreamLegacy);
+            };
+            for (auto& rp : *context.replicas) {
+                engine_local::Replica& r = *rp;
+                r.host_res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
+                int64_t r_resident = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e) {
+                        const int32_t slot = r.st.cache.slot_of(l, e);
+                        r.host_res[(size_t) (l * g.n_expert + e)] = slot;
+                        if (slot != basalt::core::kNotResident) ++r_resident;
+                    }
+                const basalt::core::OnDevice on(r.st.dev);
+                if (cudaMalloc((void**) &r.st.d_res, r.host_res.size() * sizeof(int32_t)) != cudaSuccess ||
+                    res_put_dev(r.host_res, r.st.d_res) != cudaSuccess) {
+                    basalt::log::error("basalt generate", "pool, CUDA1 residency table failed");
+                    return 1;
+                }
+                r.drive.d.host_res = r.host_res.data();
+                basalt::log::info("basalt generate", "pool: CUDA1 residency table: %lld resident experts",
+                             (long long) r_resident);
+            }
+        }
         thits.d_res = d_res;
         thits.n_expert = g.n_expert;
         // a file-backed arena: the experts no GPU holds are the ones the CPU pool and the prompt path will read - start
@@ -256,16 +335,31 @@ int token_path(Context& context) {
         // ... and the ones a GPU holds are handed back first: the fill read the whole arena, and left mapped and
         // referenced it crowds every other allocation into swap
         {
+            // gpu-mode pool: an expert is handed back only when card 0 AND every replica hold it, and one is prefetched
+            // when card 0 OR any replica lacks it (whosever CPU path will read it).  Outside pool mode `replicas` is
+            // empty and both conditions are exactly what they were.
+            const auto held_all = [&](size_t i) {
+                if (host_res[i] == basalt::core::kNotResident) return false;
+                for (const auto& rp : *context.replicas)
+                    if (rp->host_res[i] == basalt::core::kNotResident) return false;
+                return true;
+            };
+            const auto lacked_any = [&](size_t i) {
+                if (host_res[i] == basalt::core::kNotResident) return true;
+                for (const auto& rp : *context.replicas)
+                    if (rp->host_res[i] == basalt::core::kNotResident) return true;
+                return false;
+            };
             uint64_t released = 0;
             for (size_t i = 0; i < host_res.size(); ++i)
-                if (host_res[i] != basalt::core::kNotResident)
+                if (held_all(i))
                     released += srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             if (released > 0)
                 basalt::log::info("basalt generate", "expert arena: %.2f GiB of VRAM-held experts handed back to the OS",
                              (double) released / (1024.0 * 1024.0 * 1024.0));
             int64_t pf = 0;
             for (size_t i = 0; i < host_res.size(); ++i)
-                if (host_res[i] == basalt::core::kNotResident) {
+                if (lacked_any(i)) {
                     srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
                     ++pf;
                 }

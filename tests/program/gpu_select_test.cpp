@@ -84,8 +84,10 @@ int main() {
         CHECK(parse_gpu_mode("peer", m, err) && m == GpuMode::Peer);
         CHECK(parse_gpu_mode(" split ", m, err) && m == GpuMode::Split);
         CHECK(parse_gpu_mode("tensor", m, err) && m == GpuMode::Tensor);
+        CHECK(parse_gpu_mode("pool", m, err) && m == GpuMode::Pool);
+        CHECK_STR(gpu_mode_name(GpuMode::Pool), "pool");
         CHECK(!parse_gpu_mode("auto", m, err));
-        CHECK_STR(err, "gpu-mode \"auto\": expected peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(err, "gpu-mode \"auto\": expected peer, split, pool or tensor; see docs/configuration/gpus.md");
         CHECK(!parse_gpu_mode("Peer", m, err));
     }
     // A 5090 and a 5060 Ti, in nvidia-smi order.
@@ -100,6 +102,8 @@ int main() {
         CHECK(c.warning.empty() && c.error.empty() && c.mode == GpuMode::Peer && c.shares.empty());
         CHECK_STR(cards(pick("1,0", v, "split")), "1,0");
         CHECK_STR(cards(pick("0,1", v, "tensor")), "0,1");
+        CHECK_STR(cards(pick("0,1", v, "pool")), "0,1");
+        CHECK(pick("0,1", v, "pool").error.empty() && pick("0,1", v, "pool").cards.size() == 2);
         CHECK_STR(cards(pick("1", v)), "1");
         CHECK(pick("1", v).warning.empty());
         c = pick("all", v, "peer");
@@ -127,6 +131,10 @@ int main() {
                   "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"},"
                   "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"mode\":\"tensor\",\"shares\":[0.5,0.5],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
+        CHECK_STR(gpu_plan_json(v, pick("0,1", v, "pool")),
+                  "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"},"
+                  "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"mode\":\"pool\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
         CHECK_STR(gpu_plan_json(v, pick("0", v)),
                   "{\"devices\":\"0\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"}],\"mode\":\"\","
                   "\"shares\":[],\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
@@ -135,10 +143,12 @@ int main() {
                   "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
         // every error text of the setting rules
-        CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
-        CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
-        CHECK_STR(pick("all", v).error, "gpu all names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
-        CHECK_STR(pick("0,1", v, "auto").error, "gpu-mode \"auto\": expected peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split, pool or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split, pool or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("all", v).error, "gpu all names 2 cards: set gpu-mode to peer, split, pool or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("0,1", v, "auto").error, "gpu-mode \"auto\": expected peer, split, pool or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("0", v, "pool").error, "gpu-mode pool: gpu names one card (gpu \"0\"); a mode needs two or more");
+        CHECK_STR(pick("0,1", v, "pool", "3,1").error, "gpu-share: gpu-mode pool places sessions by card load; it takes no shares");
         CHECK_STR(pick("0", v, "peer").error, "gpu-mode peer: gpu names one card (gpu \"0\"); a mode needs two or more");
         CHECK_STR(pick("", v, "split").error, "gpu-mode split: gpu names one card (gpu \"0\"); a mode needs two or more");
         CHECK_STR(pick("1", v, "tensor").error, "gpu-mode tensor: gpu names one card (gpu \"1\"); a mode needs two or more");
@@ -192,6 +202,13 @@ int main() {
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "split"), "Qwen3.8-Flash-Next", flash), "");
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "peer"), "Qwen3.8-Flash-Next", flash),
                   "gpu-mode peer: Qwen3.8-Flash-Next takes at most 4 cards (the main card and 3 peers); gpu names 5");
+        // pool: a full replica per card, Flash-Next's own and up to 2 cards
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "pool"), "Qwen3.8-Flash-Next", GpuModes{6, 8, 0, true, 2}), "");
+        CHECK_STR(check_gpu_modes(pick("0,1,2", v, "pool"), "Qwen3.8-Flash-Next", GpuModes{6, 8, 0, true, 2}),
+                  "gpu-mode pool: Qwen3.8-Flash-Next takes at most 2 cards; gpu names 3");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "pool"), "Hy4-flash", hy4), "gpu-mode pool: Hy4-flash does not run it; it runs peer");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Hy4-flash", GpuModes{4, 0, 0, false, 2}),
+                  "gpu-mode split: Hy4-flash does not run it; it runs peer or pool");
         // an sm_89 peer, which only a -DPEER_ADA=ON build lists: a model whose peer kernels that build does not compile refuses it
         const std::vector<GpuCard> ada = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
         GpuChoice two;
@@ -214,24 +231,26 @@ int main() {
         CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer runs on " + kOurs + " cards");
         CHECK_STR(pick("0,2,3", v, "peer").error, "");
         CHECK_STR(cards(pick("3,2,0", v, "split")), "3,2,0");
-        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
-        CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
+        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split, pool and tensor run on " + kOurs + " cards");
+        CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split, pool and tensor run on " + kOurs + " cards");
         GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
         CHECK_STR(c.warning, "GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
     }
-    // An Ada (sm_89) card: never the main card; a peer only in a -DPEER_ADA=ON build; never in split or tensor
+    // An Ada (sm_89) card: never the main card; a peer only in a -DPEER_ADA=ON build; never in split, pool or tensor
     {
         const std::vector<GpuCard> v = {card(0, "RTX 5080", 12, kOursMinor, 960, 16), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("0,1", v, "split").error,
-                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split, pool and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+        CHECK_STR(pick("0,1", v, "pool").error,
+                  "gpu-mode pool: GPU 1 (RTX 4060 Ti) is sm_89; split, pool and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
         CHECK_STR(pick("all", v, "tensor").error,
-                  "gpu-mode tensor: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+                  "gpu-mode tensor: GPU 1 (RTX 4060 Ti) is sm_89; split, pool and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
 #if defined(BASALT_PEER_ADA)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1");
@@ -260,7 +279,7 @@ int main() {
         CHECK_STR(cards(pick("", none, "", "", false)), "0");
         CHECK(pick("", none, "", "", false).warning.empty());
         CHECK_STR(cards(pick("3,1", none, "peer", "", false)), "3,1");
-        CHECK_STR(pick("3,1", none, "", "", false).error, "gpu 3,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+        CHECK_STR(pick("3,1", none, "", "", false).error, "gpu 3,1 names 2 cards: set gpu-mode to peer, split, pool or tensor; see docs/configuration/gpus.md");
         CHECK(!pick("all", none, "", "", false).error.empty());
         CHECK_STR(pick("", none, "", "", true).error, "gpu: no GPU is visible");
     }

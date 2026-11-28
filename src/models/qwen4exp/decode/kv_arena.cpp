@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace basalt::core {
@@ -89,7 +90,7 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
     return b;
 }
 
-bool KvArena::map(int64_t cells, std::string& err) {
+bool KvArena::map(int64_t cells, std::string& err, cudaStream_t stream, KvMapTimes* times) {
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -99,7 +100,10 @@ bool KvArena::map(int64_t cells, std::string& err) {
             const int64_t step = extent_cells_ > 0 ? std::max(extent_cells_, page_cells_) : 0;
             for (int64_t c = step; c > 0 && c < max_cells(); c += step)
                 if (need(a, c) > at) { end = std::min(end, need(a, c)); break; }
+            const auto t_vmm = std::chrono::steady_clock::now();
             const unsigned long long h = vmm::map(a.base + at, end - at);
+            if (times != nullptr)
+                times->vmm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vmm).count();
             if (h == 0) {
                 (void) cudaGetLastError();
                 recount();
@@ -108,8 +112,21 @@ bool KvArena::map(int64_t cells, std::string& err) {
             }
             a.extents.push_back({at, end - at, h});
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
-            if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
-                (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
+            // with a stream the fill is only issued there: the caller waits for the stream.  `a.contents` is pageable,
+            // so the async copy returns once the bytes are staged and stays ordered on the stream behind the memset.
+            const auto t_fill = std::chrono::steady_clock::now();
+            const bool filled = stream == nullptr
+                                    ? cudaMemset(a.base + at, 0, (size_t) (end - at)) == cudaSuccess &&
+                                          (have == 0 ||
+                                           basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have,
+                                                                     cudaMemcpyHostToDevice) == cudaSuccess)
+                                    : cudaMemsetAsync(a.base + at, 0, (size_t) (end - at), stream) == cudaSuccess &&
+                                          (have == 0 ||
+                                           cudaMemcpyAsync(a.base + at, a.contents.data() + at, (size_t) have,
+                                                           cudaMemcpyHostToDevice, stream) == cudaSuccess);
+            if (times != nullptr)
+                times->fill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fill).count();
+            if (!filled) {
                 recount();
                 err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -118,6 +135,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
         }
     }
     recount();
+    if (stream != nullptr) return true;   // the caller's stream synchronize is the wait for this fill
     // the zeroing is ordered before work on any stream that follows
     if (any && cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());

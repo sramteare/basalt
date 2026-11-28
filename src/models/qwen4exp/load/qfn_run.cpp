@@ -66,6 +66,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).
     const bool split_mode = o.gpus.mode == basalt::program::GpuMode::Split;
+    const bool pool_mode = o.gpus.mode == basalt::program::GpuMode::Pool;
     // --diag-main-card-bits (the bitwise A/B against one card): a split card divides its kernels' work as the main card
     // (CUDA0) does, so a stage on a smaller card computes its bits. Otherwise every card plans by its own SM count
     if (split_mode && basalt::core::diagnostics().main_card_bits) basalt::core::plan_sms_device(0);
@@ -77,7 +78,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // only while no slot decodes
     bool split_want = o.serve && o.peer_device >= 1;
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
-    basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode || pool_mode);   // multi-GPU: the Portable flag on mapped host buffers with a peer device, a split or a pool replica, whose card maps the pinned host buffers too (before any allocation)
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;
@@ -115,6 +116,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             split_same = true;
         }
     }
+    if (pool_mode) {   // gpu-mode pool: one full copy of the model per card, refused before anything is allocated
+        if (!o.serve) {
+            basalt::log::error("basalt generate", "gpu-mode pool runs Qwen3.8-Flash-Next with --serve");
+            return 2;
+        }
+        if (o.gpus.cards.size() > 2) {   // defensive: the settings check already limits pool to 2 cards
+            basalt::log::error("basalt generate", "gpu-mode pool takes 2 cards");
+            return 2;
+        }
+    }
     bool multi_gpu = split_mode && !split_same;
     // two stages with the drafter and one conversation at a time pipeline their windows: a second chain of verifiers over
     // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
@@ -131,6 +142,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // A stage's prompt path borrows from that stage's own expert cache: the loan is the tail of the stage's own
         // cache (see `PfPart` in the serve block), and outside the prompt that tail is expert cache, so a large chunk
         // costs a stage nothing permanent.
+    }
+    if (pool_mode && o.expert_profile.empty()) {   // gpu-mode pool, like a layer split: both cards drive their experts from the profile
+        basalt::log::error("basalt generate", "gpu-mode pool needs a model with an expert profile");
+        return 2;
     }
     if (const auto code = cli::prepare_input_options(o)) return *code;
     basalt::core::qsa_set_kv_int8(o.kv == "int8");
@@ -272,6 +287,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split_same = &split_same;
     context.split = &split;
     context.multi_gpu = &multi_gpu;
+    context.pool_mode = &pool_mode;
     context.pipe_want = &pipe_want;
     context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;

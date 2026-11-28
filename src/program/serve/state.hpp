@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <thread>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cerrno>
 #include <cmath>
@@ -68,6 +69,7 @@ void stall_report(std::FILE* f, uint64_t layers_during);
 enum class Flow { proceed, next, quit, error };
 
 struct SlotWin;
+class Runtime;
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
 // a driver that pages GPU memory do so, and a graph spinning on a host flag then never finishes.  A driver that
@@ -76,6 +78,38 @@ struct SlotWin;
 inline constexpr int kVramStallMib = 256;
 inline constexpr int kVramFloorMib = 128;
 inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
+
+/// A bool two threads may read and write (sequentially consistent); copies take the value.
+struct SharedFlag {
+    std::atomic<bool> v{false};
+    SharedFlag() = default;
+    SharedFlag(bool b) : v(b) {}
+    SharedFlag(const SharedFlag& o) : v(o.v.load()) {}
+    SharedFlag& operator=(const SharedFlag& o) { v.store(o.v.load()); return *this; }
+    SharedFlag& operator=(bool b) { v.store(b); return *this; }
+    operator bool() const { return v.load(); }
+};
+
+/// Holds a card's worker lock (Runtime::card_mutex) for its lifetime and records how long it was held. When no worker
+/// runs that card (a null mutex) it locks nothing and records nothing, so the single-card path is untouched. Not
+/// copyable, not movable; build one in place (or in a std::optional) at the site that touches the card.
+/// Re-entrant on one thread: only the outermost hold of a card locks and records, nested holds of it only move the
+/// depth. A card's round thread must never take a non-null hold - it holds its card's lock already - and that aborts.
+struct CardHold {
+    CardHold(const Runtime& rt, int card);
+    ~CardHold();
+    CardHold(const CardHold&) = delete;
+    CardHold& operator=(const CardHold&) = delete;
+
+private:
+    const Runtime& rt_;
+    const int card_;
+    std::mutex* mu_ = nullptr;   // the mutex this hold locked: null for a nested hold, and where no worker runs the card
+    int* depth_ = nullptr;       // this thread's nesting depth of `card_`, moved by this hold; null when not tracked
+    Clock::time_point t0_{};
+    /// This thread's CardHold nesting depth per card; a card outside [0, 4) is not tracked and locks as before.
+    static inline thread_local std::array<int, 4> depth_of_{};
+};
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {
@@ -138,7 +172,8 @@ public:
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
     virtual int64_t slot_context(int slot) const = 0;
-    virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
+    virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e,
+                              std::optional<CardHold>* keep = nullptr) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
@@ -147,8 +182,8 @@ public:
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
-    /// The model's expert counts so far (none for a dense model).
-    virtual LookupCounts lookup_counts() { return {}; }
+    /// The model's expert counts so far on `card` (none for a dense model).
+    virtual LookupCounts lookup_counts(int card) { (void) card; return {}; }
     /// The expert map's sample: the pairs of all, each one's home and its lookups since the last call. False for a model
     /// without routed experts. The first call starts the counting.
     virtual bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
@@ -167,12 +202,12 @@ public:
     };
     virtual std::vector<CardFacts> card_facts() { return {}; }
     std::string cards_sent_{};
-    /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
+    /// A decode window of `slot` (see ConsoleStats::window), on its card; around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
-        if (stats.on) stats.window(slot, offered, accepted, tokens);
+        if (stats.on) stats.window(slot >= 0 ? slot_card(slot) : 0, slot, offered, accepted, tokens);
     }
-    void stats_lookups_begin() { if (stats.on) stats.lookups_begin(lookup_counts()); }
-    void stats_lookups_end() { if (stats.on) stats.lookups_end(lookup_counts()); }
+    void stats_lookups_begin(int card = 0) { if (stats.on) stats.lookups_begin(card, lookup_counts(card)); }
+    void stats_lookups_end(int card = 0) { if (stats.on) stats.lookups_end(card, lookup_counts(card)); }
     /// Writes the XSLOT and XMAP lines when due (`force`: now, as a request ends).
     void stats_tick(bool force = false);
     basalt::program::CommonOptions& o;
@@ -272,7 +307,7 @@ public:
     std::string line{};
     // ---- --batch: the slots of the batch windows
     struct BSlot {
-        bool active = false, stop = false;
+        SharedFlag active, stop;   // false by default; the command thread and a card's round thread both touch them
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
@@ -316,11 +351,69 @@ public:
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
+    /// The card slot b decodes on (gpu-mode pool: a full copy of the model per card); a round never mixes cards. One card: 0.
+    virtual int slot_card(int b) const { (void) b; return 0; }
+    /// A slot whose rounds another thread runs: the command thread's rounds and checks leave it alone.
+    virtual bool slot_on_worker(int b) const { (void) b; return false; }
+    /// The mutex a card's worker thread holds for each of its rounds; null when no worker runs that card.
+    virtual std::mutex* card_mutex(int card) const { (void) card; return nullptr; }
+    /// A command-thread CardHold of `card`'s worker lock announces itself (+1) before locking and (-1) after, so the
+    /// worker can hand the lock over instead of re-locking ahead of them (std::mutex is not fair).
+    virtual void card_waiting(int card, int delta) const { (void) card; (void) delta; }
+    /// A request was admitted into slot `b`, which continues there: wake the thread running its rounds, if any.
+    virtual void slot_admitted(int b) { (void) b; }
+    /// A card's worker thread failed and stopped: the command loop ends the run rather than serving without it.
+    virtual bool worker_failed() const { return false; }
+    /// gpu-mode pool (6d8): card 0's round worker refused a grow that only parking could fit and asked the command
+    /// thread to park it (kv_fit's may_park false, the runtime's park_want). The command thread services that
+    /// between commands and between the worker-slice waits, never inside a copy, so no park can save or unmap a
+    /// session it is copying into or out of.  No elastic KV that parks: nothing.
+    virtual void card0_park_service() {}
+    /// A card's worker thread runs: while no card 0 slot decodes the command loop waits for input in slices (commands.cpp).
+    virtual bool worker_running() const { return false; }
+    /// The number of cards the slots spread over (gpu-mode pool: the copies of the model); one card: 1.
+    virtual int card_count() const { return 1; }
+    /// One command-thread hold of `card`'s lock (`ms` long) recorded for card_hold_report.
+    void note_card_hold(int card, double ms) const {
+        std::lock_guard<std::mutex> lk(card_holds_mu_);
+        if ((int) card_holds_.size() <= card) card_holds_.resize((size_t) card + 1);
+        card_holds_[(size_t) card].push_back((float) ms);
+    }
+    /// The command-thread holds of `card`'s lock since the last call, then that card's list is cleared; "" when none.
+    std::string card_hold_report(int card) const {
+        std::lock_guard<std::mutex> lk(card_holds_mu_);
+        if (card < 0 || (size_t) card >= card_holds_.size() || card_holds_[(size_t) card].empty()) return {};
+        std::vector<float> v = card_holds_[(size_t) card];
+        card_holds_[(size_t) card].clear();
+        std::sort(v.begin(), v.end());
+        const size_t n = v.size();
+        const double p95 = v[(size_t) ((double) (n - 1) * 0.95)];
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "card %d lock: %zu holds by the command thread, max %.2f ms, p95 %.2f ms",
+                      card, n, (double) v.back(), p95);
+        return buf;
+    }
+
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
+    /// A batch round failed: on the command thread the `ERR` line, as the round's call sites always wrote; on a card's
+    /// round thread no stdout line (the server routes control lines to whichever request is reading them, so a healthy
+    /// request on another card would take it) - only the log, since the worker's failure ends the run and the engine's
+    /// exit tells the server. `on_round_worker` marks that thread; card_loop sets it.
+    void round_error(const std::string& m);
+    static inline thread_local bool on_round_worker = false;
+
+protected:
+    /// The round of one card's slots: `act` (all decoding on that card) share the card's rows, and every group runs as
+    /// one batch on its sessions.  batch_round runs a gpu-mode pool round as one part per card, card after card.
+    bool batch_round_part(const std::vector<int>& act);
+
+public:
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
+    /// The draft policy slot `b`'s card uses: gpu-mode pool gives each card its own; one card: `bpolicy`.
+    virtual basalt::spec::DraftPolicy& batch_policy(int b) { (void) b; return *bpolicy; }
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
@@ -349,14 +442,26 @@ public:
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
-    // the busy clock: seconds some request or batch slot ran (dispatch counts them)
+    // the busy clock: seconds some request or batch slot ran (dispatch counts them); busy_mu guards all three
     double busy_s{};
     Clock::time_point busy_from{};
     bool busy_on{};
+    mutable std::mutex busy_mu{};
     double busy_now() const {
+        std::lock_guard<std::mutex> lk(busy_mu);
         return busy_s + (busy_on ? std::chrono::duration<double>(Clock::now() - busy_from).count() : 0.0);
     }
+    // gpu-mode pool: the command thread's CardHold times on each card's worker lock (grown on demand), for the report
+    mutable std::mutex card_holds_mu_{};
+    mutable std::vector<std::vector<float>> card_holds_{};
     int admit_slot{};
+    /// a prompt read is going through card 0's verify windows under card 0's hold (qfn_prompt.cpp read_to): BADM
+    /// aborts if a card 0 slot activates while it is set.  Command thread only.
+    int card0_win_read = 0;
+    /// gpu-mode pool: the last card 1 target's copy_to_slot phase C, ms: the short locked producer waits (C1),
+    /// the unlocked checkpoint and K/V restores (C2) and the kept drafter hold (C3); the model's copy path
+    /// fills it and the admission line (request_finish.cpp) prints it
+    double last_copy_ms[3] = {0.0, 0.0, 0.0};
     int solo_slot{};
     long long admit_max_new{};
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
@@ -373,7 +478,53 @@ public:
     int next_line_within(std::string& out, int ms);
     bool halted();
     bool batch_on();
+    /// Some slot is active whose rounds this thread runs (`!slot_on_worker`): this thread's windows have work.
+    bool batch_on_here();
+    /// Some slot decodes that a prompt read on card 0 must leave room for: every active slot except those a worker
+    /// thread runs on another card than 0 (they use their own card).  Equal to batch_on_here() while card 0 has no
+    /// worker; with one, it still counts card 0's slots.
+    bool reads_beside_decoding();
+    /// True while any slot of `card` is active.  Only the command thread sets `active`, so a false here stays false until this thread admits.
+    bool card_slot_active(int card) const;
     bool try_next_line(std::string& out);
 };
+
+inline CardHold::CardHold(const Runtime& rt, int card) : rt_(rt), card_(card) {
+    std::mutex* const mu = rt.card_mutex(card);
+    if (mu == nullptr) return;   // no lock, no record, and no depth: a worker starts once, in init_after_input before
+                                 // any request, so a nested hold of a card can never see its worker appear mid-thread
+    if (Runtime::on_round_worker) {   // the round thread holds its card's lock already: a second lock would deadlock
+        basalt::log::error("basalt serve", "a card round thread took a card %d lock: that would deadlock", card);
+        std::abort();
+    }
+    if (card >= 0 && card < (int) depth_of_.size()) {
+        depth_ = &depth_of_[(size_t) card];
+        if (*depth_ > 0) { ++*depth_; return; }   // nested on this thread: the outermost hold already has the lock
+        ++*depth_;
+    }
+    rt.card_waiting(card, +1);   // the card's worker yields the lock to a waiting hold
+    mu->lock();
+    rt.card_waiting(card, -1);
+    mu_ = mu;
+    t0_ = Clock::now();
+}
+
+inline CardHold::~CardHold() {
+    if (depth_ != nullptr) --*depth_;
+    if (mu_ == nullptr) return;
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0_).count();
+    mu_->unlock();
+    rt_.note_card_hold(card_, ms);   // after the unlock: the card lock is never held over the holds mutex
+}
+
+/// The command thread's locks for every card with a worker, in card order (the command thread's locks while a loop
+/// reads slots that a worker moves); empty when no card runs a worker. The locks go when the returned vector is
+/// destroyed.
+inline std::vector<std::unique_ptr<CardHold>> other_card_holds(const Runtime& rt) {
+    std::vector<std::unique_ptr<CardHold>> v;
+    for (int c = 0; c < rt.card_count(); ++c)
+        if (rt.card_mutex(c) != nullptr) v.push_back(std::make_unique<CardHold>(rt, c));
+    return v;
+}
 
 }  // namespace basalt::program::serve

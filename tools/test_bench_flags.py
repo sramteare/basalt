@@ -142,7 +142,7 @@ class BenchFlags(unittest.TestCase):
     def test_a_card_list_needs_a_mode(self):
         r = subprocess.run([str(BENCH), "--model", "m.basalt", "--print-command", "--gpu", "0,1"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md" if "names 2" in r.stderr else "gpu 1: ", r.stderr)
+        self.assertIn("gpu 0,1 names 2 cards: set gpu-mode to peer, split, pool or tensor; see docs/configuration/gpus.md" if "names 2" in r.stderr else "gpu 1: ", r.stderr)
 
     def test_help_lists_the_engine_flags(self):
         r = subprocess.run([str(BENCH), "--help", "--engine", str(ENGINE)], capture_output=True, text=True)

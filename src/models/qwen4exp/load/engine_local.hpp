@@ -20,12 +20,14 @@
 #include <cuda_runtime.h>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/spin_wait.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -159,6 +161,22 @@ struct GpuStage {
     cudaEvent_t adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
+};
+/// gpu-mode pool: a full copy of the model on a card after the main one (card 0 is the engine's own objects). Its own type,
+/// not a GpuStage in `stages`, so the layer split's paths (stage_of, profile by layer, park per stage) never see it.
+struct Replica {
+    int card = 0;                        ///< its index in gpu (1 for the second card)
+    GpuStage st;                         ///< the whole model on st.dev: lb 0, le n_layers, its session fixed (not elastic) K/V
+    float* d_logits = nullptr;           ///< n_vocab floats on its device
+    std::vector<float> ple_emb_host;     ///< its PLE row staging (host), NG_N_EMBD floats
+    float* ple_emb_dev = nullptr;        ///< its PLE row on its device
+    float* ple_scratch = nullptr;        ///< its PLE run scratch on its device
+    basalt::core::MtpDrafter mtp;        ///< its own drafter: draft weights and a draft K/V per slot, on its card
+    std::vector<SlotSession> slot_ss;   ///< its batch slots' sessions (slots N..2N-1 of the engine), fixed K/V
+    basalt::model::BatchShared shared;   ///< its batch window graphs (a batch never mixes replicas)
+    Drive drive;                          ///< its own expert dispatch: hit-path buffers on its card, its counters
+    std::vector<int32_t> host_res;        ///< its residency table (layer * n_expert + expert -> its cache slot); st.d_res is the device copy
+    float* d_parts = nullptr;             ///< its routed-expert parts buffer (K * n_embd floats), zeroed
 };
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers
 /// [0, b1) of every chunk and hands the chunk on, each tier card's stage reads the next block of layers of it while the

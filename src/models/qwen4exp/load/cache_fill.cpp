@@ -209,6 +209,78 @@ int cache_fill(Context& context) {
                      st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
                      (long long) filled, st.profile.size());
     }
+    // gpu-mode pool: the replica's own expert cache on its card, filled from the WHOLE profile (Flash-Next's experts
+    // all fit one card).  In pool mode `multi_gpu` is false, so the `profile` above is the whole ranking: sessions.cpp
+    // only splits it into `profile_all` (whole) + `profile` (CUDA0's share) when multi_gpu, never for the pool.
+    // The replica's experts are NOT added to `cache_fill_bytes`: card 0's CPU path still needs every expert card 0
+    // does not hold in RAM.
+    if (*context.pool_mode)
+        for (auto& rp : *context.replicas) {
+            engine_local::Replica& r = *rp;
+            // what the replica holds back beside its cache: its drafter's bind (the draft head and window buffers,
+            // priced like cache_size.cpp's `mtp_bind` but on its own head and drafter, MiB rounded up), the 96 MiB
+            // for kernels that load lazily after the cache is sized, and the slots' windows when batching
+            const int64_t mtp_bind_mib = (!o.mtp.empty() && r.st.head.loaded())
+                ? (int64_t) ((r.mtp.bind_bytes(r.st.head.row_bytes(), r.st.head.type(), n_vocab) + (1ull << 20) - 1) >> 20)
+                : 0;
+            const int64_t lazy_mib = 96;                                  // lazily loaded kernels
+            const int64_t windows_mib = o.batch >= 2 ? (int64_t) o.batch * 24 : 0;   // the slots' solo/batch windows
+            const int64_t room = stage_room(r.st.dev, true, mtp_bind_mib + lazy_mib + windows_mib);
+            const basalt::core::OnDevice on(r.st.dev);
+            {
+                size_t fb = 0, tb = 0;
+                basalt::core::gpu_mem_info(&fb, &tb);
+                basalt::log::info("basalt generate", "pool, CUDA1: %.2f GiB free of %.2f, room for experts %.2f GiB",
+                             (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
+            }
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            std::vector<int64_t> sized;
+            int64_t used = 0;
+            for (const auto& pr : profile) {
+                const int64_t b = ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256;
+                if (used + b > room) break;
+                used += b;
+                sized.push_back((int64_t) lay.blob_bytes(pr.first));
+            }
+            if (sized.empty() ||
+                !r.st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
+                basalt::log::error("basalt generate", "pool, CUDA1 expert cache: %s",
+                             sized.empty() ? "no room" : err.c_str());
+                return 1;
+            }
+            int64_t filled = 0;
+            std::vector<std::pair<int32_t, int32_t>> pool_pairs;
+            std::vector<int32_t> pool_slots;
+            for (const auto& pr : profile) {
+                if (filled >= r.st.cache.slots()) break;
+                const int32_t slot = r.st.cache.admit(pr.first, pr.second);
+                if (slot == basalt::core::kNotResident) break;
+                pool_pairs.push_back(pr);
+                pool_slots.push_back(slot);
+                ++filled;
+            }
+            if (!basalt::core::plan_cache_slots(*context.reads, *srcp, r.st.cache, r.st.dev, pool_pairs.data(), pool_slots.data(),
+                                                (int64_t) pool_pairs.size(), err)) {
+                basalt::log::error("basalt generate", "pool, CUDA1 profile fill failed: %s", err.c_str());
+                return 1;
+            }
+            if (filled == 0) {
+                basalt::log::error("basalt generate", "pool, CUDA1 expert cache: nothing filled");
+                return 1;
+            }
+            context.after->push_back([&r, &profile, srcp](std::string& e) {
+                const basalt::core::OnDevice on(r.st.dev);
+                if (r.st.cache.verify_slot(r.st.cache.slot_of(profile[0].first, profile[0].second),
+                                           srcp->blob(profile[0].first, profile[0].second), e,
+                                           (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first)))
+                    return true;
+                e = "pool, CUDA1 expert cache: " + e;
+                return false;
+            });
+            basalt::log::info("basalt generate", "pool: CUDA1 expert cache %lld slots (%.2f GiB), %lld of %zu profiled "
+                                 "pairs; slot 0 verified",
+                         (long long) r.st.cache.slots(), r.st.cache.gib(), (long long) filled, profile.size());
+        }
     if (multi_gpu)
         basalt::log::info("basalt generate", "layer split: CUDA0 runs layers 0-%lld", (long long) (split_at[0] - 1));
     // the experts the stages' caches hold are on a GPU, so the RAM copy leaves them out

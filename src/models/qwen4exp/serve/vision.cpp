@@ -69,16 +69,19 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         bool borrowed = false;
         // (only between replies: the cache's segments are shared with the elastic KV, and the engine changes its
         // size only with no slot decoding, as for VRAM and SLEEP; beside a decoding reply the video decodes on the CPU)
-        if (need > 0 && need > (int64_t) free_b - floor_b && !batch_on() && xcache.segmented() && pf_parts.size() == 1 &&
+        if (need > 0 && need > (int64_t) free_b - floor_b && !reads_beside_decoding() && xcache.segmented() && pf_parts.size() == 1 &&
             pf_parts[0].lent.empty()) {
             const auto tb = Clock::now();
             std::string be, quiet;
-            borrowed = vram_command("VRAM " + std::to_string((long long) ((need + floor_b) >> 20) + 1), be, true, &quiet);
+            {
+                const basalt::program::serve::CardHold hold(*this, 0);   // card 0's cache: the shrink lends its tail segments to NVDEC
+                borrowed = vram_command("VRAM " + std::to_string((long long) ((need + floor_b) >> 20) + 1), be, true, &quiet);
+            }
             borrow_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb).count();
             if (!borrowed) borrow_note = ", no NVDEC room: " + be;
             basalt::core::gpu_mem_info(&free_b, &total_b);
         } else if (need > 0 && need > (int64_t) free_b - floor_b) {
-            borrow_note = batch_on() ? ", a reply is decoding" : !xcache.segmented() ? ", the expert cache cannot lend memory (not segmented)"
+            borrow_note = reads_beside_decoding() ? ", a reply is decoding" : !xcache.segmented() ? ", the expert cache cannot lend memory (not segmented)"
                                                                          : ", a prompt's loan is out";
         }
         vo.gpu_spare = std::max<int64_t>(0, (int64_t) free_b - floor_b);
@@ -88,7 +91,11 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             const bool ok = basalt::vision::read_video(vpath, vo, v, verr);
             const auto tr = Clock::now();
             std::string re, quiet;
-            const bool back = vram_command("VRAM", re, true, &quiet);
+            bool back;
+            {
+                const basalt::program::serve::CardHold hold(*this, 0);   // card 0's cache: mapping the tail segments back refills the cache
+                back = vram_command("VRAM", re, true, &quiet);
+            }
             refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr).count();
             borrow_note = ", " + std::to_string((long long) (need >> 20)) + " MiB lent to NVDEC (shrink " +
                           std::to_string((long long) borrow_ms) + " ms, refill " + std::to_string((long long) refill_ms) + " ms)";
@@ -99,7 +106,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
             // seconds on the CPU; the slots stop only for the encode below, as for an image)
             std::future<bool> dec = std::async(std::launch::async, [&] { return basalt::vision::read_video(vpath, vo, v, verr); });
             while (dec.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-                if (batch_on() && windows_ok) windows_ok = next_batch_window();
+                if (batch_on_here() && windows_ok) windows_ok = next_batch_window();
                 else dec.wait();
             }
             if (!dec.get()) { reply_err(verr); return; }
@@ -140,9 +147,14 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     // the work that touches the cache starts from a quiet cache and device
     std::string e;
     if (ba_job) { ba_thr.join(); ba_job = false; }
-    if (!ver.wait_commit(e)) { reply_err(e); return; }
-    apply_pending(true);
-    if (!xq_drain()) { reply_err("an adaptive swap failed"); return; }
+    {
+        // card 0: the commit lands, the swaps apply, the queue drains - the cache work below starts from a quiet
+        // cache a worker's round must not be lending experts to
+        const basalt::program::serve::CardHold hold(*this, 0);
+        if (!ver.wait_commit(e)) { reply_err(e); return; }
+        apply_pending(true);
+        if (!xq_drain()) { reply_err("an adaptive swap failed"); return; }
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) { reply_err(std::string("device: ") + cudaGetErrorString(cudaGetLastError())); return; }
     PfPart& p = pf_parts[0];
     if (!p.lent.empty()) { reply_err("a prompt's loan is still out"); return; }
@@ -158,17 +170,19 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         }
         const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, p.cache->slots());
         int64_t r = p.cache->slots() - std::min<int64_t>(floor, p.first);
-        if (batch_on()) r = std::min<int64_t>(r, kLendCapDecoding);
+        if (reads_beside_decoding()) r = std::min<int64_t>(r, kLendCapDecoding);
         return r;
     };
     int64_t room = lendable();
     // short of room: the elastic KV gives back the cells no session holds (idle slots first), and the cache
     // maps that VRAM again; the sessions take cells back on demand after the encode
     int64_t kv_given = 0;
-    if (k > room && kv_floor > 0 &&
-        !kv_give_back((int64_t) live.size(), nullptr, -1, [&] { room = lendable(); return k <= room; }, kv_given, e)) {
-        reply_err(e);
-        return;
+    if (k > room && kv_floor > 0) {
+        const basalt::program::serve::CardHold hold(*this, 0);   // card 0's elastic KV: the spare cells go back to its expert cache
+        if (!kv_give_back((int64_t) live.size(), nullptr, -1, [&] { room = lendable(); return k <= room; }, kv_given, e)) {
+            reply_err(e);
+            return;
+        }
     }
     if (k <= 0 || k > room) {
         basalt::log::warn("basalt serve", "image encoder: refused, %lld cache slots needed, %lld lendable "
@@ -191,7 +205,10 @@ void QfnRuntime::enc_command(const std::string& cmd) {
                 host_res[i] = basalt::core::kNotResident;
             }
         }
-    res_upload();
+    {
+        const basalt::program::serve::CardHold hold(*this, 0);   // card 0's residency table: the encoder's slots turn missing
+        res_upload();
+    }
     const auto t_lent = Clock::now();
     std::vector<std::string> done;   // the reply lines
     int groups = 0;
@@ -245,7 +262,10 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     p.lent.clear();
     p.lent_chunk = 0;
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
-    res_upload();
+    {
+        const basalt::program::serve::CardHold hold(*this, 0);   // card 0's residency table: the refilled slots turn resident again
+        res_upload();
+    }
     const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (video)
         basalt::log::info("basalt serve", "video encoder: %d groups of %d tokens in %lld cache slots (%.2f GiB), "

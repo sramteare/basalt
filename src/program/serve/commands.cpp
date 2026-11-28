@@ -10,11 +10,15 @@ struct BusyClock {
     double& total;
     bool& on;
     Clock::time_point t0;
-    BusyClock(double& total_, bool& on_, Clock::time_point& from) : total(total_), on(on_), t0(Clock::now()) {
+    std::mutex& mu;   // guards `total` and `on` (busy_now reads them from another thread), taken around the writes only
+    BusyClock(double& total_, bool& on_, Clock::time_point& from, std::mutex& mu_)
+        : total(total_), on(on_), t0(Clock::now()), mu(mu_) {
+        std::lock_guard<std::mutex> lk(mu);
         from = t0;
         on = true;
     }
     ~BusyClock() {
+        std::lock_guard<std::mutex> lk(mu);
         total += std::chrono::duration<double>(Clock::now() - t0).count();
         on = false;
     }
@@ -35,15 +39,42 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
 
 bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
 
+bool Runtime::batch_on_here() {
+    for (int b = 0; b < (int) bs.size(); ++b)
+        if (bs[(size_t) b].active && !slot_on_worker(b)) return true;
+    return false;
+}
+
+bool Runtime::reads_beside_decoding() {
+    for (int b = 0; b < (int) bs.size(); ++b)
+        if (bs[(size_t) b].active && !(slot_on_worker(b) && slot_card(b) != 0)) return true;
+    return false;
+}
+
+bool Runtime::card_slot_active(int card) const {
+    for (int b = 0; b < (int) bs.size(); ++b)
+        if (slot_card(b) == card && bs[(size_t) b].active) return true;
+    return false;
+}
+
 void Runtime::stats_tick(bool force) {
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
     int64_t total = 0;
     std::vector<uint8_t> homes;
     std::vector<uint32_t> routed;
-    if (expert_map(total, homes, routed)) out += ConsoleStats::map_line(total, homes, routed);
+    std::vector<CardFacts> facts;
+    bool mapped;
+    {   // expert_map reads and mutates drive's map and reads residency and card 0's cache state, and card_facts reads
+        // its cache and every card 0 session's backed K/V cells, which card 0's round worker grows: hold its lock across
+        // both. The PCI bus id below is a device call, so it stays outside.
+        const CardHold hold(*this, 0);
+        mapped = expert_map(total, homes, routed);
+        facts = card_facts();
+    }
+    if (mapped) out += ConsoleStats::map_line(total, homes, routed);
     std::string cards;
-    for (const CardFacts& c : card_facts()) {
+    for (const CardFacts& c : facts) {
         char bus[32] = {}, gbps[32] = "-";
         if (cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) != cudaSuccess) continue;
         if (c.h2d_gbps > 0) std::snprintf(gbps, sizeof gbps, "%.1f", c.h2d_gbps);
@@ -60,23 +91,32 @@ void Runtime::stats_tick(bool force) {
 }
 
 Flow Runtime::dispatch() {
-    if (batch_on()) {
+    // a park card 0's round worker asked for (6d8): every pass, busy or idle - between commands, never inside a copy
+    card0_park_service();
+    if (worker_failed()) return Flow::error;   // a card's worker thread died: the run ends rather than serving without it
+    if (batch_on_here()) {
         if (!try_next_line(line)) {
-            const BusyClock busy(busy_s, busy_on, busy_from);
-            const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
+            const BusyClock busy(busy_s, busy_on, busy_from, busy_mu);
+            // a worker slot ended its request in another thread's window, not this one's
+            const auto here = [this](const BSlot& b) { return b.active && !slot_on_worker((int) (&b - bs.data())); };
+            const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), here);
             if (!next_batch_window()) return Flow::error;
             // a slot that ended its request has its last figures out with its BDONE
-            stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
+            stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), here));
             return Flow::next;
         }
     } else {
-        kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        {   // it reads card 0's sessions' backed cells, and card 0's round grows them: hold its lock across the read
+            const CardHold hold(*this, 0);
+            kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        }
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = false, parking = true;
         std::string pe;
-        while (!got && (disk.enabled() || parking)) {
+        const bool housekeeping = !reads_beside_decoding();   // card 0's drafter, KV and cache: its round thread owns them while a card 0 slot decodes
+        while (!got && housekeeping && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
@@ -86,7 +126,19 @@ Flow Runtime::dispatch() {
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
         }
-        if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        if (!got && worker_running()) {
+            // a worker card decodes on its own thread: wait in slices (no CardHold held), so its failure ends the run and its slots' XSLOT figures keep moving
+            for (;;) {
+                const int r = next_line_within(line, 500);
+                if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+                if (r == 1) break;
+                if (worker_failed()) return Flow::error;
+                // a slot of card 0 may wait on this slice for a park its worker may not do (6d8): park here, still
+                // between commands and outside any copy; the worker yields its lock to the CardHold this takes
+                card0_park_service();
+                stats_tick();
+            }
+        } else if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
@@ -158,7 +210,14 @@ Flow Runtime::dispatch() {
         const bool simg = line.rfind("SGENI ", 0) == 0;
         char* e1 = nullptr;
         const long b = std::strtol(line.c_str() + (simg ? 6 : 5), &e1, 10);
-        if (!slot0_solo() || bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || e1 == line.c_str() + (simg ? 6 : 5)) {
+        const bool bad_slot = !slot0_solo() || bs.empty() || b < 0 || b >= (long) bs.size() || e1 == line.c_str() + (simg ? 6 : 5);
+        // the worker's end_slot clears `active` after its BDONE, both under its lock: read it under the same lock, or a just-freed slot could be refused
+        bool busy = false;
+        if (!bad_slot) {
+            const CardHold hold(*this, slot_card((int) b));
+            busy = bs[(size_t) b].active;
+        }
+        if (bad_slot || busy) {
             std::printf("ERR SGEN: no such free slot or slot 0 is not the solo session\n");
             std::fflush(stdout);
             return Flow::next;
@@ -172,7 +231,14 @@ Flow Runtime::dispatch() {
         const long b = std::strtol(line.c_str() + (bimg ? 6 : 5), &e1, 10);
         char* e2 = nullptr;
         const long long mn = std::strtoll(e1, &e2, 10);
-        if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+        const bool bad_slot = bs.empty() || b < 0 || b >= (long) bs.size() || mn < 1 || e2 == e1;
+        // the worker's end_slot clears `active` after its BDONE, both under its lock: read it under the same lock, or a just-freed slot could be refused
+        bool busy = false;
+        if (!bad_slot) {
+            const CardHold hold(*this, slot_card((int) b));
+            busy = bs[(size_t) b].active;
+        }
+        if (bad_slot || busy) {
             std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
             std::fflush(stdout);
             return Flow::next;
@@ -188,7 +254,7 @@ Flow Runtime::dispatch() {
         BusyScope() { basalt::core::progress().busy.store(true); basalt::core::progress_at("request"); }
         ~BusyScope() { basalt::core::progress().busy.store(false); basalt::core::progress_at("idle"); }
     } busy_scope;
-    const BusyClock busy(busy_s, busy_on, busy_from);
+    const BusyClock busy(busy_s, busy_on, busy_from, busy_mu);
     return run_request();
 }
 

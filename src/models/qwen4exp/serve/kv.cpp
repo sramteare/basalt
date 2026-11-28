@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 
@@ -266,20 +267,32 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
 // cache's last slots) - false with `e` empty when that is not enough
 // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
-bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
+// `may_park` false (card 0's round worker, 6d8): nothing is parked here, parking is the command thread's; a park
+// that would have let the grow through asks it (park_want) and refuses the grow with `e` empty and kv_short false,
+// so round_prologue waits the slot instead of stopping it
+bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells,
+                        bool may_park, int slot) {
     kv_short = false;
+    park_asked = 0;
+    park_futile = false;
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
     int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
     if (add <= 0) return true;
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
-    if (shrink && !kv_drain(e)) return false;
     const int64_t before = xcache.slots();
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
-    if (!shrink && add > room) { e.clear(); return false; }
+    // a grow free VRAM already covers maps without a drain, as the no-shrink path beside a prompt read does; the
+    // drain is only for when it does not, and its frees show in the free-VRAM reading only once it has run
+    if (add > room) {
+        if (!shrink) { e.clear(); return false; }
+        if (!kv_drain(e)) return false;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
+    }
     // the KV of idle conversations whose time is up goes before the expert cache's slots, any idle one's before
     // a refusal
     int64_t parked = 0;
@@ -292,7 +305,37 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         }
         return got >= 0;
     };
-    if (!park(false)) return false;
+    // `may_park` false: ask the command thread to park (its card0_park_service, commands.cpp) and refuse the grow
+    // without stopping the slot.  Nothing looks for a parkable conversation here: idle_list reads the command
+    // thread's conversation state (solo_busy, solo_out, live, live_ok, park_keep, the bs[] cached/partial marks),
+    // which it writes without card 0's lock, and its park_idle re-runs idle_list under the hold.  A slot short of
+    // K/V with nothing parkable therefore waits one service before the shrink, the floor or the stop: only under
+    // KV pressure, and round_prologue logs the wait.  A service since this wait's first ask that gave nothing back
+    // is the old `park()` returning 0: the slot goes on without asking again (park_ask_served, logs it once).
+    auto ask_park = [&](bool any) {
+        const int64_t short_b = add - room;
+        if (short_b <= 0) return false;
+        if (slot >= 0 && park_ask_served[(size_t) slot] >= 0 &&
+            park_served.load(std::memory_order_acquire) > park_ask_served[(size_t) slot] &&
+            park_last_given.load(std::memory_order_relaxed) <= 0) {
+            park_ask_served[(size_t) slot] = -1;   // the wait is over: the next one asks fresh
+            park_futile = true;
+            return false;
+        }
+        park_asked = short_b;
+        if (park_want.load(std::memory_order_acquire) <= 0)   // the first ask of this wait: the wait times from here
+            park_want_at.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+        if (slot >= 0 && park_ask_served[(size_t) slot] < 0)
+            park_ask_served[(size_t) slot] = park_served.load(std::memory_order_acquire);
+        if (any) park_want_any.store(true, std::memory_order_relaxed);   // the service parks with the asks' OR-ed policy
+        for (int64_t had = park_want.load(std::memory_order_acquire); short_b > had;
+             had = park_want.load(std::memory_order_acquire))
+            park_want.compare_exchange_weak(had, short_b, std::memory_order_release);
+        return true;
+    };
+    if (!may_park) { if (ask_park(false)) return false; }   // whose time is up, like the old park(false) before the shrink
+    else if (!park(false)) return false;
     if (add > room && xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
@@ -303,7 +346,10 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
             return a <= room || xcache.slots_after_shrink(keep_for(a)) >= floor;
         };
-        if (!leaves_floor(cells) && !park(true)) return false;
+        if (!leaves_floor(cells)) {
+            if (!may_park) { if (ask_park(true)) return false; }   // any idle one, like the old park(true) at the floor
+            else if (!park(true)) return false;
+        }
         if (!leaves_floor(cells)) {
             // the most cells on the 256-cell grid that leave it, down to `min_cells`
             int64_t best = -1;
@@ -349,13 +395,15 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         // are left to the adaptive rounds
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
     }
-    if (!basalt::core::session_kv_map(s, cells, e)) { e = "elastic KV: " + e; return false; }
+    basalt::core::KvMapTimes tmap;
+    if (!basalt::core::session_kv_map(s, cells, e, &tmap)) { e = "elastic KV: " + e; return false; }
     if (parked > 0 && !cache_regrow(e)) return false;   // the rest of what they held is the cache's again
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
-                         "slots, in %.1f ms", (long long) basalt::core::session_kv_cells(s),
+                         "slots, in %.1f ms (map %.1f ms, zero/fill %.1f ms)",
+                     (long long) basalt::core::session_kv_cells(s),
                  (double) add / 1048576.0, (long long) before, (long long) xcache.slots(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), tmap.vmm_ms, tmap.fill_ms);
     kv_ceiling_note();
     return true;
 }

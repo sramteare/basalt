@@ -482,6 +482,11 @@ void ExpertPool::finish_split_multi_native() {
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    // `run_mu_` serializes threads that share the pool (a card's worker, the command thread, a read's side thread);
+    // uncontended by design.  `start_split_multi_native`'s over-large call is its only internal caller, and it takes
+    // no lock before it: the start/finish pair is not locked, as a start whose caller's error path can defer the
+    // finish to a later join would strand the lock.
+    std::lock_guard<std::mutex> lk(run_mu_);
     if (n <= 0) return;
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {

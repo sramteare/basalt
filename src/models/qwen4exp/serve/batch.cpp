@@ -1,7 +1,9 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
+#include "basalt/core/copy_stream.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -15,39 +17,70 @@ uint64_t QfnRuntime::row_hash(int t) {
     return h;
 }
 
-// one round of the active slots (the shared rounds): an idle slot is not touched, so it keeps the conversation it holds
-bool QfnRuntime::next_batch_window() {
+// the round's elastic K/V prologue: each active slot of `card` gets its next cells backed ahead of its windows; beside
+// a prompt read only from free VRAM, and a slot that needs more than that waits for the read to end.  Only card 0 has
+// elastic K/V (gpu-mode pool: a replica's slots have fixed K/V), so for any other card this returns true at once.
+// kv_wait takes each active slot's fresh mark for this round (0 or 1); the caller clears its card's other entries.
+// A card worker will run this too: the BDONE goes through the protocol writer, under the caller's round lock.
+bool QfnRuntime::round_prologue(int card, std::string& e) {
+    if (card != 0) return true;
     constexpr int MR = basalt::kernels::kVerifyMaxT;
-    // the elastic KV: each slot's next cells backed ahead of its windows; beside a prompt read only from free
-    // VRAM, and a slot that needs more than that waits for the read to end
-    kv_wait.assign(bs.size(), 0);
     if (kv_floor > 0)
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (!bs[(size_t) b].active) continue;
+            if (slot_card(b) != card) continue;
+            const bool was_waiting = kv_wait[(size_t) b] != 0;   // waiting already last round: the wait is one
+            kv_wait[(size_t) b] = 0;   // fresh for this round: a slot that no longer must wait clears its mark
+            if (!was_waiting) park_ask_served[(size_t) b] = -1;   // a fresh wait asks fresh (kv.cpp)
             basalt::core::SessionState& u = *bslot_ss[0][(size_t) b];
             const int64_t backed = basalt::core::session_kv_cells(u), at = bs[(size_t) b].p;
             if (at + 2 * MR + 64 <= backed) continue;
             std::string ke;
             if (!ov_active && ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
-            if (kv_fit(u, at + kKvGrowCells, ke, !ov_active, at + 2 * MR + 64)) continue;
+            // on a card's round worker (6d8) nothing parks: the fit asks the command thread instead (park_want)
+            const bool fit_ok = kv_fit(u, at + kKvGrowCells, ke, !ov_active, at + 2 * MR + 64, !on_round_worker, b);
+            if (park_futile && park_asked == 0)   // once per wait: its park was asked, the service gave nothing, going on
+                basalt::log::info("basalt batch", "slot %d: the command thread's park gave nothing back; going on without it",
+                                  b);
+            if (fit_ok) continue;
             if (!ke.empty() && kv_short) {   // the expert cache's floor: this slot's reply ends here
                 BSlot& sl = bs[(size_t) b];
                 basalt::log::warn("basalt batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
-                std::printf("BDONE %d %lld length %.1f %lld %lld %lld\n", b, (long long) sl.produced,
-                            std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
-                            (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
+                basalt::protocol::emit("BDONE %d %lld length %.1f %lld %lld %lld\n", b, (long long) sl.produced,
+                                       std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
+                                       (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
                 sl.active = false;
                 sl.cached = o.prompt_cache > 0;   // its sessions hold sl.ids
                 sl.idle_busy = busy_now();
                 sl.guard.reset();
                 kv_wait[(size_t) b] = 1;
+                park_ask_served[(size_t) b] = -1;   // its wait ended here: the next conversation's asks fresh
                 continue;
             }
-            if (!ke.empty()) { std::printf("ERR %s\n", ke.c_str()); return false; }
-            if (at + 2 * MR > backed) kv_wait[(size_t) b] = 1;
+            if (!ke.empty()) { e = ke; return false; }   // the caller prints its ERR line, as today
+            if (at + 2 * MR > backed) {
+                kv_wait[(size_t) b] = 1;
+                if (park_asked > 0 && !was_waiting)   // once per wait, not every round
+                    basalt::log::info("basalt batch", "slot %d waits for the command thread to park (%lld MiB short)",
+                                      b, (long long) (park_asked >> 20));
+            }
+        }
+    return true;
+}
+
+// one round of the active slots (the shared rounds): an idle slot is not touched, so it keeps the conversation it holds
+bool QfnRuntime::next_batch_window() {
+    // every card whose rounds run on this thread takes its elastic K/V prologue here (a worker card's own thread runs
+    // its own); the card's slots' wait marks clear first, so every entry this round and the admission paths read is
+    // fresh, as the whole-vector reset was
+    for (const SlotCard& c : cards)
+        if (!card_on_worker(c.card)) {
+            for (int b = c.first; b < c.first + c.n; ++b) kv_wait[(size_t) b] = 0;
+            std::string pe;
+            if (!round_prologue(c.card, pe)) { std::printf("ERR %s\n", pe.c_str()); return false; }
         }
     bool any = false;
-    for (int b = 0; b < (int) bs.size(); ++b) any = any || (bs[(size_t) b].active && !kv_wait[(size_t) b]);
+    for (int b = 0; b < (int) bs.size(); ++b) any = any || (bs[(size_t) b].active && !slot_on_worker(b) && !kv_wait[(size_t) b]);
     if (!any) return true;
     const bool was_busy = basalt::core::progress().busy.load();
     basalt::core::progress().busy.store(true);
@@ -93,30 +126,32 @@ bool QfnRuntime::next_batch_window() {
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
         }
     }
-    if (bt_windows == 0) {
+    if (bt.bt_windows == 0) {
         bt_start = Clock::now();
         bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
         bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
     }
     bool ok = batch_round();
     std::string ce;
-    if (ok && !commit_settle(ce)) {   // a window whose slots all ended leaves its commit to here
-        std::printf("ERR %s\n", ce.c_str());
-        ok = false;
-    }
+    // a window whose slots all ended leaves its commit to here; a worker card's commit settles on its own thread
+    if (ok)
+        for (SlotCard& c : cards) {
+            if (c.card != 0 && card_on_worker(c.card)) continue;
+            if (!commit_settle(c, ce)) { std::printf("ERR %s\n", ce.c_str()); ok = false; break; }
+        }
     basalt::core::progress().busy.store(was_busy);
     if (!ok) return false;
     stats_tick();   // also when a prompt read runs these windows beside it, outside the command loop
-    if (!batch_on() && bt_windows > 0) {
-        const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+    if (!batch_on_here() && bt.bt_windows > 0) {
+        const double w = (double) bt.bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
         const double L = (double) g.n_layers;
         basalt::log::info("basalt batch", "%lld windows, avg %.2f rows, run %.2f ms/window (CUDA0 GPU-reach wait %.2f + "
                              "CPU experts %.2f) + commit %.2f + draft %.2f; per layer-window: CPU experts %.2f, VRAM hits "
                              "%.2f, PCIe %.2f; %.1f rows/s over %.0f ms of wall time (admissions included)",
-                     (long long) bt_windows, bt_rows / w, bt_run / w, (ver.ms_wait - bt_wait0) / w,
-                     (ver.ms_pool - bt_pool0) / w, bt_commit / w, bt_draft / w, (drive.d.multi_misses - bt_miss0) / (w * L),
+                     (long long) bt.bt_windows, bt.bt_rows / w, bt.bt_run / w, (ver.ms_wait - bt_wait0) / w,
+                     (ver.ms_pool - bt_pool0) / w, bt.bt_commit / w, bt.bt_draft / w, (drive.d.multi_misses - bt_miss0) / (w * L),
                      (drive.d.cache_hits - bt_hits0) / (w * L), (drive.d.pcie_experts - bt_pcie0) / (w * L),
-                     1000.0 * bt_rows / std::max(wall, 1e-9), wall);
+                     1000.0 * bt.bt_rows / std::max(wall, 1e-9), wall);
         if (batch_adapt) {
             basalt::log::info("basalt batch adapt", "%lld rounds, %lld swaps queued (%.1f per round), %lld deferred "
                                  "(no free RAM place), %.3f ms/window of host time, peer swaps total %lld",
@@ -127,18 +162,32 @@ bool QfnRuntime::next_batch_window() {
             ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_noplace = 0;
             ba_ms = 0;
         }
-        if (bt_slotwin > 0)
+        if (bt.bt_slotwin > 0)
             basalt::log::info("basalt batch spec", "%.2f tokens/window/slot (%.2f slots/window, %.2f rows/window), "
                                  "drafts %lld accepted of %lld, draft %.2f ms/window (%.2f ms/slot-window), %.1f "
-                                 "tokens/s", (double) bt_tokens / (double) bt_slotwin, (double) bt_slotwin / w,
-                         bt_rows / w, (long long) bt_dr_acc, (long long) bt_dr_off, bt_draft / w,
-                         bt_draft / (double) bt_slotwin, 1000.0 * (double) bt_tokens / std::max(wall, 1e-9));
+                                 "tokens/s", (double) bt.bt_tokens / (double) bt.bt_slotwin, (double) bt.bt_slotwin / w,
+                         bt.bt_rows / w, (long long) bt.bt_dr_acc, (long long) bt.bt_dr_off, bt.bt_draft / w,
+                         bt.bt_draft / (double) bt.bt_slotwin, 1000.0 * (double) bt.bt_tokens / std::max(wall, 1e-9));
         for (size_t k = 0; k <= stages.size(); ++k) {
             const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
             if (!pr.empty()) basalt::log::raw("basalt batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
         }
-        bt_run = bt_commit = bt_draft = 0;
-        bt_windows = bt_rows = bt_tokens = bt_slotwin = bt_dr_off = bt_dr_acc = 0;
+        // gpu-mode pool: one more line per replica card, from its own counters (card 0's is the line above; a worker
+        // card's own thread prints its line)
+        for (size_t ci = 1; ci < cards.size() && !card_on_worker((int) ci); ++ci) {
+            const SlotCard& pc = cards[ci];
+            const BatchTimes& t = *pc.times;
+            if (t.bt_windows == 0) continue;
+            print_pool_replica_summary(pc.dev, t);
+        }
+        for (int c = 1; c < card_count(); ++c) {   // gpu-mode pool: how long this thread held each replica card's worker lock
+            const std::string hr = card_hold_report(c);
+            if (!hr.empty()) basalt::log::info("basalt batch", "%s", hr.c_str());
+        }
+        bt.reset();
+        // a worker card writes its counters on its own thread: its idle summary is what resets them
+        for (size_t k = 0; k < pool_cards.size(); ++k)
+            if (!card_on_worker((int) k + 1)) pool_cards[k]->times.reset();   // pool_cards[k] is card k + 1's state
     }
     return true;
 }
@@ -147,17 +196,19 @@ bool QfnRuntime::next_batch_window() {
 // commit lands first; each row's pick goes to win_out.
 bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
-    if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
     int64_t pos[MR] = {};
     int32_t tok[MR] = {};
     int R = 0, pen_h = 0;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+    SlotCard& c = ss[0]->card();   // the window's card: one call at a time per card, its segments are its slots
+    if (!commit_settle(c, e)) return false;   // its own card's last commit: a window's segments are all one card's
     for (int i = 0; i < n; ++i) {
+        if (ss[i]->c_ != ss[0]->c_) { e = "a batch window of slots of two cards"; return false; }
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
         QfnSlotSession& s = *ss[i];
-        slots[i] = s.b_;
+        slots[i] = s.j_;
         lens[i] = r.n_tokens;
         pos[i] = r.pos;
         s.r0_ = R;
@@ -175,61 +226,146 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
             const basalt::model::DecodeRequest& r = reqs[i];
             const int hl = r.history != nullptr ? r.history_len : 0;
             for (int j = 0; j < r.n_tokens; ++j) {
-                int32_t* row = hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
+                int32_t* row = c.hist_stage->data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
                 std::fill(row, row + (pen_h - hl), -1);
                 if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
             }
         }
-        const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        const basalt::core::OnDevice on_h(*c.hist_dev);
+        const size_t bytes = (size_t) R * (size_t) pen_h * sizeof(int32_t);
+        const cudaStream_t hs = basalt::core::thread_copy_stream();
+        cudaError_t up = cudaSuccess;
+        if (hs != nullptr) {
+            // hist_stage is a pageable std::vector: the async copy is staged through the runtime's pinned buffer
+            up = cudaMemcpyAsync(*c.d_hist, c.hist_stage->data(), bytes, cudaMemcpyHostToDevice, hs);
+            if (up == cudaSuccess) up = cudaStreamSynchronize(hs);   // the windows read *c.d_hist on other streams: the host wait lands the bytes
+        } else {
+            up = basalt::core::device_copy(*c.d_hist, c.hist_stage->data(), bytes, cudaMemcpyHostToDevice);
+        }
+        if (up != cudaSuccess) {
             e = "batch: the penalty histories could not be staged";
             return false;
         }
     }
-    ver.set_batch_history(pen_h > 0 ? d_hist : nullptr, pen_h);
-    drive.d.layers = 0;
-    drive.d.experts = 0;
-    drive.d.failed = false;
+    c.ver->set_batch_history(pen_h > 0 ? *c.d_hist : nullptr, pen_h);
+    c.drive->d.layers = 0;
+    c.drive->d.experts = 0;
+    c.drive->d.failed = false;
     const Clock::time_point w0 = Clock::now();
-    if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
-        if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+    if (!c.ver->run_slot_segs(slots, lens, n, tok, pos, *c.pool_fn, *c.pool_user, c.win_out, e) || c.drive->d.failed) {
+        if (c.drive->d.failed && c.drive->d.fail) e = c.drive->d.fail;
         return false;
     }
-    win_rows = R;
-    win_segs = n;
-    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
-    ++bt_windows;
-    bt_rows += R;
+    *c.win_rows = R;
+    *c.win_segs = n;
+    c.times->bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    ++c.times->bt_windows;
+    c.times->bt_rows += R;
     return true;
 }
 
-// The last window's commit, when it ran beside the drafts, lands (once).
-bool QfnRuntime::commit_settle(std::string& e) {
-    if (!commit_open) return true;
-    commit_open = false;
+// One card's last window's commit, when it ran beside the drafts, lands (once).
+bool QfnRuntime::commit_settle(SlotCard& c, std::string& e) {
+    if (!*c.commit_open) return true;
+    *c.commit_open = false;
     const Clock::time_point c0 = Clock::now();
-    const bool ok = ver.commit_slots_end(e);
-    bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+    const bool ok = c.ver->commit_slots_end(e);
+    c.times->bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     return ok;
 }
 
+// Every card's last window's commit lands, in cards order.
+bool QfnRuntime::commit_settle(std::string& e) {
+    for (SlotCard& c : cards)
+        if (!commit_settle(c, e)) return false;
+    return true;
+}
+
 int QfnRuntime::init_batch() {
-    bs = std::vector<BSlot>((size_t) std::max(o.batch, 0));
+    // gpu-mode pool: every card's slots (o.batch stays the slots per card)
+    bs = std::vector<BSlot>((size_t) std::max(o.batch, 0) * (pool_mode ? replicas.size() + 1 : 1));
     slot_sampling.assign(bs.size(), basalt::kernels::SamplerParams{});
+    // card 0's slot side: the runtime's own verifier, drafter and dispatch, its last window's state and the slots'
+    // sessions.  Runs after init_verify (init_after_input follows init_before_input), so these objects exist and sit at
+    // their final addresses; d_hist is a pointer member, so the card holds its address, not its value.
+    cards.clear();
+    cards.push_back(SlotCard{});
+    SlotCard& c0 = cards.back();
+    c0.card = 0;
+    c0.dev = 0;
+    c0.first = 0;
+    c0.n = pool_mode ? o.batch : (int) bs.size();   // gpu-mode pool: card 0 holds its own o.batch slots
+    c0.ver = &ver;
+    c0.shared = &slot_shared;
+    c0.mtp = &mtp;
+    c0.drive = &drive;
+    c0.pool_fn = &win_pool_fn;
+    c0.pool_user = &win_pool_user;
+    c0.states.resize((size_t) c0.n);
+    for (size_t j = 0; j < (size_t) c0.n; ++j) c0.states[j] = bslot_ss[0][j].get();
+    c0.win_out = win_out;
+    c0.win_rows = &win_rows;
+    c0.win_segs = &win_segs;
+    c0.commit_open = &commit_open;
+    c0.d_hist = &d_hist;
+    c0.hist_stage = &hist_stage;
+    c0.hist_dev = &hist_dev;
+    c0.times = &bt;
+    // gpu-mode pool: each replica's slot side: its verifier, drafter and dispatch, its last window's state (held in
+    // `pool_cards`, whose elements never move) and its own slot sessions.  Runs after init_pool_cards.
+    if (pool_mode && o.batch > 0)
+        for (size_t ci = 0; ci < replicas.size(); ++ci) {
+            engine_local::Replica& r = *replicas[ci];
+            const int c = (int) ci + 1;
+            PoolCardState& ps = *pool_cards[ci];
+            cards.push_back(SlotCard{});
+            SlotCard& cc = cards.back();
+            cc.card = c;
+            cc.dev = r.st.dev;
+            cc.first = c * o.batch;
+            cc.n = o.batch;
+            cc.ver = &r.st.ver;
+            cc.shared = &r.shared;
+            cc.mtp = &r.mtp;
+            cc.drive = &r.drive;
+            cc.main_ss = &r.st.ss;
+            cc.pool_fn = &ps.pool_fn;
+            cc.pool_user = &ps.pool_user;
+            cc.states.resize(r.slot_ss.size());
+            for (size_t j = 0; j < r.slot_ss.size(); ++j) cc.states[j] = r.slot_ss[j].get();
+            cc.win_out = ps.win_out;
+            cc.win_rows = &ps.win_rows;
+            cc.win_segs = &ps.win_segs;
+            cc.commit_open = &ps.commit_open;
+            cc.d_hist = &ps.d_hist;
+            cc.hist_stage = &ps.hist_stage;
+            cc.hist_dev = &ps.hist_dev;
+            cc.times = &ps.times;
+        }
+    slot_card_of.assign(bs.size(), 0);
     slot_ss.clear();
-    for (int b = 0; b < (int) bs.size(); ++b) slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b));
+    // gpu-mode pool: engine slot b is card b / o.batch's local slot b % o.batch
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        if (pool_mode) slot_card_of[(size_t) b] = b / o.batch;
+        slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b, slot_card_of[(size_t) b], pool_mode ? b % o.batch : b));
+    }
     kv_wait.assign(bs.size(), 0);
+    park_ask_served.assign(bs.size(), -1);
     commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
     batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;
     S_all = S;
     bpolicy.emplace(S, 0.03, false);   // the lookup-or-MTP choice, costs per row
-    bt_draft = 0;
-    bt_slotwin = 0;
-    bt_dr_off = 0;
-    bt_dr_acc = 0;
-    // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr (solo and batch alike)
-    logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+    // gpu-mode pool: each card its own draft policy (its rounds write it); card 0's is the runtime's `bpolicy`
+    cards[0].policy = &*bpolicy;
+    for (size_t ci = 0; ci < pool_cards.size(); ++ci) {
+        pool_cards[ci]->policy.emplace(S, 0.03, false);
+        cards[ci + 1].policy = &*pool_cards[ci]->policy;
+    }
+    bt.reset();
+    // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr (solo and batch alike); row_hash
+    // reads card 0's verifier, so pool mode keeps it off
+    logit_hash = !pool_mode && basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
 
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
@@ -244,16 +380,12 @@ int QfnRuntime::init_batch() {
     ba_ms = 0;
     ba_job = false;
     // timing of the batch windows since the slots were last all idle (one stderr line then)
-    bt_run = 0;
-    bt_commit = 0;
+    for (std::unique_ptr<PoolCardState>& pc : pool_cards) pc->times.reset();
     bt_wait0 = 0;
     bt_pool0 = 0;
     bt_miss0 = 0;
     bt_hits0 = 0;
     bt_pcie0 = 0;
-    bt_windows = 0;
-    bt_rows = 0;
-    bt_tokens = 0;
     bt_start = Clock::now();
     admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
     solo_slot = -1;                ///< SGEN: the slot a solo request runs in, on that slot's own state
@@ -262,6 +394,20 @@ int QfnRuntime::init_batch() {
     // a prompt read on its own thread beside the slots' windows: the tier stays as it is meanwhile
     ov_active = false;
     ov_post_done = false;
+    // gpu-mode pool: may the card 1 worker run?  When it may, both of its hazards are closed here: the adaptive tier
+    // stops (with every expert resident it has nothing to move) and the replica's verifier loses its CPU warm-up (it
+    // would otherwise drive the one shared pool while idle).  Nothing starts a thread yet.
+    if (pool_mode) {
+        std::string why;
+        workers[1].ok = pool_worker_gate(why);
+        if (workers[1].ok) {
+            batch_adapt = false;
+            for (auto& rp : replicas) rp->st.ver.set_cpu_warm(nullptr, nullptr);
+            basalt::log::info("basalt serve", "pool: card 1 worker on (every expert resident on both cards; adaptive "
+                                 "tier and CUDA%d CPU warm-up off)", replicas[0]->st.dev);
+        } else
+            basalt::log::info("basalt serve", "pool: card 1 worker off: %s", why.c_str());
+    }
     return 0;
 }
 

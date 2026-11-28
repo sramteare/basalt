@@ -73,8 +73,8 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)): `"gpu": "all", "gpu-mode": "peer"` on a
-machine with several. The model runs `peer` only, on up to four cards (the main card and three peers); `split` and `tensor` are
-refused with the modes it runs.
+machine with several. The model runs `peer` only, on up to four cards (the main card and three peers); `split`, `pool` and `tensor`
+are refused with the modes it runs.
 
 - **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
   `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is

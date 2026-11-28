@@ -15,8 +15,10 @@
 // several slots share (a batch round) counts its lookups for each of them.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,17 +43,19 @@ public:
     using Clock = std::chrono::steady_clock;
     static constexpr double kEverySeconds = 0.5;
 
-    bool on = false;
+    std::atomic<bool> on{false};   ///< the STATS command sets it, the round path reads it: read and written on two threads
 
     /// A request's engine run starts in `slot`: its counts start from zero.
     void start(int slot) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (slot < 0) slot = 0;
         SlotTally& t = at(slot);
         t = SlotTally{};
         t.changed = true;
     }
-    /// One decode window of `slot`: `offered` drafts, the first `accepted` of them kept, `tokens` sent.
-    void window(int slot, int offered, int accepted, int tokens) {
+    /// One decode window of `slot` on `card`: `offered` drafts, the first `accepted` of them kept, `tokens` sent.
+    void window(int card, int slot, int offered, int accepted, int tokens) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (slot < 0) slot = 0;
         SlotTally& t = at(slot);
         ++t.windows;
@@ -62,29 +66,35 @@ public:
         for (int j = 0; j < accepted; ++j) ++t.accepted[j];
         if (offered > t.positions) t.positions = offered;
         t.changed = true;
-        if (!in_round(slot)) round_.push_back(slot);
+        std::vector<int>& rnd = round_[(size_t) card_at(card)];
+        if (!in_round(rnd, slot)) rnd.push_back(slot);
     }
-    /// A window or round starts: the counts its lookups are measured from.
-    void lookups_begin(const LookupCounts& c) {
-        look0_ = c;
-        round_.clear();
+    /// A window or round of `card` starts: the counts its lookups are measured from.
+    void lookups_begin(int card, const LookupCounts& c) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        const size_t ci = (size_t) card_at(card);
+        look0_[ci] = c;
+        round_[ci].clear();
     }
-    /// It ended: the lookups since lookups_begin go to every slot that had a window in it.
-    void lookups_end(const LookupCounts& c) {
-        const LookupCounts d{c.hits - look0_.hits, c.lookups - look0_.lookups, c.offloaded - look0_.offloaded,
-                             c.files - look0_.files};
-        for (const int b : round_) {
+    /// It ended: the lookups since lookups_begin go to every slot of that card that had a window in it.
+    void lookups_end(int card, const LookupCounts& c) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        const size_t ci = (size_t) card_at(card);
+        const LookupCounts& l0 = look0_[ci];
+        const LookupCounts d{c.hits - l0.hits, c.lookups - l0.lookups, c.offloaded - l0.offloaded, c.files - l0.files};
+        for (const int b : round_[ci]) {
             LookupCounts& l = at(b).look;
             l.hits += d.hits;
             l.lookups += d.lookups;
             l.offloaded += d.offloaded;
             l.files += d.files;
         }
-        round_.clear();
-        look0_ = c;
+        round_[ci].clear();
+        look0_[ci] = c;
     }
     /// Whether the lines are due now (half a second since the last ones), or `force`d.
     bool due(Clock::time_point now, bool force) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (!on) return false;
         if (!force && std::chrono::duration<double>(now - last_).count() < kEverySeconds) return false;
         last_ = now;
@@ -92,6 +102,7 @@ public:
     }
     /// The XSLOT lines of the slots whose counts moved since the last call.
     std::string slot_lines() {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         std::string out;
         for (size_t b = 0; b < tally_.size(); ++b) {
             if (!tally_[b].changed) continue;
@@ -101,6 +112,7 @@ public:
         return out;
     }
     std::string slot_line(int slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         const SlotTally& t = tally_[(size_t) slot];
         std::string s = "XSLOT " + std::to_string(slot) + " " + std::to_string(t.windows) + " " + std::to_string(t.tokens) +
                         " " + std::to_string(t.look.hits) + " " + std::to_string(t.look.lookups) + " " +
@@ -110,7 +122,11 @@ public:
             s += (j ? "," : "") + std::to_string(t.accepted[j]) + "/" + std::to_string(t.offered[j]);
         return s + "\n";
     }
-    const SlotTally* slot(int b) const { return b >= 0 && (size_t) b < tally_.size() ? &tally_[(size_t) b] : nullptr; }
+    /// Slot `b`'s tally, null past its end. The pointer stands until a call grows `tally_` (a slot above it starting).
+    const SlotTally* slot(int b) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return b >= 0 && (size_t) b < tally_.size() ? &tally_[(size_t) b] : nullptr;
+    }
 
     static std::string map_line(int64_t total, const std::vector<uint8_t>& homes, const std::vector<uint32_t>& routed) {
         std::string s = "XMAP " + std::to_string(total) + " ";
@@ -126,13 +142,23 @@ private:
         if ((size_t) slot >= tally_.size()) tally_.resize((size_t) slot + 1);
         return tally_[(size_t) slot];
     }
-    bool in_round(int slot) const {
-        for (const int b : round_) if (b == slot) return true;
+    /// `round_` and `look0_` grown to hold `card`: the index to use for it.
+    int card_at(int card) {
+        if (card < 0) card = 0;
+        if ((size_t) card >= round_.size()) {
+            round_.resize((size_t) card + 1);
+            look0_.resize((size_t) card + 1);
+        }
+        return card;
+    }
+    static bool in_round(const std::vector<int>& rnd, int slot) {
+        for (const int b : rnd) if (b == slot) return true;
         return false;
     }
+    mutable std::recursive_mutex mu_;   ///< slot_lines calls slot_line: recursive; guards all the state below
     std::vector<SlotTally> tally_;
-    std::vector<int> round_;
-    LookupCounts look0_;
+    std::vector<std::vector<int>> round_;   ///< one round per card: its slots that had a window in it
+    std::vector<LookupCounts> look0_;       ///< per card: the counts its last lookups_begin/end read
     Clock::time_point last_{};
 };
 

@@ -346,6 +346,9 @@ int main() {
         c.given = {0.75, 0.25};
         CHECK_EQ(gpu_start_line(c), "gpus: split; RTX 5090 (nvidia-smi 0) main, share 0.75; RTX 5060 Ti (nvidia-smi 1) split, share 0.25 "
                                     "(gpu-share)");
+        c.mode = GpuMode::Pool;   // pool: one full copy per card, no shares, gpu-share notwithstanding
+        CHECK_EQ(gpu_start_line(c), "gpus: pool; RTX 5090 (nvidia-smi 0) main; RTX 5060 Ti (nvidia-smi 1) replica");
+        c.given.clear();
         CHECK_EQ(gpu_parts_line(c, {"layers 0-35", "layers 36-47"}), "gpus: RTX 5090 layers 0-35; RTX 5060 Ti layers 36-47");
         CHECK_EQ(gpu_parts_line(c, {"", ""}), "");
         GpuCards one = two(GpuMode::One);

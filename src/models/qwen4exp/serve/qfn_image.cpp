@@ -79,6 +79,14 @@ Flow QfnRequest::prepare_image() {
                 ok = ok && basalt::core::device_copy(st->mrope, runtime_.mrope_host.data(), runtime_.mrope_host.size() * sizeof(int32_t),
                                       cudaMemcpyHostToDevice) == cudaSuccess;
             }
+            // gpu-mode pool: a replica card's slots read positions from its own table too
+            for (auto& r : runtime_.replicas) {
+                const basalt::program::serve::CardHold hold(runtime_, r->card);   // its worker's round must not read the table mid-upload
+                const basalt::core::OnDevice on(r->st.dev);
+                cudaDeviceSynchronize();
+                ok = ok && basalt::core::device_copy(r->st.mrope, runtime_.mrope_host.data(), runtime_.mrope_host.size() * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice) == cudaSuccess;
+            }
             return ok;
         };
         if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";

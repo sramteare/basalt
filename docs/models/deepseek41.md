@@ -62,8 +62,8 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` only, on up to five cards (the main card and four peers); `split` and `tensor` are refused with the
-modes it runs.
+"all"`. The model runs `peer` only, on up to five cards (the main card and four peers); `split`, `pool` and `tensor` are
+refused with the modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is

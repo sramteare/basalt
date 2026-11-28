@@ -92,6 +92,13 @@ enum class ConversationRestore { restored, invalid, transfer_failed };
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
                                                    const ModelGeometry& g, const QsaState& draft,
                                                    std::string& error);
+// The same restore without its validation and without the draft layer's K/V: the sync, the session's own layers' K/V
+// and the checkpoint restore, in that order.  The caller has validated the image against `session` - and against the
+// draft, when its image carries the draft layer's K/V, which it has restored into the draft itself: nothing here
+// checks the image, and `image.kv` is read as `session`'s own layers only.  A transfer failure can leave partial
+// state: the caller MUST NOT continue inference from that session.
+ConversationRestore conversation_snapshot_restore_main(const SavedConversation& image, SessionState& session,
+                                                       const ModelGeometry& g, std::string& error);
 
 // The same with `draft == nullptr`: an image WITHOUT the draft layer's K/V (kv holds the session's own QSA layers
 // only).  A layer split's later stages park this way; the draft ring is saved once, with the first stage's image.

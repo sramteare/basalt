@@ -36,11 +36,13 @@ void Request::respell_prompt() {
         }
     };
     if (runtime_.live_ok && runtime_.live_imgs.empty()) offer(runtime_.live, own_slot);
-    if (!in_slot && runtime_.slots_share_cells())
+    if (!in_slot && runtime_.slots_share_cells()) {
+        auto holds = other_card_holds(runtime_);   // card 1's worker grows a decoding slot's ids and flips active/cached
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
             if (b != own_slot && !sl.active && sl.cached && sl.cvec == want_cvec && sl.imgs.empty()) offer(sl.ids, b);
         }
+    }   // the reads above were a quiescent snapshot; the holds go right after the loop
     if (best == nullptr || !meet.respelled()) return;
     const int64_t grown = meet.held + n - meet.resume;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
@@ -148,7 +150,8 @@ Flow Request::restore() {
     slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
     // A decoding slot's checkpoints are sources too: the K/V before a checkpoint never changes, so requests that
     // share a start (a system prompt) read it once, whichever slot holds it.
-    if (runtime_.o.prompt_cache > 0 && runtime_.slots_share_cells())
+    if (runtime_.o.prompt_cache > 0 && runtime_.slots_share_cells()) {
+        auto holds = other_card_holds(runtime_);   // a decoding card 1 slot's ids grow and its active/cached/checks move as it ends
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
             if (b == own_slot || (!sl.active && !sl.cached) || sl.cvec != want_cvec) continue;
@@ -165,6 +168,7 @@ Flow Request::restore() {
                     slot_ck = &c;
                 }
         }
+    }   // slot_ck points into a slot's checks: copied out under the slot's card hold where the copy happens below
     // a request in another slot: the solo session's chain is slot 0's conversation, a source like the rest
     if (runtime_.o.prompt_cache > 0 && runtime_.slots_share_cells() && in_slot && runtime_.slot0_solo() && solo_book.cvec == want_cvec)
         for (const ConvCheckpoint& c : solo_book.checks)
@@ -280,7 +284,37 @@ Flow Request::restore() {
     }
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
-        if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
+        std::optional<CardHold> src_hold;
+        src_hold.emplace(runtime_, runtime_.slot_card(slot_source));   // its card must not round while its slot is
+                                                                       // captured below
+        // Everything this branch reads from the source slot is captured here, under its card's hold: once the hold
+        // is gone card 1's worker grows a decoding slot's ids and moves its checks and partial flags as it ends.
+        // copy_from_slot now takes its own holds (the source card's for the save, card 0's for the drafter), so
+        // only this capture runs inside this one and card 1 is free for the copies.
+        ConvCheckpoint ck_local;
+        std::vector<int32_t> slot_ids;
+        std::vector<ImgKey> slot_imgs;
+        if (slot_ck != nullptr) ck_local = *slot_ck;   // *slot_ck points into the slot's checks: it may move
+        else {
+            slot_ids = runtime_.bs[(size_t) slot_source].ids;
+            slot_imgs = runtime_.bs[(size_t) slot_source].imgs;
+        }
+        // a read that gave way, the same request again (into its own slot): on with it - its segments and
+        // checkpoints as if it had not stopped
+        const bool slot_partial = slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial &&
+                                  runtime_.admit_slot == slot_source;
+        bool slot_partial_from0 = false;
+        int64_t slot_partial_chunk = 0;
+        std::vector<ConvCheckpoint> slot_checks;
+        if (slot_partial) {
+            slot_partial_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
+            slot_partial_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
+            slot_checks = runtime_.bs[(size_t) slot_source].checks;
+        }
+        src_hold.reset();   // the slot is captured: card 1 may round again while copy_from_slot moves its bytes
+        const bool copied = runtime_.copy_from_slot(slot_source, slot_ck != nullptr ? &ck_local : nullptr,
+                                                    runtime_.err);
+        if (!copied) {
             // the main session may be half written: read this prompt from the start
             basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",
                          slot_source, runtime_.err.c_str());
@@ -294,22 +328,21 @@ Flow Request::restore() {
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
             runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
-            // a read that gave way, the same request again (into its own slot): on with it - its segments and
-            // checkpoints as if it had not stopped
-            if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
-                resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
-                resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
-                for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
-                runtime_.bs[(size_t) slot_source].partial = false;
+            if (slot_partial) {
+                resumed_from0 = slot_partial_from0;
+                resumed_chunk = slot_partial_chunk;
+                for (const ConvCheckpoint& c : slot_checks) runtime_.checks.push_back(c);
+                const CardHold partial_hold(runtime_, runtime_.slot_card(slot_source));   // the branch's one write
+                runtime_.bs[(size_t) slot_source].partial = false;                        // to the source slot
             }
             if (slot_ck != nullptr) {
-                runtime_.live = slot_ck->ids;
-                runtime_.checks.push_back(*slot_ck);   // the main session's chain has it now
+                runtime_.live = ck_local.ids;
+                runtime_.checks.push_back(ck_local);   // the main session's chain has it now
                 runtime_.checks.back().used = ++runtime_.check_clock;
             } else {
-                runtime_.live = runtime_.bs[(size_t) slot_source].ids;
+                runtime_.live = slot_ids;
             }
-            runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
+            runtime_.live_imgs = slot_ck != nullptr ? ck_local.imgs : slot_imgs;
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "

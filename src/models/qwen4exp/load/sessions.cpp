@@ -42,6 +42,7 @@ int sessions(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
+    const bool pool_mode = *context.pool_mode;
     auto& pipe_want = *context.pipe_want;
     auto& err = *context.err;
     auto& g = *context.g;
@@ -50,6 +51,7 @@ int sessions(Context& context) {
     auto& profile = *context.profile;
     auto& skip_base = *context.skip_base;
     auto& stage_trim = *context.stage_trim;
+    auto& hc8_names = *context.hc8_names;
     auto& add_foreign = context.add_foreign;
     auto& pool_bytes = *context.pool_bytes;
     auto& wt = *context.wt;
@@ -62,6 +64,7 @@ int sessions(Context& context) {
     // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
     // head, made on its device before the host arena is mapped (as the drafter below, for the same reason)
     std::vector<std::unique_ptr<GpuStage>> stages;
+    std::vector<std::unique_ptr<engine_local::Replica>> replicas;   // gpu-mode pool: card 1's full copy, built below
     for (size_t i = 0; multi_gpu && i < split_devs.size(); ++i) {
         stages.push_back(std::make_unique<GpuStage>());
         GpuStage& st = *stages.back();
@@ -146,6 +149,110 @@ int sessions(Context& context) {
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
 
+    // ---- gpu-mode pool: card 1's replica: its own FULL copy of the model, made on its device before the host arena is
+    // mapped (as a split stage's above, for the same reason).  It is not a stage: nothing serving a layer split sees it.
+    if (pool_mode) {
+        replicas.push_back(std::make_unique<engine_local::Replica>());
+        engine_local::Replica& r = *replicas.back();
+        r.card = 1;
+        GpuStage& st = r.st;
+        st.dev = 1;
+        if (!stage_preflight(st.dev, err)) return fatal_start_error(err);
+        const basalt::core::OnDevice on(st.dev);
+        void* arena_r = nullptr;
+        if (cudaMalloc(&arena_r, pool_bytes) != cudaSuccess ||
+            !st.wt.load(pack_files, arena_r, pool_bytes, err, skip.empty() ? nullptr : &skip, true, context.reads)) {
+            cudaGetLastError();
+            size_t free_b = 0, total_b = 0;   // what that card had free
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+            basalt::log::error("basalt generate", "pool, CUDA1 weights: %s (%llu MiB needed, %llu MiB of %llu "
+                                 "MiB free on that card)",
+                         err.empty() ? "the weight arena does not fit" : err.c_str(),
+                         (unsigned long long) (pool_bytes >> 20), (unsigned long long) (free_b >> 20),
+                         (unsigned long long) (total_b >> 20));
+            return 1;
+        }
+        if (!st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
+            basalt::log::error("basalt generate", "pool, CUDA1 native dense projections: %s", err.c_str());
+            return 1;
+        }
+        // its PLE run: the six `blk.1.ple_*` tensors of its own weight copy, the SHARED host table (CUDA0's block
+        // above opened it and injected any delay), and its own row staging and scratch.  `session_init` below carves
+        // only the history (it never writes `ss.ple`), so the wiring lands here, before it, as on CUDA0.
+        if (!ple_weights_from(st.wt, st.ss.ple.w, err)) {
+            basalt::log::error("basalt generate", "pool, CUDA1: %s", err.c_str());
+            return 1;
+        }
+        st.ss.ple.consts = basalt::kernels::ple_artifact_consts();
+        st.ss.ple.table = &ple_table;
+        st.ss.ple.token = &st.ss.ple_token;
+        st.ss.ple.prev = st.ss.ple_prev;
+        r.ple_emb_host.assign((size_t) basalt::kernels::NG_N_EMBD, 0.f);
+        st.ss.ple.emb_host = r.ple_emb_host.data();
+        if (cudaMalloc((void**) &r.ple_emb_dev, (size_t) basalt::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+            cudaMalloc((void**) &r.ple_scratch, basalt::core::ple_run_scratch_bytes()) != cudaSuccess) {
+            basalt::log::error("basalt generate", "pool, CUDA1: the PLE buffers failed");
+            return 1;
+        }
+        st.ss.ple.emb_dev = r.ple_emb_dev;
+        st.ss.ple.scratch = r.ple_scratch;
+        // the replica's fused hyper-connection reads need its device's copies
+        if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
+            basalt::log::error("basalt generate", "pool, CUDA1: %s", err.c_str());
+            return 1;
+        }
+        // the down/up matrices CUDA0 holds only as 8-bit copies (their bf16 rows are in `skip`, so prepare_hc8 found
+        // no data for them here): this card makes its OWN copies under its OnDevice (hc8_table_adopt records the
+        // current device) and its table rebinds to them, exactly as CUDA0's weights pass did
+        if (!hc8_names.empty()) {
+            for (const std::string& n : hc8_names) {
+                const basalt::core::WeightRef* r0 = st.wt.find(n);
+                const void* q = r0 ? basalt::core::hc8_table_adopt(n, nullptr, (int) r0->ne1, (int) r0->ne0, *context.reads)
+                                   : nullptr;
+                if (q == nullptr || !st.wt.rebind(n, q)) {
+                    basalt::log::error("basalt generate", "pool, CUDA1 hc8: no 8-bit copy of %s", n.c_str());
+                    return 1;
+                }
+            }
+            basalt::log::info("basalt generate", "pool: CUDA1 holds %zu hyper-connection matrices as 8-bit copies",
+                         hc8_names.size());
+        }
+        if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+            basalt::log::error("basalt generate", "pool, CUDA1: its streams failed");
+            return 1;
+        }
+        // a control vector (the speed projection): its tables on this device too
+        if (!basalt::kernels::cvec_replicate(err)) {
+            basalt::log::error("basalt generate", "pool, CUDA1: %s", err.c_str());
+            return 1;
+        }
+        // --vision: this device's image-position table (the identity until a picture request)
+        if (o.vision) {
+            if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
+                basalt::core::device_copy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                    cudaSuccess) {
+                basalt::log::error("basalt generate", "pool, CUDA1: the image position table failed");
+                return 1;
+            }
+            basalt::kernels::mrope_table_set(st.mrope);
+        }
+        // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed)
+        st.pcie_frac = o.pcie_frac;
+        {
+            std::string bursts;
+            const double bw = basalt::core::probe_h2d_gbps(&bursts);
+            if (bw > 0.0 && !o.diag_fixed_experts) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
+            basalt::log::info("basalt generate", "pool: CUDA1 PCIe probe %.1f GB/s (best of %s) -> pcie_frac %.2f",
+                         bw, bursts.c_str(), st.pcie_frac);
+        }
+        size_t fb = 0, tb = 0;
+        basalt::core::gpu_mem_info(&fb, &tb);
+        basalt::log::info("basalt generate", "pool: CUDA1 holds a full copy of the weights; %.2f GiB free",
+                     (double) fb / 1073741824.0);
+    }
+
     // the stage that runs a layer (0: CUDA0's)
     auto stage_of = [&](int64_t l) -> int {
         int st = 0;
@@ -215,6 +322,62 @@ int sessions(Context& context) {
         basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
                      (unsigned long long) ple_table.rows(), o.model.c_str());
     }
+    // gpu-mode pool: the replica's session, head and logits.  Its K/V is FIXED, not elastic: the elastic tail is the
+    // main card's expert cache's, and this copy is not part of that sizing (CUDA0's session above is elastic).
+    if (pool_mode) {
+        engine_local::Replica& r = *replicas.front();
+        GpuStage& st = r.st;
+        const basalt::core::OnDevice on(st.dev);
+        st.lb = 0;
+        st.le = g.n_layers;
+        // `session_bytes` shrinks the buffer when a floor is set (the elastic pools then live in their own ranges),
+        // so the floor goes to 0 BEFORE the sizing: bytes_r, the malloc, the carve and the reported figure all see 0
+        basalt::core::qsa_set_kv_elastic(0);   // whole, not elastic
+        const uint64_t bytes_r = basalt::core::session_bytes(g, o.max_context, K, 0, -1);
+        void* sbuf_r = nullptr;
+        const uint64_t cells_r = cudaMalloc(&sbuf_r, bytes_r) == cudaSuccess
+                                     ? basalt::core::session_init(g, o.max_context, K, sbuf_r, st.ss, 0, -1) : 0;
+        basalt::core::qsa_set_kv_elastic(kv_floor);
+        if (cells_r == 0) {
+            basalt::log::error("basalt generate", "pool, CUDA1: the session state failed");
+            return 1;
+        }
+        // the PLE block above wired everything but the history, which session_init has just carved (as on CUDA0)
+        st.ss.ple.hist = st.ss.ple_hist;
+        if (!st.ss.ple.ready()) {
+            basalt::log::error("basalt generate", "pool, CUDA1: the PLE run is not ready after construction");
+            return 1;
+        }
+        basalt::core::session_zero(st.ss, g, nullptr, st.stream);
+        if (cudaStreamSynchronize(st.stream) != cudaSuccess) {
+            basalt::log::error("basalt generate", "pool, CUDA1: zeroing the session state failed");
+            return 1;
+        }
+        basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev), bytes_r, o.max_context);
+        // every replica loads its head (unlike a stage, where only the last does)
+        const basalt::core::WeightRef* wo_r = st.wt.find("output.weight");
+        if (wo_r == nullptr || !st.head.load(o.native_shards, g.n_embd, wo_r->ne1, *context.reads, err)) {
+            basalt::log::error("basalt generate", "pool, CUDA1 head: %s%s",
+                         wo_r == nullptr ? "output.weight is missing" : err.c_str(),
+                         wo_r == nullptr ? "" : vram_free_note().c_str());
+            return 1;
+        }
+        const int64_t n_vocab_r = wo_r->ne1;
+        context.after->push_back([&st](std::string& e) {
+            const basalt::core::OnDevice on(st.dev);
+            return st.head.finish(e);
+        });
+        if (cudaMalloc(&r.d_logits, (size_t) n_vocab_r * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::error("basalt generate", "pool, CUDA1: the logits buffer failed%s", vram_free_note().c_str());
+            return 1;
+        }
+        size_t fb = 0, tb = 0;
+        basalt::core::gpu_mem_info(&fb, &tb);
+        basalt::log::info("basalt generate", "pool: CUDA1 replica: session of %lld tokens (%.2f GiB, fixed K/V), the "
+                             "head, logits and PLE run; %.2f GiB free; it serves nothing yet",
+                     (long long) o.max_context, (double) bytes_r / 1073741824.0, (double) fb / 1073741824.0);
+    }
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         const basalt::core::OnDevice on(st.dev);
@@ -280,7 +443,9 @@ int sessions(Context& context) {
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);
-        slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's
+        // one GPU: the solo session's state is slot 0's - except in pool mode, where card 0 keeps a solo session of its
+        // own, so a prompt read for a card 1 slot (read on card 0, then copied to that slot) never runs on a slot's live state
+        slot0_is_solo = stages.empty() && !pool_mode;
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -355,6 +520,71 @@ int sessions(Context& context) {
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
                          (double) kept / 1073741824.0);
+            // gpu-mode pool: card 1's own batch-slot sessions: the engine's slots N..2N-1.  Load only, nothing serves
+            // from them yet.  Fixed K/V like the replica's solo session, so the elastic floor goes to 0 BEFORE the
+            // sizing and back to the floor after the last carve (the ordering that session uses: `session_bytes` and
+            // `session_init` both read the floor global).
+            if (pool_mode) {
+                engine_local::Replica& r = *replicas.front();
+                const basalt::core::OnDevice on(r.st.dev);
+                basalt::core::qsa_set_kv_elastic(0);   // whole, not elastic
+                int fit_r = o.batch;   // the slots CUDA1 could carve
+                uint64_t total_r = 0;
+                std::vector<uint64_t> bytes_r;   // each carved slot's session bytes (priced with the floor at 0)
+                for (int b = 0; b < o.batch; ++b) {
+                    const uint64_t bytes = basalt::core::session_bytes(g, slot_cap[(size_t) b], K, 0, -1);
+                    SlotSession u(new basalt::core::SessionState());
+                    void* buf = nullptr;
+                    if (cudaMalloc(&buf, bytes) != cudaSuccess ||
+                        basalt::core::session_init(g, slot_cap[(size_t) b], K, buf, *u, 0, -1) == 0) {
+                        cudaGetLastError();
+                        if (buf != nullptr) cudaFree(buf);
+                        size_t fb = 0, tb = 0;
+                        basalt::core::gpu_mem_info(&fb, &tb);
+                        basalt::log::warn("basalt generate", "--batch %d: slot %d's session does not fit on CUDA1 "
+                                             "(%.2f GiB, %.2f GiB free); %d slot%s per card", o.batch, o.batch + b,
+                                     (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                        fit_r = b;
+                        break;
+                    }
+                    basalt::core::session_zero(*u, g, nullptr, nullptr);
+                    r.slot_ss.push_back(std::move(u));
+                    bytes_r.push_back(bytes);
+                    total_r += bytes;
+                    basalt::log::info("basalt generate", "pool: slot %d on CUDA1 holds %lld tokens (%.2f GiB)",
+                                 o.batch + b, (long long) slot_cap[(size_t) b], (double) bytes / 1073741824.0);
+                }
+                basalt::core::qsa_set_kv_elastic(kv_floor);
+                if (fit_r < 1) {   // pool mode with no slots on CUDA1 serves nothing there: refuse the start
+                    basalt::log::error("basalt generate", "pool, CUDA1: no batch slot session fits (a smaller "
+                                         "--max-context or --parallel)");
+                    return 1;
+                }
+                if (fit_r < o.batch) {   // both cards keep the count CUDA1 could carve
+                    r.slot_ss.resize((size_t) fit_r);
+                    for (auto& v : bslot_ss) v.resize((size_t) fit_r);
+                    slot_cap.resize((size_t) fit_r);
+                    o.batch = fit_r;
+                    uint64_t kept_r = 0;
+                    for (int b = slot0_is_solo ? 1 : 0; b < o.batch; ++b)
+                        kept_r += basalt::core::session_bytes(g, slot_cap[(size_t) b], K, 0,
+                                                              multi_gpu ? split_at[0] : -1);
+                    slot_kv_cuda0 = kept_r;
+                }
+                cudaDeviceSynchronize();
+                for (int b = 0; b < (int) r.slot_ss.size(); ++b) {
+                    const basalt::core::SessionState& u = *r.slot_ss[(size_t) b];
+                    basalt::core::LoadProgress::kv(
+                        basalt::core::LoadProgress::cuda(r.st.dev),
+                        bytes_r[(size_t) b] + basalt::core::session_kv_mapped_bytes(u), slot_cap[(size_t) b], "slot",
+                        bytes_r[(size_t) b] + basalt::core::session_kv_bytes_for(u, u.max_cells));
+                }
+                size_t fb = 0, tb = 0;
+                basalt::core::gpu_mem_info(&fb, &tb);
+                basalt::log::info("basalt generate", "pool: %d slot sessions on CUDA1 (%.2f GiB in all, fixed K/V); "
+                                     "%.2f GiB free", (int) r.slot_ss.size(), (double) total_r / 1073741824.0,
+                             (double) fb / 1073741824.0);
+            }
         }
     }
 
@@ -378,6 +608,27 @@ int sessions(Context& context) {
         // residual rows through a relay
         if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
+        // gpu-mode pool: the replica's own drafter on its card (MtpDrafter::load records the current device, so this
+        // runs under OnDevice of its card).  Its `bind` (the draft head and window buffers) comes later with the
+        // verifier; no pipelining in pool, so `o.spec` chains, not kMtpChainMax.
+        if (pool_mode && !o.mtp.empty()) {
+            engine_local::Replica& r = *replicas.front();
+            const basalt::core::OnDevice on(r.st.dev);
+            basalt::core::qsa_set_kv_elastic(0);   // its draft K/V is fixed, like its session's
+            r.mtp.set_prompt_len((int64_t) o.tokens.size());
+            if (o.batch > 0) r.mtp.set_stores(o.batch, slot_cap);   // card 1 gets card 0's slot count and contexts later
+            if (!r.mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, r.st.ss, o.spec, *context.reads, err,
+                            o.mtp_window)) {
+                basalt::log::error("basalt generate", "pool, CUDA1 drafter: %s%s", err.c_str(), vram_free_note().c_str());
+                return 1;
+            }
+            r.mtp.set_ple_session(&r.st.ss);
+            size_t fb = 0, tb = 0;
+            basalt::core::gpu_mem_info(&fb, &tb);
+            basalt::log::info("basalt generate", "pool: CUDA1 drafter loaded (%d draft K/V stores); %.2f GiB free",
+                          o.batch, (double) fb / 1073741824.0);
+            basalt::core::qsa_set_kv_elastic(kv_floor);   // CUDA0's following code sees what it saw before
+        }
     }
     basalt::core::qsa_set_kv_elastic(0);   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
@@ -443,6 +694,7 @@ int sessions(Context& context) {
 
 
     context.stages = &stages;
+    context.replicas = &replicas;
     context.last_st = &last_st;
     context.stage_of = stage_of;
     context.profile_all = &profile_all;

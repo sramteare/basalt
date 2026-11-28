@@ -129,6 +129,7 @@ public:
                      float* probs = nullptr, int* n_drafts = nullptr);
 
     void set_ple_session(SessionState* s) { ple_ss_ = s; }
+    SessionState* ple_session() const { return ple_ss_; }
 
     /// BATCH WINDOWS: one draft K/V per sequence.  `n` stores for the slots (set before `load`); the working state
     /// `st_` the graphs address holds one sequence at a time, `use_store` swaps another in (the old one's written
@@ -139,10 +140,15 @@ public:
     /// keeps only its sequence's last cells (the window and a turn's roll-back), as a ring.
     void set_stores(int n, std::vector<int64_t> cells = {}) { n_stores_ = n; store_cells_ = std::move(cells); }
     int main_store() const { return n_stores_; }
+    /// How far sequence `id`'s draft K/V is written (its store's end in cells), -1 for no such store. A read of the
+    /// bookkeeping `note_cells`/`copy_store` keep; it does not wait for the drafter's stream.
+    int64_t store_cells(int id) const { return id >= 0 && (size_t) id < store_hi_.size() ? store_hi_[(size_t) id] : -1; }
     bool use_store(int id, std::string& err);
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
     /// Cells [0, cells) of sequence `from` into sequence `to`.
     bool copy_store(int from, int to, int64_t cells, std::string& err);
+    /// The sequence in store `id` has ended: its deferred rows are dropped, not computed.
+    void drop_pending(int id);
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.

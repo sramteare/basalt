@@ -16,8 +16,17 @@
 
 namespace basalt::protocol {
 
-/// Writes `line` (its newline included) to stdout in one call and flushes.
+/// Holds stdout for this thread: the same lock printf itself takes, recursive, so a printf inside it on this thread is fine.
+struct StdoutLock {
+    StdoutLock() { flockfile(stdout); }
+    ~StdoutLock() { funlockfile(stdout); }
+    StdoutLock(const StdoutLock&) = delete;
+    StdoutLock& operator=(const StdoutLock&) = delete;
+};
+
+/// Writes `line` (its newline included) to stdout in one call and flushes, the flush inside the lock.
 inline void emit_text(const std::string& line) {
+    StdoutLock lock;
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fflush(stdout);
 }

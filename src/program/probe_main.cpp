@@ -61,7 +61,7 @@ void usage() {
         "  --fixtures DIR        fixture ids (default %s, or the model's own folder in it)\n"
         "  --logs DIR            keep the engine log there\n"
         "  --gpu A,B,..|all      the GPUs, as for the server and the engine (default: GPU 0 alone)\n"
-        "  --gpu-mode MODE       what two or more GPUs do together (peer, split or tensor), --gpu-share A,B,.. their shares\n"
+        "  --gpu-mode MODE       what two or more GPUs do together (peer, split, pool or tensor), --gpu-share A,B,.. their shares\n"
         "  -- ARGS...            engine flags, as for basalt-bench (--kv, --spec, ...)\n"
         "\n"
         "It runs conv, struct and prose once each (cold: the first request after load counts), %lld tokens each,\n"

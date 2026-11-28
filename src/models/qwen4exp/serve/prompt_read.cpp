@@ -17,12 +17,17 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         if (lend_pool) runtime_.sp.set_cpu_pool(nullptr);
         return ok;
     }
-    if (runtime_.batch_on() && runtime_.stages.empty()) {
+    if (runtime_.reads_beside_decoding() && runtime_.stages.empty()) {
         // the whole range is read on a side thread, in the prompt path's own chunks, while this thread keeps
         // running the slots' windows; the work that touches the draft layer or the output runs here, between
         // two windows, when the prompt path asks for it
-        if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-        runtime_.apply_pending(true);
+        {
+            // card 0's cache and residency: the drains before the overlapped read take the loan's slots away and
+            // upload the table; the scope ends before the side thread and the windows loop
+            const basalt::program::serve::CardHold hold(runtime_, 0);
+            if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
+            runtime_.apply_pending(true);
+        }
         struct Mail {
             std::mutex mu;
             std::condition_variable cv;
@@ -85,6 +90,9 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 else if (mail.fin) break;
             }
             if (job) {
+                // card 0's lock: the draft work and the checkpoint end in a chunk job never overlap a
+                // worker 0 round; the side thread's sp.run stays unlocked, as it ran beside the windows before
+                const basalt::program::serve::CardHold hold(runtime_, 0);
                 const auto tj = Clock::now();
                 job();
                 const double jm = std::chrono::duration<double, std::milli>(Clock::now() - tj).count();
@@ -110,7 +118,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                     }
                 }
             }
-            if (!fatal && runtime_.batch_on()) {
+            if (!fatal && runtime_.batch_on_here()) {
                 const auto tw = Clock::now();
                 if (!runtime_.next_batch_window()) { fatal = true; abort_read.store(true); }
                 const double wm = std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
@@ -154,7 +162,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
     // slots' windows back for one short chunk at a time
     constexpr int64_t live_chunk = 1024;
     for (int64_t q = a0; q < b0;) {
-        const int64_t r = std::min(b0, q + (runtime_.batch_on() ? std::min(C, live_chunk) : C));
+        const int64_t r = std::min(b0, q + (runtime_.reads_beside_decoding() ? std::min(C, live_chunk) : C));
         const auto tq = Clock::now();
         // each chunk runs as a prefill of its own here, so the next chunk's n-gram rows would wait for it: once
         // this chunk has its rows, the rows that follow it are read into the row cache beside it
@@ -191,12 +199,12 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld%s%s", ys, (long long) q,
                          (long long) n, ye.empty() ? "" : ": ", ye.c_str());
         }
-        if (decode_share <= 0.0 || !runtime_.batch_on()) continue;
+        if (decode_share <= 0.0 || !runtime_.batch_on_here()) continue;
         const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
         const auto td = Clock::now();
         do {
             if (!runtime_.next_batch_window()) { batch_fatal = true; e = "a batch window failed"; return false; }
-        } while (runtime_.batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
+        } while (runtime_.batch_on_here() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < budget);
         ++il_parts;
         il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
     }

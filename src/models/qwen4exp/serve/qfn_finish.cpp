@@ -52,6 +52,7 @@ Request::DoneCounts QfnRequest::done_counts() {
 }
 
 bool QfnRequest::tiers_settle() {
+    const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's cache and residency: the request's swaps in flight land and upload
     if (!runtime_.xq_drain()) return false;
     runtime_.xq_saturated = false;   // the next request starts at the base cap
     return true;
@@ -59,7 +60,9 @@ bool QfnRequest::tiers_settle() {
 
 // the draft layer's cell for the prompt's last token (it pairs with the first generated one)
 bool QfnRequest::admit_draft() {
-    return !runtime_.batch_spec || runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
+    if (!runtime_.batch_spec) return true;
+    const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's drafter (runtime_.mtp): its main store takes the prompt's last cell
+    return runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
 }
 
 void QfnRequest::slot_state_back(int slot) {
@@ -70,11 +73,15 @@ void QfnRequest::slot_state_back(int slot) {
 }
 
 bool QfnRequest::slot_draft_keep(int slot) {
-    return !runtime_.batch_spec || runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
+    if (!runtime_.batch_spec) return true;
+    const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's drafter (runtime_.mtp): the main store's draft K/V into the slot's store
+    return runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
 }
 
 void QfnRequest::slot_set_sampling(int slot) {
-    runtime_.ver.set_slot_sampling(slot, req_sp);
+    // gpu-mode pool: the slot's own card's verifier samples it (card 0: ver, slot - 0, as before)
+    SlotCard& c = runtime_.card_of(slot);
+    c.ver->set_slot_sampling(slot - c.first, req_sp);
     runtime_.slot_sampling[(size_t) slot] = req_sp;
 }
 
@@ -90,6 +97,9 @@ void QfnRequest::slot_init(BSlot& sl) {
 }
 
 bool QfnRequest::slot_leave() {
+    // card 0, one hold over the whole rebind: ver's bound session, rsp, sp's session and the drafter's PLE pointer move
+    // together, and card 0's round reads ver's bound session (run_slot_segs) - a rebind must never overlap a round
+    const basalt::program::serve::CardHold hold(runtime_, 0);
     if (solo_req && !runtime_.ver.bind_session(&runtime_.ss, runtime_.err)) return false;
     runtime_.rsp = &runtime_.ss;
     runtime_.sp.set_session(runtime_.ss);

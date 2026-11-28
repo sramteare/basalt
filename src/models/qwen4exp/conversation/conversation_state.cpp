@@ -1,3 +1,4 @@
+#include "basalt/core/copy_stream.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "conversation_checked.hpp"
@@ -24,7 +25,8 @@ bool fail(std::string& error, const char* message) {
 }
 
 bool sync(std::string& error) {
-    const auto status = cudaDeviceSynchronize();
+    const cudaStream_t s = conversation_copy_stream();
+    const cudaError_t status = s ? cudaStreamSynchronize(s) : cudaDeviceSynchronize();
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot synchronize: ") + cudaGetErrorString(status);
     return false;
@@ -33,7 +35,11 @@ bool sync(std::string& error) {
 bool copy(void* dst, const void* src, size_t bytes, std::string& error) {
     if (!bytes) return true;
     if (!dst || !src) return fail(error, "missing running-state buffer");
-    const auto status = basalt::core::device_copy(dst, src, bytes, cudaMemcpyDefault);
+    cudaError_t status;
+    if (const cudaStream_t s = conversation_copy_stream())
+        status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
+    else
+        status = basalt::core::device_copy(dst, src, bytes, cudaMemcpyDefault);
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
     return false;
@@ -191,7 +197,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     size_parts(c, ss, z);
-    return checkpoint_copy_out(state_segments<uint8_t>(c, ss, z), nullptr, error);
+    return checkpoint_copy_out(state_segments<uint8_t>(c, ss, z), conversation_copy_stream(), error);
 }
 
 bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, ConversationCheckpoint& c,
@@ -199,7 +205,7 @@ bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, Convers
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     size_parts(c, ss, z);
-    return deferral.save(state_segments<uint8_t>(c, ss, z), nullptr, c.state_a.data(), error);
+    return deferral.save(state_segments<uint8_t>(c, ss, z), conversation_copy_stream(), c.state_a.data(), error);
 }
 
 bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const SessionState& part, const ModelGeometry& g,
@@ -235,14 +241,14 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
-    if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, z), nullptr, error)) return false;
+    if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, z), conversation_copy_stream(), error)) return false;
     if (!c.ids.empty()) {   // the indexer's spare pooled row is a copy of the partial block's dead keys
         const size_t row = c.ids.size() / basalt::kernels::qsa_real_shapes().idx_block;
         for (size_t j = 0; j < owned_qsa(ss); ++j) {
             const auto& st = owned(ss, j);
             if (!z.dead) continue;
             if (const auto status = cudaMemcpyAsync(st.idx_pooled + row * g.idx_key_dim, st.idx_dead, z.dead,
-                                                    cudaMemcpyDeviceToDevice, nullptr); status != cudaSuccess) {
+                                                    cudaMemcpyDeviceToDevice, conversation_copy_stream()); status != cudaSuccess) {
                 error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
                 return false;
             }
@@ -363,6 +369,21 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
             return ConversationRestore::transfer_failed;
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+    return ConversationRestore::restored;
+}
+
+// `conversation_snapshot_restore` without its validation and without the draft layer's K/V, for a caller that does
+// those two under a lock of their own and restores the session later.  Nothing here checks the image: the caller has
+// validated it against `ss` (and against the draft it restored itself), so `image.kv`'s first entries are `ss`'s own
+// layers.  A transfer failure can leave partial state, exactly as conversation_snapshot_restore's can.
+ConversationRestore conversation_snapshot_restore_main(const SavedConversation& image, SessionState& ss,
+                                                       const ModelGeometry& g, std::string& error) {
+    if (!sync(error)) return ConversationRestore::transfer_failed;
+    const int64_t upto = (int64_t) image.live.ids.size();
+    for (size_t j = 0; j < owned_qsa(ss); ++j)
+        if (!conversation_kv_restore(image.kv[j], owned(ss, j), g, upto, true, error))
+            return ConversationRestore::transfer_failed;
+    if (!conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }
 

@@ -1,3 +1,4 @@
+#include "basalt/core/copy_stream.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -120,7 +121,11 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
     // Default handles both device allocations and device-mapped host pool aliases.
-    const cudaError_t e = basalt::core::device_copy(dst, src, n, cudaMemcpyDefault);
+    cudaError_t e;
+    if (const cudaStream_t s = conversation_copy_stream())
+        e = cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, s);
+    else
+        e = basalt::core::device_copy(dst, src, n, cudaMemcpyDefault);
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
@@ -212,13 +217,14 @@ namespace {
 bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
     // VRAM slots still contain the outgoing conversation. Resolve must refill
     // them from the restored authoritative pools before any attention reads.
-    if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, nullptr);
+    if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, conversation_copy_stream());
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = basalt::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         basalt::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
-                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
+                                        std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes,
+                                        conversation_copy_stream());
     }
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;

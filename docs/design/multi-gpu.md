@@ -22,7 +22,7 @@ and entry options of the config (`serve/config.py` `MODEL_OPTIONS`), so each mod
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `gpu` | `0`, `0,1`, `1,0,2`, ..., `all` | GPU 0 alone, with one warning that names the other visible cards | The cards, numbered as `nvidia-smi` numbers them. The first card listed is the main card. `all` means every visible card in that order, so GPU 0 is the main card. |
-| `gpu-mode` | `peer`, `split`, `tensor` | none | Required when `gpu` names two or more cards. Not allowed with one card. |
+| `gpu-mode` | `peer`, `split`, `pool`, `tensor` | none | Required when `gpu` names two or more cards. Not allowed with one card. |
 | `gpu-share` | positive numbers, one per card, such as `3,1` | see [shares](#shares) | Relative shares, in the same order as `gpu`. Not allowed with one card. |
 
 - **peer:** the main card runs every layer and the others help: experts and prompt stages in a MoE model, prompt stages in a
@@ -38,17 +38,18 @@ release, no message aimed at removed values. Exact texts:
 
 ```
 gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all
-gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor
-gpu-mode "auto": expected peer, split or tensor
+gpu 0,1 names 2 cards: set gpu-mode to peer, split, pool or tensor
+gpu-mode "auto": expected peer, split, pool or tensor
 gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more
 gpu-share "3": expected one positive number per card of gpu (2 cards), like 3,1
 gpu-share: gpu names one card (gpu "0"); shares need two or more
+gpu-share: gpu-mode pool places sessions by card load; it takes no shares
 gpu-mode split: Hy4-flash does not run it; it runs peer
 gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
 gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
 gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: the main card holds every expert; use gpu 0
 gpu-mode split: GPU 1 (RTX 5060 Ti) takes layers 30-47 at share 0.38 and needs 15.2 GiB, 13.8 GiB free; lower its gpu-share, max-context or parallel
-gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards (peer takes sm_89 in a -DPEER_ADA=ON build)
+gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split, pool and tensor run on sm_120 cards (peer takes sm_89 in a -DPEER_ADA=ON build)
 gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 ```
 
@@ -131,13 +132,13 @@ refused with its numbers); `*_open`; both start lines. `GpuCards` replaced `Load
 
 ### Who runs what at 0.5.7
 
-| Model | peer | split | tensor |
-| --- | --- | --- | --- |
-| Qwen3.8-Flash-Next | yes, up to 4 cards (main + `kDmMaxX` + 1 peers): experts and prompt stages | yes, up to 8 cards (`SplitDrive::kMax`) | refused |
-| DeepSeek-V4.1-Flash | yes, up to 5 cards (`kMaxSecondCards` 4): experts by layer block | refused | refused |
-| Hy4-flash | yes, up to 4 cards (`kMaxSecondCards` 3): experts by layer block | refused | refused |
-| Qwen3.8-27B | yes, 2 cards: one prompt stage | yes, 2 cards (#388 widens it) | refused until the tensor PR lands |
-| Inkling 2 Mini | yes, 2 cards: spilled experts on the peer (step 9) | yes, 2 cards | refused |
+| Model | peer | split | pool | tensor |
+| --- | --- | --- | --- | --- |
+| Qwen3.8-Flash-Next | yes, up to 4 cards (main + `kDmMaxX` + 1 peers): experts and prompt stages | yes, up to 8 cards (`SplitDrive::kMax`) | being built: up to 2 cards | refused |
+| DeepSeek-V4.1-Flash | yes, up to 5 cards (`kMaxSecondCards` 4): experts by layer block | refused | refused | refused |
+| Hy4-flash | yes, up to 4 cards (`kMaxSecondCards` 3): experts by layer block | refused | refused | refused |
+| Qwen3.8-27B | yes, 2 cards: one prompt stage | yes, 2 cards (#388 widens it) | refused | refused until the tensor PR lands |
+| Inkling 2 Mini | yes, 2 cards: spilled experts on the peer (step 9) | yes, 2 cards | refused | refused |
 
 ## Today's code, and what happens to it
 

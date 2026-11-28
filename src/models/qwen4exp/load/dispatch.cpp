@@ -34,6 +34,8 @@ int dispatch(Context& context) {
     auto& vis_enc = *context.vis_enc;
     auto& stages = *context.stages;
     auto& last_st = *context.last_st;
+    auto& replicas = *context.replicas;
+    const bool& pool_mode = *context.pool_mode;
     auto& stage_of = context.stage_of;
     auto& profile_all = *context.profile_all;
     auto& kv_floor = *context.kv_floor;
@@ -135,6 +137,13 @@ int dispatch(Context& context) {
             };
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.split->split_report(c);
             context.split->part = nullptr;   // (its captures end with this block)
+        } else if (o.gpus.mode == basalt::program::GpuMode::Pool) {
+            // CUDA0's expert cache beside its copy, every later card's own replica cache
+            parts[0] = experts(xcache.slots(), xcache.gib());
+            for (size_t c = 1; c < parts.size(); ++c)
+                parts[c] = c - 1 < replicas.size()
+                               ? "replica, " + experts(replicas[c - 1]->st.cache.slots(), replicas[c - 1]->st.cache.gib())
+                               : std::string();
         } else {
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.peers->peer_report(c);
         }
@@ -173,6 +182,8 @@ int dispatch(Context& context) {
             .vis_enc = vis_enc,
             .stages = stages,
             .last_st = last_st,
+            .replicas = replicas,
+            .pool_mode = pool_mode,
             .stage_of = stage_of,
             .profile_all = profile_all,
             .kv_floor = kv_floor,

@@ -48,8 +48,9 @@ std::vector<QfnRuntime::CardFacts> QfnRuntime::card_facts() {
     return out;
 }
 
-basalt::program::serve::LookupCounts QfnRuntime::lookup_counts() {
-    const basalt::core::ExpertDispatch& d = drive.d;   // DONE's counts (done_counts)
+basalt::program::serve::LookupCounts QfnRuntime::lookup_counts(int card) {
+    // DONE's counts (done_counts): gpu-mode pool each card's own dispatch, one card the runtime's; the file reads are shared
+    const basalt::core::ExpertDispatch& d = (size_t) card < cards.size() ? cards[(size_t) card].drive->d : drive.d;
     return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
 }
 
@@ -92,6 +93,10 @@ if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F: live v
         }
     } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
         {
+            if (pool_mode) {   // gpu-mode pool: this moves card 0's KV and cache slots; card 1's would be left out
+                perr = "gpu-mode pool: PROBE moves only the main card's cache; not supported in pool mode yet";
+                return;
+            }
             if (ba_job) { ba_thr.join(); ba_job = false; }
             (void) probe_adapt(line, perr);
         }
@@ -115,6 +120,10 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
     // checkpoint would map the copy into every context again on restore); WAKE registers it again while
     // both caches refill from the ranges already back.  A tier or a registration that cannot come back
     // fails WAKE: the server then starts the engine again.
+    if (pool_mode) {   // gpu-mode pool: the replica's whole engine stays up: refused, not half-slept
+        verr = "gpu-mode pool: SLEEP moves only the main card's cache; not supported in pool mode yet";
+        return;
+    }
     std::string perr, reply, uerr;
     const auto tp = Clock::now();
     const bool repin = !down && src.complement_unpinned();
@@ -186,6 +195,22 @@ void QfnRuntime::print_info() {
                     gpu_ids += (gpu_ids.empty() ? "" : ",") + std::string(bus);
             }
         }
+        // gpu-mode pool: batch_slots is the engine's whole slot count (card 0 is `o.batch` of them), and the line
+        // gains each slot's card right after it; outside pool mode the bytes are exactly what they were.
+        // (print_info runs before init_batch, so this is that step's own arithmetic, not `bs` itself.)
+        std::string slots_info;
+        if (o.batch > 0) {
+            const int n_engine = pool_mode ? o.batch * ((int) replicas.size() + 1) : o.batch;
+            slots_info = " batch_slots=" + std::to_string(n_engine);
+            if (pool_mode) {
+                slots_info += " slot_cards=";
+                for (int b = 0; b < n_engine; ++b)
+                    slots_info += (b == 0 ? "" : ",") + std::to_string(b / o.batch);
+            }
+            slots_info += " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
+                          " slot0_solo=" + std::to_string(slot0_is_solo ? 1 : 0) +
+                          " solo_any_slot=" + std::to_string(slot0_is_solo ? 1 : 0);
+        }
         std::printf("INFO logit_bias=%lld context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                     "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                     "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
@@ -203,10 +228,7 @@ void QfnRuntime::print_info() {
                     pool.workers(), o.pcie_frac,
                     (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                     (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token, o.vram_elastic && xcache.segmented() ? 1 : 0,
-                    o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
-                                   " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
-                                   " slot0_solo=" + std::to_string(slot0_is_solo ? 1 : 0) +
-                                   " solo_any_slot=" + std::to_string(slot0_is_solo ? 1 : 0)).c_str() : "",
+                     slots_info.c_str(),
                     quant_label.c_str(), gpu_ids.c_str(),
                     // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                     (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
@@ -230,11 +252,14 @@ int QfnRuntime::init_before_input() {
 
 int QfnRuntime::init_after_input() {
     if (const int code = init_memory()) return code;
-    if (const int code = capture_windows()) return code;
-    return init_batch();
+    if (const int code = capture_windows()) return code;   // gpu-mode pool: init_pool_cards runs in it, before READY
+    if (const int code = init_batch()) return code;
+    card_start(1);   // gpu-mode pool: card 1's round thread, when pool_worker_gate passed
+    return 0;
 }
 
 void QfnRuntime::at_exit() {
+    for (int ci = 1; ci >= 0; --ci) card_stop(ci);   // gpu-mode pool: the rounds end before the engine's last reports
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin
