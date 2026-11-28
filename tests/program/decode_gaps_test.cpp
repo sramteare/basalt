@@ -1,7 +1,7 @@
 // tests/program/decode_gaps_test.cpp - the decode-gap warnings (decode_gaps.hpp): the cause picker with every cause
 // the largest once and `other` as the remainder, the records that count nothing, the counters that run with gap warnings
 // off, the per-(slot, cause) line limit and its suppressed count, `all`, the 1000 lines an hour, their capped line
-// and the next hour's dropped count, the kv gaps that count but never speak, the request summaries, the parts
+// and the next hour's dropped count, the kv gaps that count but never speak (the loan gaps that do), the request summaries, the parts
 // difference over a window, the exact XGAP text and its due rule.
 #include "decode_gaps.hpp"
 
@@ -77,6 +77,29 @@ void pick_causes() {
     CHECK(pick_cause(t) == GapCause::window_gpu);
     t.command_ms = 0;                               // other 50, tied with window_gpu
     CHECK(pick_cause(t) == GapCause::window_gpu);
+    WindowRecord l;                                 // a KV wait while the slot's card was lent is `loan`, not `kv`
+    l.gap_ms = 100;
+    l.window_ms = 5;
+    l.kv_ms = 80;
+    l.kv_lent = true;
+    CHECK(pick_cause(l) == GapCause::loan);         // same value and place as kv, only the name differs
+    l.kv_lent = false;
+    CHECK(pick_cause(l) == GapCause::kv);
+}
+
+void wait_spans() {
+    WindowRecord r;   // a card worker's only slot: a 120 ms gap, window 10, a 100 ms KV wait inside it
+    r.gap_ms = 120;
+    // the thread's deltas over the gap: work 10, idle 0, between-rounds 105; the wait's: 100 of between, none of idle
+    gap_record_spans(10, 10, 0, 0, 105, 0, 100, r);
+    CHECK(r.round_ms == 0 && r.idle_ms == 0 && r.command_ms == 5);   // command is what is left of between
+    r.kv_ms = 100;
+    CHECK(pick_cause(r) == GapCause::kv);        // with the wait's share subtracted, the single-slot wait is kv...
+    r.kv_lent = true;
+    CHECK(pick_cause(r) == GapCause::loan);      // ... and a loaned card's wait is loan
+    r.kv_lent = false;
+    r.command_ms = 105;   // the old shape: the wait counted as command too, and command beat kv
+    CHECK(pick_cause(r) == GapCause::command);
 }
 
 void batch_rounds() {
@@ -189,6 +212,13 @@ void lines_and_limits() {
     k.kv_ms = 90;   // cause kv: counted, never a line
     CHECK(h.on_window(k) && h.counts(GapCause::kv) == 1);
     CHECK(h.take_lines().empty());
+    WindowRecord n = rec(0, 100, tp(4500));
+    n.window_ms = 5;
+    n.kv_ms = 90;
+    n.kv_lent = true;   // the same wait while the card was lent: cause loan, and unlike kv it does make a line
+    CHECK(h.on_window(n) && h.counts(GapCause::loan) == 1);
+    const std::vector<std::string> l5 = h.take_lines();
+    CHECK(l5.size() == 1 && !l5.empty() && l5[0].find("cause=loan") != std::string::npos);
 }
 
 void all_and_cap() {
@@ -233,7 +263,7 @@ void request_summaries() {
     CHECK(!h.on_window(rec(0, 20, tp(200))));   // under the bar: not in the request tally
     CHECK(h.take_request_summary(0) ==
           "basalt gap: warning: summary slot=0 over_bar=2 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=1 "
-          "emit=0 idle=0 command=0 other=1\n");
+          "emit=0 idle=0 command=0 other=1 loan=0\n");
     CHECK(h.take_request_summary(0).empty());   // taking it resets the tally: it prints once
     CHECK(h.take_request_summary(1).empty());   // per slot
     h.request_begin(0);
@@ -264,7 +294,7 @@ void xgap_text() {
     GapWarnings e;
     CHECK(e.xgap_line(tp(5), tp(1)) ==
           "XGAP v=1 enabled=0 bar_ms=50 now_ms=5 start_ms=1 "
-          "counts=window_gpu:0,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0 "
+          "counts=window_gpu:0,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0 "
           "gap_max_ms=0.0 decode_busy_s=0.000 decode_tokens=0 last=- slots=-\n");
 
     GapWarnings h;
@@ -288,7 +318,7 @@ void xgap_text() {
     h.add_tokens(10);
     CHECK(h.xgap_line(tp(2000), tp(0)) ==
           "XGAP v=1 enabled=1 bar_ms=50 now_ms=2000 start_ms=0 "
-          "counts=window_gpu:1,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0 "
+          "counts=window_gpu:1,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0 "
           "gap_max_ms=120.0 decode_busy_s=0.500 decode_tokens=10 "
           "last=0:1000:120.0:window_gpu:decode_window slots=0:120.0,3:10.0\n");
     GapWarnings f;   // bar_ms is printed with %g: a fractional bar shows whole, 50 still prints as 50
@@ -321,6 +351,7 @@ void due_rule() {
 
 int main() {
     pick_causes();
+    wait_spans();
     batch_rounds();
     counted_or_not();
     lines_and_limits();

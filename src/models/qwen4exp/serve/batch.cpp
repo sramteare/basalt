@@ -49,6 +49,9 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
                 basalt::log::warn("basalt batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
                 for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
                 if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
+                gap_wait_end(b);   // the request ends in a KV wait and judges nothing (its summary is already taken):
+                                   // close the wait and drop its times; admission's `sl = BSlot{}` resets them too
+                sl.kv_ms = 0; sl.kv_work = 0; sl.kv_idle = 0; sl.kv_between = 0; sl.kv_lent = false;
                 basalt::protocol::emit("BDONE %d %lld length %.1f %lld %lld %lld\n", b, (long long) sl.produced,
                                        std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                                        (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);

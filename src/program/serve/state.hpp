@@ -227,6 +227,7 @@ public:
     static inline thread_local double gap_idle_ms = 0, gap_between_ms = 0;   // the thread that runs a slot's rounds
     static inline thread_local double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
     static inline thread_local double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
+    static inline thread_local const char gap_thread_tok = 0;   ///< decode gaps: its address names this thread: a slot's baselines judge only on the thread that took them
     static inline thread_local Clock::time_point round_end_{};   ///< end of this thread's last batch round (zero: none yet)
     basalt::program::CommonOptions& o;
     basalt::core::ModelFile& model_file;
@@ -368,6 +369,17 @@ public:
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
         double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
+        const char* base_tok = nullptr;   // the gap_thread_tok of the thread that took these baselines
+        // a wait for KV room inside the gap (the slot was skipped by its rounds): when it began, the thread's
+        // gap_work_ms / idle / between-rounds totals then, and whether the slot's card was lent during it; summed
+        // into kv_* when the slot runs again
+        Clock::time_point wait_t0{};
+        double wait_work0 = 0;
+        double wait_idle0 = 0, wait_between0 = 0;   // the thread's idle and between-rounds totals when the wait began
+        bool wait_lent = false;
+        double kv_ms = 0, kv_work = 0;   // this gap's waits so far, and the decode work other slots did during them
+        double kv_idle = 0, kv_between = 0;   // the thread's idle and between-rounds time during this gap's waits
+        bool kv_lent = false;
     };
     std::vector<BSlot> bs{};
     // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
@@ -375,6 +387,8 @@ public:
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
+    /// The card's KV cache is lent out (a prompt or encoder read holds its tail): a slot's KV wait on it is a loan.
+    virtual bool card_lent(int card) const { (void) card; return false; }
     /// The card slot b decodes on (gpu-mode pool: a full copy of the model per card); a round never mixes cards. One card: 0.
     virtual int slot_card(int b) const { (void) b; return 0; }
     /// A slot whose rounds another thread runs: the command thread's rounds and checks leave it alone.
@@ -525,6 +539,11 @@ public:
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);
+    /// A KV wait (a round that skipped the slot) inside the slot's judged gap (decode_gaps.hpp): begin marks it, end
+    /// sums it into the slot's kv_ms/kv_work/kv_lent when a round runs the slot again.  Both run on the thread that
+    /// runs the slot's rounds, where the thread's gap baselines are.
+    void gap_wait_begin(int b);
+    void gap_wait_end(int b);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
     // no request works there) keeps its KV in VRAM until the work beside it has run kParkAfterBusy seconds: the
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both

@@ -277,6 +277,9 @@ public:
     bool next_batch_window() override;
     basalt::model::ModelSession& slot_session(int b) override { return *slot_ss[(size_t) b]; }
     bool slot_ready(int b) override { return kv_wait.empty() || !kv_wait[(size_t) b]; }
+    // the two flags round_prologue's kv_fit reads to forbid a shrink (batch.cpp:42): an overlapped
+    // read beside decoding slots, or a prompt/encoder loan of card 0's cache tail
+    bool card_lent(int card) const override { return card == 0 && (ov_active.load() || card0_loan_out.load()); }
     int slot_card(int b) const override { return slot_card_of.empty() ? 0 : slot_card_of[(size_t) b]; }
     // card 0's worker is never `on` in this step, so these answer for card 1 exactly as the card 1-only members did
     bool slot_on_worker(int b) const override { return card_on_worker(slot_card(b)); }

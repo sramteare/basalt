@@ -30,6 +30,7 @@ DECAY = 0.85            # a sampled expert's recent lookups fade by this much a 
 COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files")
 
 GAP_COUNTS = ("window_gpu", "cpu_offload", "kv", "emit", "idle", "command", "other")
+GAP_OPTIONAL = ("loan",)   # an engine without the pool's KV loan prints no loan: the parsed counts default it to 0
 
 
 def parse_xslot(line: str) -> tuple[int, dict] | None:
@@ -60,8 +61,9 @@ def parse_xmap(line: str) -> tuple[int, list[int], list[int]] | None:
 
 def parse_xgap(line: str) -> dict | None:
     """An XGAP line as its fields, the times still the engine's steady ms; None when it is not one, a field does
-    not parse or a known counts name is repeated or missing.  An unknown key or an unknown counts name is ignored:
-    a newer engine's addition.  A last= site is kept whole even when it holds a ':'."""
+    not parse or a required counts name is repeated or missing.  An optional cause (GAP_OPTIONAL) is read when the
+    line has it and 0 when it does not, so the result's counts hold every cause name.  An unknown key or an unknown
+    counts name is ignored: a newer engine's addition.  A last= site is kept whole even when it holds a ':'."""
     f = line.split()
     if not f or f[0] != "XGAP":
         return None
@@ -79,13 +81,15 @@ def parse_xgap(line: str) -> dict | None:
             name, sep, value = p.partition(":")
             if not sep:
                 return None
-            if name not in GAP_COUNTS:            # an unknown cause: a newer engine's addition, ignored
+            if name not in GAP_COUNTS and name not in GAP_OPTIONAL:   # unknown: a newer engine's addition, ignored
                 continue
             if name in cp:                        # a known cause repeated: reject the line
                 return None
             cp[name] = int(value)
-        if len(cp) != len(GAP_COUNTS):            # a known cause missing: reject the line
+        if not all(name in cp for name in GAP_COUNTS):   # a required cause missing: reject the line
             return None
+        for name in GAP_OPTIONAL:                 # an optional cause the engine did not print: 0
+            cp.setdefault(name, 0)
         last = [] if w["last"] == "-" else [
             {"slot": int(p[0]), "t_ms": int(p[1]), "gap_ms": float(p[2]), "cause": p[3], "site": p[4]}
             for p in (e.split(":", 4) for e in w["last"].split(";"))]

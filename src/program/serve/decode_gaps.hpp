@@ -6,7 +6,8 @@
 //   slot=... cause=... gap_ms=... bar_ms=... site=... window_ms=... round_ms=... ... t=... suppressed=...
 //       a warning line per over-bar gap: at most one per (slot, cause) per second (unless `all`) and at most 1000
 //       lines per hour, then one "gap warnings capped for this hour" line; at the next hour one line with how many
-//       were dropped.  A `kv` gap is counted but never makes a line (making KV room is normal work).
+//       were dropped.  A `kv` gap is counted but never makes a line (making KV room is normal work); a `loan`
+//       gap does: the wait happened while a prompt or encoder read held the slot's card cache.
 //   XGAP v=1 enabled=... bar_ms=... now_ms=... start_ms=... counts=... gap_max_ms=... decode_busy_s=...
 //       decode_tokens=... last=... slots=...
 //       the state line, at most once a second and only when a window was judged since the last line (xgap_due,
@@ -29,12 +30,14 @@ namespace basalt::program::serve {
 
 using GapClock = std::chrono::steady_clock;
 
-/// Why a decode gap went over the bar.  Fixed names (they are a protocol: XGAP, /metrics); 8..15 reserved.
+/// Why a decode gap went over the bar.  Fixed names (they are a protocol: XGAP, /metrics); 7 is unused and 9..15 are
+/// reserved (the pool's ids are fixed at 8+, loan = 8).
+/// `loan` is a `kv` wait that happened while a prompt or encoder read held the slot's card cache.
 enum class GapCause : uint8_t {
-    window_gpu, cpu_offload, kv, emit, idle, command, other, kReserved = 8, kCount = 16
+    window_gpu, cpu_offload, kv, emit, idle, command, other, loan = 8, kReserved = 9, kCount = 16
 };
 
-/// The name of a cause; "reserved" for 8..15, which the protocol never says.
+/// The name of a cause; "reserved" for 9..15, which the protocol never says.
 inline const char* cause_name(GapCause c) {
     switch (c) {
         case GapCause::window_gpu: return "window_gpu";
@@ -44,6 +47,7 @@ inline const char* cause_name(GapCause c) {
         case GapCause::idle: return "idle";
         case GapCause::command: return "command";
         case GapCause::other: return "other";
+        case GapCause::loan: return "loan";
         default: return "reserved";
     }
 }
@@ -57,7 +61,8 @@ struct WindowRecord {
     double window_ms = 0;              ///< wall time of the model's decode_window/run_window call
     double round_ms = 0;               ///< batch: the round's other decode work within the gap (other slots' and groups' windows, decode_kept, drafts); solo 0
     double emit_ms = 0;                ///< the token line writes within the gap (batch: every slot's)
-    double kv_ms = 0;                  ///< making KV room before the window
+    double kv_ms = 0;                  ///< making KV room before the window (a batch slot: its waits for room inside the gap)
+    bool kv_lent = false;              ///< the KV wait in kv_ms happened while the slot's card was lent (a prompt or encoder read held it)
     double idle_ms = 0;                ///< command thread waiting for input/napping within the gap
     double command_ms = 0;             ///< command thread busy between windows within the gap (not idle)
     bool have_parts = false;           ///< `parts` holds this window's difference of WindowParts
@@ -80,7 +85,8 @@ inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now
 /// The cause: the largest of window_gpu (window_ms + round_ms minus parts.cpu_offload_ms when have_parts: a batch
 /// round's other decode work is GPU time too), cpu_offload (parts.cpu_offload_ms clamped to [0, window_ms]: a model
 /// whose chains overlap can count more offload than the window's wall time), kv, emit, idle, command, and other =
-/// gap_ms minus the sum of all of those (when > 0).  Ties go to the earlier name in the enum order.
+/// gap_ms minus the sum of all of those (when > 0).  Ties go to the earlier name in the enum order.  With kv_lent
+/// the kv cause carries the name `loan` (same value, same place).
 inline GapCause pick_cause(const WindowRecord& r) {
     const double off = r.have_parts ? std::min(r.window_ms, std::max(0.0, r.parts.cpu_offload_ms)) : 0;
     const double win = r.window_ms + r.round_ms - off;
@@ -90,7 +96,18 @@ inline GapCause pick_cause(const WindowRecord& r) {
     for (int i = 1; i < 6; ++i)
         if (v[i] > v[best]) best = i;
     if (v[6] > 0 && v[6] > v[best]) best = 6;
+    if (best == 2 && r.kv_lent) return GapCause::loan;   // the wait was a loan of the card's cache, not plain KV work
     return (GapCause) best;
+}
+
+/// The record's three spans from the gap's baseline deltas and its KV waits (slot_window_end calls it): the
+/// between-rounds span holds the idle waits and the KV waits, so idle loses the waits' idle, command is what is
+/// left of between, and the decode work done during a wait is the wait's, not window_gpu's (round_ms).
+inline void gap_record_spans(double work_ms, double win_ms, double kv_work, double idle_ms, double between_ms,
+                             double kv_idle, double kv_between, WindowRecord& r) {
+    r.round_ms = std::max(0.0, work_ms - win_ms - kv_work);
+    r.idle_ms = std::max(0.0, idle_ms - kv_idle);
+    r.command_ms = std::max(0.0, (between_ms - idle_ms) - (kv_between - kv_idle));
 }
 
 /// The gap warning lines of the decode gaps that went over the bar, their counters and their limiter: at most 1000
@@ -109,9 +126,9 @@ public:
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
         for (int s = 0; s < kMaxSlots; ++s) {
             last_gap_[s] = -1;
-            for (int c = 0; c < kCauses; ++c) {
-                last_line_ms_[s][c] = kNoLine;
-                suppressed_[s][c] = 0;
+            for (const GapCause c : kNamed) {
+                last_line_ms_[s][(int) c] = kNoLine;
+                suppressed_[s][(int) c] = 0;
             }
         }
     }
@@ -168,14 +185,15 @@ public:
         req_[slot] = RequestTally{};
         if (!enabled_) return "";
         int64_t over = 0;
-        for (int c = 0; c < kCauses; ++c) over += q.counts[c];
+        for (const GapCause c : kNamed) over += q.counts[(int) c];
         if (over == 0) return "";
         return basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                    "summary slot=%d over_bar=%lld gap_max_ms=%.1f window_gpu=%lld cpu_offload=%lld "
-                                   "kv=%lld emit=%lld idle=%lld command=%lld other=%lld",
+                                   "kv=%lld emit=%lld idle=%lld command=%lld other=%lld loan=%lld",
                                    slot, (long long) over, q.gap_max_ms, (long long) q.counts[0],
                                    (long long) q.counts[1], (long long) q.counts[2], (long long) q.counts[3],
-                                   (long long) q.counts[4], (long long) q.counts[5], (long long) q.counts[6]);
+                                   (long long) q.counts[4], (long long) q.counts[5], (long long) q.counts[6],
+                                   (long long) q.counts[(int) GapCause::loan]);
     }
 
     /// The XGAP state line: the counters, the latest over-bar gaps and the last gap of every slot that had one.
@@ -188,11 +206,13 @@ public:
                       (long long) steady_ms(now), (long long) steady_ms(start));
         s += buf;
         s += " counts=";
-        for (int c = 0; c < kCauses; ++c) {
-            if (c) s += ",";
-            s += cause_name((GapCause) c);
+        bool first_cause = true;
+        for (const GapCause c : kNamed) {   // the named causes, loan last; the reserved columns never show
+            if (!first_cause) s += ",";
+            first_cause = false;
+            s += cause_name(c);
             s += ":";
-            s += std::to_string(counts_[c]);
+            s += std::to_string(counts_[(int) c]);
         }
         std::snprintf(buf, sizeof buf, " gap_max_ms=%.1f decode_busy_s=%.3f decode_tokens=%lld", gap_max_ms_,
                       decode_busy_s_, (long long) decode_tokens_);
@@ -247,9 +267,9 @@ public:
 
     /// The XGAP line's decode busy total and token count: running totals every thread that runs a window adds to (a
     /// card worker, or the command thread), so xgap_line reads them itself.  add_busy takes seconds (`win_ms / 1000`).
-    void add_busy(double ms) {
+    void add_busy(double s) {
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
-        decode_busy_s_ += ms;
+        decode_busy_s_ += s;
     }
     void add_tokens(int64_t n) {
         const basalt::core::LockGuard<basalt::core::Mutex> lk(mu_);
@@ -257,12 +277,14 @@ public:
     }
 
 private:
-    static constexpr int kCauses = 7;      ///< the named causes, in the enum's order
+    /// The named causes, in the enum's order: the lines print them in this order, the tables index them by value.
+    static constexpr GapCause kNamed[] = {GapCause::window_gpu, GapCause::cpu_offload, GapCause::kv, GapCause::emit,
+                                          GapCause::idle, GapCause::command, GapCause::other, GapCause::loan};
     static constexpr int kLastRing = 8;    ///< the latest over-bar gaps kept for XGAP
     static constexpr int64_t kNoLine = -1; ///< (slot, cause) never made a line
 
     struct RequestTally {
-        int64_t counts[kCauses] = {};
+        int64_t counts[(int) GapCause::kCount] = {};   ///< by cause value; kNamed carries it into the lines
         double gap_max_ms = 0;
     };
     struct LastGap {
@@ -360,8 +382,8 @@ private:
     BASALT_GUARDED_BY(mu_) int64_t counts_[(int) GapCause::kCount] = {};
     BASALT_GUARDED_BY(mu_) double last_gap_[kMaxSlots];               ///< the slot's last gap, -1 when it had none
     BASALT_GUARDED_BY(mu_) RequestTally req_[kMaxSlots];              ///< the current request's tally per slot
-    BASALT_GUARDED_BY(mu_) int64_t last_line_ms_[kMaxSlots][kCauses]; ///< when the pair last made a line
-    BASALT_GUARDED_BY(mu_) int64_t suppressed_[kMaxSlots][kCauses];   ///< lines dropped for the pair since its last line
+    BASALT_GUARDED_BY(mu_) int64_t last_line_ms_[kMaxSlots][(int) GapCause::kCount];   ///< when the pair last made a line
+    BASALT_GUARDED_BY(mu_) int64_t suppressed_[kMaxSlots][(int) GapCause::kCount];   ///< lines dropped for the pair since its last line
     BASALT_GUARDED_BY(mu_) int64_t lines_ = 0;                        ///< gap warning lines made in the current hour window, against the cap
     BASALT_GUARDED_BY(mu_) bool capped_ = false;                      ///< the hour's cap is hit: its further lines count into capped_dropped_
     BASALT_GUARDED_BY(mu_) int64_t budget_start_ms_ = kNoLine;        ///< the current hour window's start, on the records' own emitted clock

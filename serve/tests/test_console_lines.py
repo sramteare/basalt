@@ -138,7 +138,7 @@ class Lines(unittest.TestCase):
         h = parse_xgap(XGAP)
         self.assertEqual((h["v"], h["enabled"], h["bar_ms"], h["now_ms"], h["start_ms"]), (1, True, 50.0, 5000, 1000))
         self.assertEqual(h["counts"], {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2,
-                                       "command": 0, "other": 0})
+                                       "command": 0, "other": 0, "loan": 0})   # no loan on the line: the parser gives 0
         self.assertEqual((h["gap_max_ms"], h["decode_busy_s"], h["decode_tokens"]), (12.5, 3.25, 812))
         self.assertEqual(h["last"], [{"slot": 2, "t_ms": 4900, "gap_ms": 60.0, "cause": "window_gpu",
                                       "site": "decode_window"},
@@ -162,6 +162,10 @@ class Lines(unittest.TestCase):
         self.assertEqual(parse_xgap(XGAP + " newkey=1")["now_ms"], 5000)   # a newer engine's key: ignored
         self.assertIsNone(parse_xgap(XGAP.replace("other:0", "other:0,other:1")))   # a known name repeated
         self.assertEqual(parse_xgap(XGAP.replace("decode_window", "a:b"))["last"][0]["site"], "a:b")
+        with_loan = XGAP.replace("other:0", "other:0,loan:4")   # the pool's loan cause, printed last
+        self.assertEqual(parse_xgap(with_loan)["counts"]["loan"], 4)
+        self.assertEqual(parse_xgap(with_loan)["counts"]["other"], 0)
+        self.assertIsNone(parse_xgap(with_loan.replace("loan:4", "loan:4,loan:5")))   # loan repeated: reject the line
 
     def test_the_gaps_place_the_engine_clock_on_the_receive_time(self):
         c = ConsoleLines(clock=lambda: 1000.0)
@@ -169,7 +173,7 @@ class Lines(unittest.TestCase):
         self.assertTrue(c.feed(XGAP))
         self.assertEqual(c.gaps(), {
             "v": 1, "enabled": True, "bar_ms": 50.0,
-            "counts": {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2, "command": 0, "other": 0},
+            "counts": {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2, "command": 0, "other": 0, "loan": 0},
             "gap_max_ms": 12.5,
             "last": [{"slot": 2, "card": None, "t": 999.9, "gap_ms": 60.0, "cause": "window_gpu",
                       "site": "decode_window"},

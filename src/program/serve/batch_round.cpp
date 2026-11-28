@@ -240,30 +240,36 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
     }
     gap_emit_ms += emit_ms_w;
-    {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
+    {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines.
+        // Baselines taken on another thread (its card's worker started or stopped mid-request) cannot be read
+        // against this thread's totals: such a window is re-baselined and never judged (rec.excluded).
         const Clock::time_point now = Clock::now();
         WindowRecord rec;
         rec.slot = b;
         rec.site = "batch_window";
         rec.emitted = now;
-        rec.emit_ms = gap_emit_ms - sl.emit0;
+        rec.emit_ms = std::max(0.0, gap_emit_ms - sl.emit0);
         rec.gap_ms = sl.gap_armed ? std::chrono::duration<double, std::milli>(now - sl.last_emit).count() : -1;
         rec.window_ms = w.win_ms;
-        rec.round_ms = std::max(0.0, gap_work_ms - sl.work0 - w.win_ms);
-        rec.kv_ms = 0;
-        rec.idle_ms = gap_idle_ms - sl.idle0;
-        // the between-rounds span holds the idle wait too: the command time is what is left of it
-        rec.command_ms = std::max(0.0, (gap_between_ms - sl.between0) - rec.idle_ms);
+        // the between-rounds span holds the idle waits and the KV waits: the wait's share goes to the wait alone,
+        // so a KV wait is not counted twice (as kv and as command, command then winning)
+        gap_record_spans(gap_work_ms - sl.work0, w.win_ms, sl.kv_work, gap_idle_ms - sl.idle0,
+                         gap_between_ms - sl.between0, sl.kv_idle, sl.kv_between, rec);
+        rec.kv_ms = sl.kv_ms;
+        rec.kv_lent = sl.kv_lent;
         rec.have_parts = w.have_parts;
         rec.parts = w.parts;
-        rec.excluded = s.window_cold();
+        rec.excluded = s.window_cold() || (sl.gap_armed && sl.base_tok != &gap_thread_tok);
         if (gaps.on_window(rec)) basalt::core::trace::mark(basalt::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
         sl.last_emit = now;
         sl.idle0 = gap_idle_ms;
         sl.between0 = gap_between_ms;
         sl.work0 = gap_work_ms;
         sl.emit0 = gap_emit_ms;
+        sl.base_tok = &gap_thread_tok;
         sl.gap_armed = true;
+        sl.kv_ms = 0; sl.kv_work = 0; sl.kv_idle = 0; sl.kv_between = 0;   // the gap's waits are judged with this
+        sl.kv_lent = false;   // window
         gaps.add_tokens(w.kept);
     }
     basalt::core::progress_beat();
@@ -335,7 +341,7 @@ bool Runtime::batch_round() {
         }
         if (bs[(size_t) b].active) {
             if (slot_ready(b)) act.push_back(b);
-            else bs[(size_t) b].gap_armed = false;   // a KV wait is not a judged gap: its next window starts fresh
+            else gap_wait_begin(b);   // a wait for KV room: judged as part of the slot's gap (kv, or loan)
         }
     }
     if (act.empty()) return true;
@@ -359,8 +365,40 @@ bool Runtime::batch_round() {
     return true;
 }
 
+// The decode-gap KV waits (decode_gaps.hpp): a round that skipped the slot begins its wait, and the next round that
+// runs it ends the wait into the gap's kv_ms / kv_work / kv_lent.  Both run on the thread that runs the slot's
+// rounds, where the thread's gap baselines live.
+void Runtime::gap_wait_begin(int b) {
+    BSlot& sl = bs[(size_t) b];
+    const bool lent = card_lent(slot_card(b));
+    if (sl.wait_t0.time_since_epoch().count() == 0) {
+        sl.wait_t0 = Clock::now();
+        sl.wait_work0 = gap_work_ms;
+        sl.wait_idle0 = gap_idle_ms;
+        sl.wait_between0 = gap_between_ms;
+        sl.wait_lent = lent;
+    } else
+        sl.wait_lent = sl.wait_lent || lent;   // the wait goes on: a loan if the card was lent at any point in it
+}
+
+void Runtime::gap_wait_end(int b) {
+    BSlot& sl = bs[(size_t) b];
+    if (sl.wait_t0.time_since_epoch().count() == 0) return;
+    sl.kv_ms += std::chrono::duration<double, std::milli>(Clock::now() - sl.wait_t0).count();
+    sl.kv_work += gap_work_ms - sl.wait_work0;   // the decode work other slots did while this one waited
+    sl.kv_idle += gap_idle_ms - sl.wait_idle0;   // the wait's share of the thread's idle and between-rounds time
+    sl.kv_between += gap_between_ms - sl.wait_between0;
+    sl.kv_lent = sl.kv_lent || sl.wait_lent || card_lent(slot_card(b));
+    sl.wait_t0 = Clock::time_point{};
+    sl.wait_work0 = 0;
+    sl.wait_idle0 = 0;
+    sl.wait_between0 = 0;
+    sl.wait_lent = false;
+}
+
 // One card's slots' round: `act` (all on that card) share the card's rows, and every group runs as one batch on its sessions.
 bool Runtime::batch_round_part(const std::vector<int>& act) {
+    for (const int b : act) gap_wait_end(b);   // the slot runs again: its KV wait (if any) ends and counts into its gap
     static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
     static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
     static const bool rt_on = round_trace || round_trace_all;   // rtrace: the collectors run with either flag on

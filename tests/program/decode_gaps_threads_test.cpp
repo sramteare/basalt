@@ -15,7 +15,7 @@
 
 using namespace basalt::program::serve;
 
-static int g_fail = 0;
+static std::atomic<int> g_fail{0};   // the reader thread can fail too: atomic, so the end reads it without a race
 #define CHECK(c)                                                                          \
     do {                                                                                  \
         if (!(c)) {                                                                       \

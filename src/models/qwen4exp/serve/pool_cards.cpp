@@ -260,6 +260,11 @@ void QfnRuntime::card_loop(int ci) {
                     act.erase(std::remove_if(act.begin(), act.end(),
                                              [this](int b) { return !bs[(size_t) b].active || kv_wait[(size_t) b] != 0; }),
                               act.end());
+                    // a wait for KV room is judged as part of the slot's gap (decode_gaps.hpp): begin it here, on
+                    // this thread and in this round, for every slot the prologue above marked; the loop runs every
+                    // 2 ms nap, and a repeat call for a wait already begun only ORs the lent flag
+                    for (int b = c.first; b <= last; ++b)
+                        if (bs[(size_t) b].active && kv_wait[(size_t) b] != 0) gap_wait_begin(b);
                     if (!act.empty()) {   // all of them ended or wait: skip the round this time
                         if (ci == 0 && bt.bt_windows == 0) {
                             bt_start = Clock::now();
