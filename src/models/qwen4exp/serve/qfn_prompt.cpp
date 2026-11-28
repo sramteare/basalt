@@ -10,6 +10,7 @@ bool QfnRequest::prompt_begin() {
     batch_fatal = false;
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
+    runtime_.mtp.draft_batches = runtime_.mtp.draft_batch_rows = runtime_.mtp.draft_chunks = 0;   // prompt_end reports
     const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's cache and residency: the swaps in flight land and the pending queue uploads
     runtime_.apply_pending(true);
     return runtime_.xq_drain();
@@ -86,18 +87,17 @@ Flow QfnRequest::read_to(int64_t to) {
         return t == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd;
     };
     runtime_.err.clear();
-    std::optional<basalt::program::serve::CardHold> win_hold;
     const bool win = windows_ok(at, to);
-    // the decision precedes the hold on purpose: only this thread admits, so no card 0 slot can turn active between
-    // the check and the hold, or while it is held - a windowed read never yields to the command loop.
-    if (win && runtime_.slot_on_worker(0)) win_hold.emplace(runtime_, 0);
+    // card 0 is not held for the whole read any more: read_windows holds it per window (run → commit → prefill), so
+    // worker 0's rounds fit between the windows.  The flag stays for a windowed read with a card 0 worker: this
+    // thread admits nowhere during the read, so a card 0 slot turning active mid-read is a bug BADM aborts on.
     struct WinReadFlag {
         int& on;
         explicit WinReadFlag(int& x) : on(x) {}
         ~WinReadFlag() { on = 0; }
     };
-    std::optional<WinReadFlag> win_read_flag;   // BADM aborts if a card 0 slot activates while this read holds card 0
-    if (win_hold) {
+    std::optional<WinReadFlag> win_read_flag;
+    if (win && runtime_.slot_on_worker(0)) {
         runtime_.card0_win_read = 1;
         win_read_flag.emplace(runtime_.card0_win_read);
     }
@@ -169,7 +169,10 @@ Flow QfnRequest::read_to(int64_t to) {
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
     runtime_.ov_post = nullptr;
-    if (part_checkpoint(to) && !runtime_.ov_post_done && !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.reads_beside_decoding(), source_at(to))) {
+    // the windows are done and no hold spans here: checkpoint_at names only command-thread state a round never
+    // touches, so it needs no card lock (as `ov_post`).
+    if (part_checkpoint(to) && !runtime_.ov_post_done &&
+        !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.reads_beside_decoding(), source_at(to))) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;
     }
@@ -184,6 +187,10 @@ Flow QfnRequest::prompt_end() {
     if (il_parts > 0)
         basalt::log::info("basalt batch", "the prompt was read in %lld parts, the slots decoding %.0f ms between "
                              "them", (long long) il_parts + 1, il_ms);
+    if (runtime_.mtp_on && runtime_.mtp.draft_chunks > 0)
+        basalt::log::info("basalt batch", "drafter K/V beside the read: %lld batches of up to %lld rows over "
+                             "%lld chunks", (long long) runtime_.mtp.draft_batches,
+                          (long long) runtime_.mtp.draft_batch_rows, (long long) runtime_.mtp.draft_chunks);
     return Flow::proceed;
 }
 

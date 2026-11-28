@@ -38,7 +38,8 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             std::string ke;
             if (!ov_active && ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
             // on a card's round worker (6d8) nothing parks: the fit asks the command thread instead (park_want)
-            const bool fit_ok = kv_fit(u, at + kKvGrowCells, ke, !ov_active, at + 2 * MR + 64, !on_round_worker, b);
+            // F2: no shrink while a prompt or encoder loan holds the cache's tail either: the drain would take those slots
+            const bool fit_ok = kv_fit(u, at + kKvGrowCells, ke, !ov_active && !card0_loan_out, at + 2 * MR + 64, !on_round_worker, b);
             if (park_futile && park_asked == 0)   // once per wait: its park was asked, the service gave nothing, going on
                 basalt::log::info("basalt batch", "slot %d: the command thread's park gave nothing back; going on without it",
                                   b);
@@ -66,6 +67,41 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             }
         }
     return true;
+}
+
+// card 0's round-end summary: the line next_batch_window prints when this thread ran the windows, or card 0's worker
+// prints when it goes idle.  It reads and resets the adaptive tier's counters, but leaves `bt` for the caller.
+void QfnRuntime::print_card0_round_summary() {
+    if (bt.bt_windows == 0) return;
+    const double w = (double) bt.bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+    const double L = (double) g.n_layers;
+    basalt::log::info("basalt batch", "%lld windows, avg %.2f rows, run %.2f ms/window (CUDA0 GPU-reach wait %.2f + "
+                         "CPU experts %.2f) + commit %.2f + draft %.2f; per layer-window: CPU experts %.2f, VRAM hits "
+                         "%.2f, PCIe %.2f; %.1f rows/s over %.0f ms of wall time (admissions included)",
+                 (long long) bt.bt_windows, bt.bt_rows / w, bt.bt_run / w, (ver.ms_wait - bt_wait0) / w,
+                 (ver.ms_pool - bt_pool0) / w, bt.bt_commit / w, bt.bt_draft / w, (drive.d.multi_misses - bt_miss0) / (w * L),
+                 (drive.d.cache_hits - bt_hits0) / (w * L), (drive.d.pcie_experts - bt_pcie0) / (w * L),
+                 1000.0 * bt.bt_rows / std::max(wall, 1e-9), wall);
+    if (batch_adapt) {
+        basalt::log::info("basalt batch adapt", "%lld rounds, %lld swaps queued (%.1f per round), %lld deferred "
+                             "(no free RAM place), %.3f ms/window of host time, peer swaps total %lld",
+                     (long long) ba_rounds, (long long) ba_swaps,
+                     ba_rounds > 0 ? (double) ba_swaps / (double) ba_rounds : 0.0,
+                     (long long) ba_noplace, ba_ms / w,
+                     (long long) (peer.valid() ? peer.swaps() : 0));
+        ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_noplace = 0;
+        ba_ms = 0;
+    }
+    if (bt.bt_slotwin > 0)
+        basalt::log::info("basalt batch spec", "%.2f tokens/window/slot (%.2f slots/window, %.2f rows/window), "
+                             "drafts %lld accepted of %lld, draft %.2f ms/window (%.2f ms/slot-window), %.1f "
+                             "tokens/s", (double) bt.bt_tokens / (double) bt.bt_slotwin, (double) bt.bt_slotwin / w,
+                     bt.bt_rows / w, (long long) bt.bt_dr_acc, (long long) bt.bt_dr_off, bt.bt_draft / w,
+                     bt.bt_draft / (double) bt.bt_slotwin, 1000.0 * (double) bt.bt_tokens / std::max(wall, 1e-9));
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
+        if (!pr.empty()) basalt::log::raw("basalt batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
+    }
 }
 
 // one round of the active slots (the shared rounds): an idle slot is not touched, so it keeps the conversation it holds
@@ -136,42 +172,14 @@ bool QfnRuntime::next_batch_window() {
     // a window whose slots all ended leaves its commit to here; a worker card's commit settles on its own thread
     if (ok)
         for (SlotCard& c : cards) {
-            if (c.card != 0 && card_on_worker(c.card)) continue;
+            if (card_on_worker(c.card)) continue;
             if (!commit_settle(c, ce)) { std::printf("ERR %s\n", ce.c_str()); ok = false; break; }
         }
     basalt::core::progress().busy.store(was_busy);
     if (!ok) return false;
     stats_tick();   // also when a prompt read runs these windows beside it, outside the command loop
-    if (!batch_on_here() && bt.bt_windows > 0) {
-        const double w = (double) bt.bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
-        const double L = (double) g.n_layers;
-        basalt::log::info("basalt batch", "%lld windows, avg %.2f rows, run %.2f ms/window (CUDA0 GPU-reach wait %.2f + "
-                             "CPU experts %.2f) + commit %.2f + draft %.2f; per layer-window: CPU experts %.2f, VRAM hits "
-                             "%.2f, PCIe %.2f; %.1f rows/s over %.0f ms of wall time (admissions included)",
-                     (long long) bt.bt_windows, bt.bt_rows / w, bt.bt_run / w, (ver.ms_wait - bt_wait0) / w,
-                     (ver.ms_pool - bt_pool0) / w, bt.bt_commit / w, bt.bt_draft / w, (drive.d.multi_misses - bt_miss0) / (w * L),
-                     (drive.d.cache_hits - bt_hits0) / (w * L), (drive.d.pcie_experts - bt_pcie0) / (w * L),
-                     1000.0 * bt.bt_rows / std::max(wall, 1e-9), wall);
-        if (batch_adapt) {
-            basalt::log::info("basalt batch adapt", "%lld rounds, %lld swaps queued (%.1f per round), %lld deferred "
-                                 "(no free RAM place), %.3f ms/window of host time, peer swaps total %lld",
-                         (long long) ba_rounds, (long long) ba_swaps,
-                         ba_rounds > 0 ? (double) ba_swaps / (double) ba_rounds : 0.0,
-                         (long long) ba_noplace, ba_ms / w,
-                         (long long) (peer.valid() ? peer.swaps() : 0));
-            ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_noplace = 0;
-            ba_ms = 0;
-        }
-        if (bt.bt_slotwin > 0)
-            basalt::log::info("basalt batch spec", "%.2f tokens/window/slot (%.2f slots/window, %.2f rows/window), "
-                                 "drafts %lld accepted of %lld, draft %.2f ms/window (%.2f ms/slot-window), %.1f "
-                                 "tokens/s", (double) bt.bt_tokens / (double) bt.bt_slotwin, (double) bt.bt_slotwin / w,
-                         bt.bt_rows / w, (long long) bt.bt_dr_acc, (long long) bt.bt_dr_off, bt.bt_draft / w,
-                         bt.bt_draft / (double) bt.bt_slotwin, 1000.0 * (double) bt.bt_tokens / std::max(wall, 1e-9));
-        for (size_t k = 0; k <= stages.size(); ++k) {
-            const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
-            if (!pr.empty()) basalt::log::raw("basalt batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
-        }
+    if (!batch_on_here() && !card_on_worker(0) && bt.bt_windows > 0) {
+        print_card0_round_summary();
         // gpu-mode pool: one more line per replica card, from its own counters (card 0's is the line above; a worker
         // card's own thread prints its line)
         for (size_t ci = 1; ci < cards.size() && !card_on_worker((int) ci); ++ci) {
@@ -407,6 +415,15 @@ int QfnRuntime::init_batch() {
                                  "tier and CUDA%d CPU warm-up off)", replicas[0]->st.dev);
         } else
             basalt::log::info("basalt serve", "pool: card 1 worker off: %s", why.c_str());
+        if (workers[1].ok && basalt::core::exp_flag("pool_worker0", 1) != 0) {
+            workers[0].ok = true;
+            ver.set_cpu_warm(nullptr, nullptr);
+            basalt::log::info("basalt serve", "pool: card 0 worker on (CUDA0 CPU warm-up off)");
+        } else {
+            workers[0].ok = false;
+            const char* why0 = workers[1].ok ? "turned off (--exp pool_worker0=0)" : "card 1's worker is off";
+            basalt::log::info("basalt serve", "pool: card 0 worker off: %s", why0);
+        }
     }
     return 0;
 }

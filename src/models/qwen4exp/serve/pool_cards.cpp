@@ -147,6 +147,21 @@ void QfnRuntime::card_stop(int ci) {
     w.thr.join();
 }
 
+namespace {
+/// The card worker's own prologue samples (this thread only, no lock): the sorted report, then they are cleared
+void report_pro_ms(int ci, std::vector<float>& pro_ms) {
+    std::vector<float> pv = std::move(pro_ms);
+    pro_ms.clear();
+    std::sort(pv.begin(), pv.end());
+    const size_t pn = pv.size();
+    char pb[192];
+    std::snprintf(pb, sizeof pb, "card %d round prologue (elastic K/V, under the card's lock): "
+                  "%zu rounds, max %.2f ms, p95 %.2f ms",
+                  ci, pn, (double) pv.back(), (double) pv[(size_t) ((double) (pn - 1) * 0.95)]);
+    basalt::log::info("basalt batch", "%s", pb);
+}
+}  // namespace
+
 void QfnRuntime::card_loop(int ci) {
     CardWorker& w = workers[(size_t) ci];
     Runtime::on_round_worker = true;   // a failed round logs here instead of writing ERR to stdout
@@ -171,13 +186,14 @@ void QfnRuntime::card_loop(int ci) {
                 if (bs[(size_t) b].active) act.push_back(b);
             if (act.empty()) {   // idle: the round summary, then sleep until a slot is admitted or the quit comes
                 BatchTimes& t = *c.times;
-                if (t.bt_windows > 0) {   // card 0's own summary (the round-end line next_batch_window prints) comes
-                                          // with the step that turns its worker on
-                    print_pool_replica_summary(c.dev, t);
+                if (t.bt_windows > 0) {   // card 0's own round-end summary is the line next_batch_window would print
+                    if (ci == 0) print_card0_round_summary();
+                    else print_pool_replica_summary(c.dev, t);
                     const std::string hr = card_hold_report(ci);
                     if (!hr.empty()) basalt::log::info("basalt batch", "%s", hr.c_str());
                     t.reset();
                 }
+                if (!w.pro_ms.empty()) report_pro_ms(ci, w.pro_ms);   // this thread's own prologue samples
                 w.cv.wait_for(lk, std::chrono::milliseconds(100), [this, &c, &w, last] {
                     if (w.quit) return true;
                     for (int b = c.first; b <= last; ++b)
@@ -188,14 +204,43 @@ void QfnRuntime::card_loop(int ci) {
                 // the elastic K/V prologue for this card's slots, under the same lock as the round: it ends the slots
                 // the expert cache's floor stops (BDONE) and marks the ones that must wait; today's replica cards have
                 // fixed K/V, so it returns true at once and drops nothing
+                const Clock::time_point tp = Clock::now();
                 bool ok = round_prologue(ci, round_err);
+                w.pro_ms.push_back((float) std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
+                if (w.pro_ms.size() >= 4096) {   // F4: a card that never goes idle still reports its samples, and the command thread's holds, as it goes
+                    report_pro_ms(ci, w.pro_ms);
+                    const std::string hr = card_hold_report(ci);
+                    if (!hr.empty()) basalt::log::info("basalt batch", "%s", hr.c_str());
+                }
                 if (ok) {
                     act.erase(std::remove_if(act.begin(), act.end(),
                                              [this](int b) { return !bs[(size_t) b].active || kv_wait[(size_t) b] != 0; }),
                               act.end());
                     if (!act.empty()) {   // all of them ended or wait: skip the round this time
+                        if (ci == 0 && bt.bt_windows == 0) {
+                            bt_start = Clock::now();
+                            bt_wait0 = ver.ms_wait; bt_pool0 = ver.ms_pool;
+                            bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
+                        }
                         ok = batch_round_part(act);
                         if (ok) ok = commit_settle(c, round_err);
+                    } else {   // 6g: every active slot waits (the prologue marked them kv_wait): a round is
+                               // pointless, and taking the lock again at once would spin the thread and starve the
+                               // command thread's CardHolds.  Nap on the card's cv instead: the wait is released, so
+                               // a hold takes the lock whenever it wants.  At most 2 ms; the command thread's
+                               // notifies (loan back, read ended, park service) shorten it when the block clears.
+                        bool any_waiting = false;
+                        for (int b = c.first; b <= last; ++b)
+                            if (bs[(size_t) b].active && kv_wait[(size_t) b] != 0) any_waiting = true;
+                        if (any_waiting) {
+                            const bool blocked = card0_loan_out.load() || ov_active.load();
+                            const int64_t served = park_served.load(std::memory_order_acquire);
+                            w.cv.wait_for(lk, std::chrono::milliseconds(2), [this, &w, blocked, served] {
+                                return w.quit ||
+                                       (blocked && !card0_loan_out.load() && !ov_active.load()) ||
+                                       park_served.load(std::memory_order_acquire) > served;
+                            });
+                        }
                     }
                 }
                 if (!ok) {

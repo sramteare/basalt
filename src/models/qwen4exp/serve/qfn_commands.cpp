@@ -81,13 +81,18 @@ if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K share=F: live v
         {
             if (ba_job) { ba_thr.join(); ba_job = false; }
             std::istringstream kvs(line.substr(10));
+            std::optional<basalt::program::serve::CardHold> hold;
             for (std::string kv; kvs >> kv;) {
                 const size_t eq = kv.find('=');
                 const std::string key = eq == std::string::npos ? kv : kv.substr(0, eq);
                 const double v = eq == std::string::npos ? -1.0 : std::atof(kv.c_str() + eq + 1);
-                if (key == "workers" && v >= 1) pool.set_active_workers((int) v);
-                else if (key == "share" && v >= 0 && v <= 1) sp.set_cpu_share(v);
-                else perr = "PROBE: bad setting " + kv;
+                if (key == "workers" && v >= 1) {
+                    if (!hold) hold.emplace(*this, 0, "probe");
+                    pool.set_active_workers((int) v);
+                } else if (key == "share" && v >= 0 && v <= 1) {
+                    if (!hold) hold.emplace(*this, 0, "probe");
+                    sp.set_cpu_share(v);
+                } else perr = "PROBE: bad setting " + kv;
             }
             if (perr.empty()) std::printf("PROBE end workers=%d\n", pool.active_workers());
         }
@@ -254,6 +259,7 @@ int QfnRuntime::init_after_input() {
     if (const int code = init_memory()) return code;
     if (const int code = capture_windows()) return code;   // gpu-mode pool: init_pool_cards runs in it, before READY
     if (const int code = init_batch()) return code;
+    card_start(0);   // gpu-mode pool: card 0's round thread, when workers[0].ok
     card_start(1);   // gpu-mode pool: card 1's round thread, when pool_worker_gate passed
     return 0;
 }

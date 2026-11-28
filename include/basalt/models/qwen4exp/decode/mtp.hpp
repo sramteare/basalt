@@ -147,6 +147,11 @@ public:
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
     /// Cells [0, cells) of sequence `from` into sequence `to`.
     bool copy_store(int from, int to, int64_t cells, std::string& err);
+    /// Sequence `id` starts here: its store's end is `cells`, the cells the request's prompt/restore actually wrote
+    /// (0 for a fresh prompt).  `note_cells` can only move an end up or restart it far below, so without this a new
+    /// request keeps the previous one's end and its stale pages.  Bounds a dirty range of this sequence's that lies
+    /// past `cells`; pure bookkeeping, under the card's hold like every other store call.
+    void reset_store_end(int id, int64_t cells);
     /// The sequence in store `id` has ended: its deferred rows are dropped, not computed.
     void drop_pending(int id);
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
@@ -179,6 +184,9 @@ public:
 
     double ms_draft = 0, ms_prefill = 0;
     int64_t rounds = 0;
+    /// What Prefill::draft_kv took over since these were zeroed (a read logs and zeroes them): its batch count,
+    /// the largest batch it sized, and the chunks whose drafter K/V it ran (the serve path counts those).
+    int64_t draft_batches = 0, draft_batch_rows = 0, draft_chunks = 0;
 
     /// the prompt path computes this layer's prompt K/V in batches (Prefill::draft_kv): its tensors, its K/V
     /// state, the first cell a round can still read, its device, and a wait for its own stream.  The caller
@@ -192,6 +200,8 @@ public:
     int device() const { return device_; }
     bool idle(std::string& err) {
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+        if (cs2_ && cudaStreamSynchronize(cs2_) != cudaSuccess) { err = "mtp: its second stream failed"; return false; }
+        if (cs3_ && cudaStreamSynchronize(cs3_) != cudaSuccess) { err = "mtp: its prefetch stream failed"; return false; }
         return true;
     }
 

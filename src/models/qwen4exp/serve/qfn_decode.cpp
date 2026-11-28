@@ -487,8 +487,15 @@ Flow QfnRequest::decode() {
     // card 0, held over the whole loop: it samples on ver's bound session (the solo session here, and the first
     // window of a BGEN admission too - in pool mode this loop is the solo path), reads the drafter and resizes
     // the elastic KV (long until 6d splits the loop into per-window holds)
-    const basalt::program::serve::CardHold hold(runtime_, 0);
-    return decode_loop(*this);
+    const basalt::program::serve::CardHold hold(runtime_, 0, "solo_decode");
+    const Flow f = decode_loop(*this);
+    // F3: the loop's last window commits async: settle it while card 0's lock is still held, so the waits in
+    // complete_begin below never touch ver's commit state beside card 0's worker running its slots' rounds
+    if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
+    return f;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

@@ -176,9 +176,28 @@ bool Verifier::warm_graphs(std::string& err) {
     refresh_ar();
     for (int T = 1; T <= max_t_; ++T)
         if (!capture(T, err)) return false;
-    if (slots_.empty()) return true;
-    for (int R = 1; R <= max_t_; ++R)
-        if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    if (!slots_.empty())
+        for (int R = 1; R <= max_t_; ++R)
+            if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    // the doorbell variant too, while every expert is resident: a prompt read that lends experts out must find
+    // its graphs already captured, not capture them inside the decode gaps
+    if (all_resident_ && !ar_forced_) {
+        const bool ar_was_off = ar_off_;
+        ar_off_ = true;
+        int solo = 0, batch = 0;
+        for (int T = 1; T <= max_t_; ++T) {
+            if (exec_nr_[T] == nullptr) ++solo;
+            if (!capture(T, err)) { ar_off_ = ar_was_off; return false; }
+        }
+        if (!slots_.empty())
+            for (int R = 1; R <= max_t_; ++R) {
+                if (exec_bm_.find(bkey(R)) == exec_bm_.end()) ++batch;
+                if (!capture_batch(R, err) || !capture_commit_batch(R, err)) { ar_off_ = ar_was_off; return false; }
+            }
+        ar_off_ = ar_was_off;
+        refresh_ar();
+        basalt::log::info("basalt verify", "captured the doorbell windows too (%d solo, %d batch)", solo, batch);
+    }
     return true;
 }
 

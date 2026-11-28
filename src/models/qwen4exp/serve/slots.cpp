@@ -26,6 +26,90 @@ bool sync_stream(const char* what, cudaStream_t s, std::string& e) {
     }
     return true;
 }
+
+// FNV-1a 64 over finished host bytes: the copy-checksums diagnostic (off unless --exp copy_checksums=1). Each
+// overload hashes the payload only - a vector's size(), a ConversationBuffer's logical size(), never either's
+// capacity or a segment's spare room.
+uint64_t fnv1a(uint64_t h, const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
+    return h;
+}
+uint64_t fnv1a(uint64_t h, const basalt::core::ConversationBuffer& buf) {
+    buf.visit(0, buf.size(), [&](const uint8_t* p, size_t n, size_t) { h = fnv1a(h, p, n); return true; });
+    return h;
+}
+uint64_t fnv1a(uint64_t h, const basalt::core::ConversationBuffer& buf, size_t off, size_t n) {
+    buf.visit(off, n, [&](const uint8_t* p, size_t m, size_t) { h = fnv1a(h, p, m); return true; });
+    return h;
+}
+uint64_t fnv1a(uint64_t h, const basalt::core::CheckpointBytes& v) { return fnv1a(h, v.data(), v.size()); }
+
+// The bytes of the image buffer at page `page`, head `head`, in a per-cell layout: `[page][head][cell in page][row]`
+// (fp16 and int8 codes, int8 scales, q4 blocks - the head_dim fastest, the groups never cross a cell). The row is
+// the buffer's bytes per cell per head, derived from the image metadata: size() = cells * heads * row. False when
+// the buffer is not that shape (a format or a layout this helper does not know).
+bool draft_cell_rows(const basalt::core::ConversationKv& img, const basalt::core::ConversationBuffer& buf,
+                     size_t& page_stride, size_t& row) {
+    if (img.cells <= 0 || img.heads <= 0 || img.page_size <= 0 || buf.size() == 0) return false;
+    if (img.cells % img.page_size != 0) return false;
+    const size_t cell_rows = (size_t) (img.cells / img.page_size);
+    if (buf.size() % cell_rows != 0) return false;
+    const size_t pb = buf.size() / cell_rows;
+    if (pb % (size_t) img.heads != 0) return false;
+    page_stride = pb;
+    row = pb / (size_t) img.heads;
+    return true;
+}
+
+// head = the image's cells [0, upto), tail = [upto, cells): the page-quantized split of the draft image (the
+// split-hash diagnostic, off unless --exp copy_checksums=1). A buffer whose cell rows cannot be derived hashes
+// whole pages below `upto` as head and the last partial page as tail.
+void fnv1a_draft_split(uint64_t& head, uint64_t& tail, const basalt::core::ConversationKv& img,
+                       const basalt::core::ConversationBuffer& buf, int64_t upto) {
+    if (buf.size() == 0 || img.page_size <= 0) return;
+    const int64_t ps = img.page_size;
+    size_t page_stride = 0, row = 0;
+    if (draft_cell_rows(img, buf, page_stride, row)) {
+        const int64_t pages = img.cells / ps;
+        for (int64_t p = 0; p < pages; ++p) {
+            const int64_t c0 = p * ps, c1 = (p + 1) * ps;
+            const int64_t h_hi = std::min(upto, c1);   // head part of the page: cells [c0, h_hi)
+            const int64_t t_lo = std::max(upto, c0);   // tail part of the page: cells [t_lo, c1)
+            for (int64_t h = 0; h < img.heads; ++h) {
+                const size_t base = (size_t) ((uint64_t) ((uint64_t) p * (uint64_t) img.heads + (uint64_t) h) *
+                                               (uint64_t) page_stride);
+                if (h_hi > c0) head = fnv1a(head, buf, base, (size_t) ((uint64_t) (h_hi - c0) * row));
+                if (t_lo < c1) tail = fnv1a(tail, buf, base + (size_t) ((uint64_t) (t_lo - c0) * row),
+                                            (size_t) ((uint64_t) (c1 - t_lo) * row));
+            }
+        }
+        return;
+    }
+    if (buf.size() % (size_t) (img.cells / ps) != 0) return;   // not a page-uniform layout either: leave it unhashed
+    const size_t pb = buf.size() / (size_t) (img.cells / ps);
+    const size_t head_pages = std::min<size_t>((size_t) ((upto + ps - 1) / ps), (size_t) (img.cells / ps));
+    head = fnv1a(head, buf, 0, pb * head_pages);
+    tail = fnv1a(tail, buf, pb * head_pages, pb * ((size_t) img.cells / (size_t) ps - head_pages));
+}
+
+// The --exp draft_copy_exact=1 diagnostic: zero the image's cells [upto, cells), so what the slot's store gets past
+// the prompt's last cell is zeros - never what the main store's last page held from before. A buffer whose cells
+// cannot be laid out on their own is left as it is.
+void zero_draft_tail(basalt::core::ConversationKv& img, basalt::core::ConversationBuffer& buf, int64_t upto) {
+    size_t page_stride = 0, row = 0;
+    if (!draft_cell_rows(img, buf, page_stride, row)) return;
+    const int64_t ps = img.page_size;
+    for (int64_t p = upto / ps; p < img.cells / ps; ++p) {
+        const int64_t t_lo = std::max(upto, p * ps);
+        for (int64_t h = 0; h < img.heads; ++h) {
+            const size_t base = (size_t) ((uint64_t) ((uint64_t) p * (uint64_t) img.heads + (uint64_t) h) *
+                                          (uint64_t) page_stride);
+            buf.visit(base + (size_t) ((uint64_t) (t_lo - p * ps) * row),
+                      (size_t) ((uint64_t) ((p + 1) * ps - t_lo) * row),
+                      [&](uint8_t* q, size_t m, size_t) { std::memset(q, 0, m); return true; });
+        }
+    }
+}
 }  // namespace
 
 // Everything that wrote the solo session (rsp) before a copy reads it, waited for.  Replaces the copy paths' leading
@@ -35,8 +119,13 @@ bool QfnRuntime::rsp_settled(std::string& e) {
     // (ev_commit_go_ on it, verify/commit.cpp), writes the state on its own stream and the lazy GDN layers on it
     // too (apply_lazy re-records the event), so the commit's event covers the window's writes to rsp as well as the
     // commit's - no separate sync of the verifier's compute stream. The pipelined chain's same commit.
-    if (!ver.wait_commit(e)) return false;
-    if (pipe_on && !ver_b.wait_commit(e)) return false;
+    // gpu-mode pool: under card 0's lock: the commit being waited for may be one card 0's worker round queued, so
+    // these waits may wait for that round to end (the round holds the lock; the wait is on its commit event).
+    {
+        const basalt::program::serve::CardHold hold(*this, 0, "rsp_settled");
+        if (!ver.wait_commit(e)) return false;
+        if (pipe_on && !ver_b.wait_commit(e)) return false;
+    }
     // The drafter: the prompt's draft-K/V rows (the prompt path syncs its stream, prefill/draft_kv.cpp) and
     // admit_draft's prefill (prefill.cpp syncs the drafter's stream at its end, with the last window's draft chain
     // queued behind it).  None of it writes rsp, but the draft store's save and copy_store read the state it wrote,
@@ -128,7 +217,7 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
         // 0's lock, and on the legacy copy path (no scope open), which is fine while the hold keeps the round off
         if (batch_spec) {
             const basalt::core::OnDevice on0(0);
-            const basalt::program::serve::CardHold hold(*this, 0);
+            const basalt::program::serve::CardHold hold(*this, 0, "copy_to_slot_draft");
             // the (A) -> (B) check: admit_draft wrote the main store's last cell (for the prompt's last token, the one
             // pairing the first generated token), so its end is `upto` - the same position phase (A) saved the K/V to.
             // A different number means the drafter advanced between them, so img_draft would be from another position.
@@ -137,7 +226,41 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
                 basalt::log::warn("basalt serve", "batch admission: card 0's drafter main store holds %lld cells, the "
                                   "slot copies %lld (slot %d: its draft K/V would be from another position)",
                                   (long long) written, (long long) upto, b);
+            if (!mtp.use_main(e)) return false;
+            if (!mtp.idle(e)) return false;
             if (!mtp.save_store(mtp.main_store(), upto, img_draft, e)) return false;
+        }
+        if (basalt::core::exp_flag("draft_copy_exact", 0) == 1) {   // diagnostic: card 1's draft copy becomes exact:
+            // its cells [upto, the page-rounded end) are zeros by the time (C3) restores img_draft into store j,
+            // whatever the main store's last page held before the prompt's last cell. The checksum line's draft
+            // hashes below reflect the zeroed image, so they verify the change itself.
+            for (basalt::core::ConversationBuffer* p :
+                 {&img_draft.k, &img_draft.v, &img_draft.k_scale, &img_draft.v_scale, &img_draft.pooled})
+                zero_draft_tail(img_draft, *p, upto);
+        }
+        if (basalt::core::exp_flag("copy_checksums", 0) == 1) {   // diagnostic: are the bytes this copy hands the slot
+            // the same between runs? Every image is host-side and final here: (A)'s sync_stream landed ck and imgs,
+            // and save_store's D2H copies (device_copy, and its ring's stream sync) are synchronous.
+            uint64_t hs = 14695981039346656037ULL, hk = hs, hd = hs, dh = hs, dt = hs;
+            for (const basalt::core::CheckpointBytes* s :
+                 {&ck.state_a, &ck.state_b, &ck.state_c, &ck.state_d, &ck.state_e})
+                if (!s->empty()) hs = fnv1a(hs, *s);
+            for (const basalt::core::ConversationKv& img : imgs)
+                for (const basalt::core::ConversationBuffer* p :
+                     {&img.k, &img.v, &img.k_scale, &img.v_scale, &img.pooled})
+                    hk = fnv1a(hk, *p);
+            // draft_head / draft_tail split the draft image at `upto` (the last cell the prompt owns): the head is
+            // what the slot's conversation needs, the tail is the page-quantized remainder of the last page - the
+            // bytes the (B) check warns about.
+            for (const basalt::core::ConversationBuffer* p :
+                 {&img_draft.k, &img_draft.v, &img_draft.k_scale, &img_draft.v_scale, &img_draft.pooled}) {
+                hd = fnv1a(hd, *p);
+                fnv1a_draft_split(dh, dt, img_draft, *p, upto);
+            }
+            basalt::log::info("basalt serve", "copy checksums: slot %d, %lld cells: state %016llx, kv %016llx, "
+                              "draft %016llx, draft_head %016llx, draft_tail %016llx", b, (long long) upto,
+                              (unsigned long long) hs, (unsigned long long) hk, (unsigned long long) hd,
+                              (unsigned long long) dh, (unsigned long long) dt);
         }
         // (C) the slot's card, in three phases the way copy_from_slot's (1a)/(1b)/(3) does it: (C1) the card's
         // lock held short for the producer waits and the inactive check, (C2) the checkpoint and K/V restores
@@ -224,7 +347,7 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
             // the elastic KV changes card 0's cache, so it changes under card 0's lock: the slot backs the
             // copied cells and its room past them, and gives back the rest
             {
-                const basalt::program::serve::CardHold hold(*this, 0);
+                const basalt::program::serve::CardHold hold(*this, 0, "copy_to_slot_kv");
                 if (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)) return false;
             }
             // the copies run unlocked, on this thread's stream and no one else's: the target slot stays inactive
@@ -269,9 +392,12 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
     // line with no gap (harmless today - card 0 has no worker, so the hold locks and records nothing). Taken even
     // when batch_spec is off and there is no copy_store to cover, so `*keep` always holds the target card's lock on
     // a true return.
-    last.emplace(*this, 0);
+    last.emplace(*this, 0, "copy_to_slot_draft");
     if (batch_spec) {   // the draft layer's K/V: card 0's drafter, so under card 0's lock, on the legacy path
         if (!mtp.copy_store(mtp.main_store(), b, upto, e)) return false;
+        // The copy checksums diagnostic logs no card 0 line: the drafter's slot stores are device buffers, and the
+        // only host image is the draft ring's host pool - it mirrors the WORKING store and is refreshed by a
+        // GPU-side kernel, so a host-readable image of slot b's store needs new D2H copies. Card 0 is skipped.
     }
     return true;
 }
@@ -303,7 +429,7 @@ bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
     }
     // card 0's worker parks idle card 0 slots in its round prologue (kv_fit -> park_idle -> park_one): only this
     // hold keeps it from parking this one mid-save, and its device syncs, under the hold, wait for no running round.
-    const basalt::program::serve::CardHold hold(*this, 0);
+    const basalt::program::serve::CardHold hold(*this, 0, "hold_slot");
     const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
         basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
@@ -445,7 +571,7 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
                             // conversation restore writes it - `mtp` is card 0's, so under card 0's lock, with no
                             // scope open: the legacy copy path is right while the hold keeps card 0's round off
             const basalt::core::OnDevice on0(0);
-            const basalt::program::serve::CardHold hold(*this, 0);
+            const basalt::program::serve::CardHold hold(*this, 0, "copy_from_slot_draft");
             if (!mtp.use_main(e)) return false;
             if (!basalt::core::conversation_kv_restore(img_draft, mtp.kv_state(), g, upto, false, e)) return false;
             mtp.wrote(0, upto);

@@ -5,6 +5,11 @@
 namespace basalt::models::qwen4exp::serve {
 
 Flow QfnRequest::complete_begin() {
+    // F3: one hold's scope over the waits, the log line and the timing block: the waits read ver's plain
+    // commit_pending_/lz_pending_, which card 0's worker writes in its windows.  Under the hold the worker sits
+    // between its rounds and its own commits are settled inside the locked round, so these waits find only this
+    // request's commit - the one decode() already settled
+    const basalt::program::serve::CardHold hold(runtime_, 0, "complete");
     // the last commit (set_commit_async): the session is complete before anything reads or copies it
     if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -38,6 +43,9 @@ Flow QfnRequest::complete_begin() {
 }
 
 Request::DoneCounts QfnRequest::done_counts() {
+    // F3: card 0's dispatch counters move with the card's windows on its worker: the snapshot is under its lock.
+    // The file/RAM counters are atomics (expert_source.hpp), so they read fine here and outside the hold
+    const basalt::program::serve::CardHold hold(runtime_, 0, "complete");
     req_hits = runtime_.drive.d.cache_hits - decode_hits0;
     req_look = (runtime_.drive.d.cache_hits + runtime_.drive.d.cache_admitted + runtime_.drive.d.cache_refused) - decode_look0;
     req_offload = runtime_.drive.d.offload_entries - offload0;

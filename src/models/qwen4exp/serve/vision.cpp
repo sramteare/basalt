@@ -5,6 +5,7 @@
 #include "basalt/vision/video.hpp"
 
 #include <future>
+#include <optional>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -173,6 +174,12 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         if (reads_beside_decoding()) r = std::min<int64_t>(r, kLendCapDecoding);
         return r;
     };
+    // F1: the loan's card 0 touches - the room's table reads, the elastic KV give-back, the rows marked away and the
+    // table upload - go under card 0's lock (re-entrant: the holds below nest).  The encoder's compute then runs
+    // unlocked like the prompt loan beside the windows: the cache never evicts (expert_cache.hpp) and rounds and
+    // swaps move only slots its table still marks resident, never the lent tail this arena sits in
+    std::optional<basalt::program::serve::CardHold> enc_lend;
+    enc_lend.emplace(*this, 0, "enc_lend");
     int64_t room = lendable();
     // short of room: the elastic KV gives back the cells no session holds (idle slots first), and the cache
     // maps that VRAM again; the sessions take cells back on demand after the encode
@@ -208,7 +215,9 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     {
         const basalt::program::serve::CardHold hold(*this, 0);   // card 0's residency table: the encoder's slots turn missing
         res_upload();
+        if (!p.lent.empty()) card0_loan_out = true;   // F2: the loan is out: card 0's round prologue keeps the elastic-KV shrink off
     }
+    enc_lend.reset();   // F1: the loan and its table are up: the encoder's streams run without stalling card 0's rounds
     const auto t_lent = Clock::now();
     std::vector<std::string> done;   // the reply lines
     int groups = 0;
@@ -243,6 +252,7 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     vis_enc.detach();
     const auto t_enc = Clock::now();
     // the slots get their experts back from RAM, in the same slots, then the table goes up again
+    const basalt::program::serve::CardHold enc_give(*this, 0, "enc_give");   // F1: the give-back moves the shared cache and table under card 0's lock (the holds below nest)
     for (const auto& [i, slot] : p.lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
@@ -266,6 +276,10 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         const basalt::program::serve::CardHold hold(*this, 0);   // card 0's residency table: the refilled slots turn resident again
         res_upload();
     }
+    const bool loan_was_out = card0_loan_out.load();
+    card0_loan_out = any_loan_out();   // F2: the loan is back: the round prologue's shrink block lifts
+    if (loan_was_out && !card0_loan_out.load())
+        workers[0].cv.notify_one();   // 6g: the shrink is open again: a slot waiting on card 0's worker retries now
     const auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (video)
         basalt::log::info("basalt serve", "video encoder: %d groups of %d tokens in %lld cache slots (%.2f GiB), "

@@ -94,9 +94,11 @@ struct SharedFlag {
 /// runs that card (a null mutex) it locks nothing and records nothing, so the single-card path is untouched. Not
 /// copyable, not movable; build one in place (or in a std::optional) at the site that touches the card.
 /// Re-entrant on one thread: only the outermost hold of a card locks and records, nested holds of it only move the
-/// depth. A card's round thread must never take a non-null hold - it holds its card's lock already - and that aborts.
+/// depth (a nested hold's `site` is ignored). A card's round thread must never take a non-null hold - it holds its
+/// card's lock already - and that aborts. `site` names the call site for card_hold_report; it must be a string
+/// literal (kept, not copied), null counts as "other".
 struct CardHold {
-    CardHold(const Runtime& rt, int card);
+    CardHold(const Runtime& rt, int card, const char* site = nullptr);
     ~CardHold();
     CardHold(const CardHold&) = delete;
     CardHold& operator=(const CardHold&) = delete;
@@ -104,6 +106,7 @@ struct CardHold {
 private:
     const Runtime& rt_;
     const int card_;
+    const char* site_ = nullptr;  // the call site's label for the report, a literal; only the outermost hold records it
     std::mutex* mu_ = nullptr;   // the mutex this hold locked: null for a nested hold, and where no worker runs the card
     int* depth_ = nullptr;       // this thread's nesting depth of `card_`, moved by this hold; null when not tracked
     Clock::time_point t0_{};
@@ -362,6 +365,9 @@ public:
     virtual void card_waiting(int card, int delta) const { (void) card; (void) delta; }
     /// A request was admitted into slot `b`, which continues there: wake the thread running its rounds, if any.
     virtual void slot_admitted(int b) { (void) b; }
+    /// Slot `b` is being activated (called under its card's hold, before it becomes visible as active): a model
+    /// with per-slot round state clears what a cancelled slot may have left behind (qfn_state.hpp).
+    virtual void slot_activating(int b) { (void) b; }
     /// A card's worker thread failed and stopped: the command loop ends the run rather than serving without it.
     virtual bool worker_failed() const { return false; }
     /// gpu-mode pool (6d8): card 0's round worker refused a grow that only parking could fit and asked the command
@@ -373,25 +379,66 @@ public:
     virtual bool worker_running() const { return false; }
     /// The number of cards the slots spread over (gpu-mode pool: the copies of the model); one card: 1.
     virtual int card_count() const { return 1; }
-    /// One command-thread hold of `card`'s lock (`ms` long) recorded for card_hold_report.
-    void note_card_hold(int card, double ms) const {
+    /// One command-thread hold of `card`'s lock (`ms` long, taken at `site`: a literal, null counts as "other")
+    /// recorded for card_hold_report.
+    void note_card_hold(int card, double ms, const char* site) const {
         std::lock_guard<std::mutex> lk(card_holds_mu_);
         if ((int) card_holds_.size() <= card) card_holds_.resize((size_t) card + 1);
-        card_holds_[(size_t) card].push_back((float) ms);
+        card_holds_[(size_t) card].push_back(HoldSample{site, (float) ms});
     }
     /// The command-thread holds of `card`'s lock since the last call, then that card's list is cleared; "" when none.
+    /// The all-sites line, then " | " and the per-site line: log::info writes exactly one line (see log.hpp), so the
+    /// two go in one string joined, not stacked. Sites come ordered by their max, at most 8; one-sample sites show
+    /// their max only.
     std::string card_hold_report(int card) const {
         std::lock_guard<std::mutex> lk(card_holds_mu_);
         if (card < 0 || (size_t) card >= card_holds_.size() || card_holds_[(size_t) card].empty()) return {};
-        std::vector<float> v = card_holds_[(size_t) card];
+        std::vector<HoldSample> v = card_holds_[(size_t) card];
         card_holds_[(size_t) card].clear();
-        std::sort(v.begin(), v.end());
-        const size_t n = v.size();
-        const double p95 = v[(size_t) ((double) (n - 1) * 0.95)];
+        std::vector<float> ms;
+        ms.reserve(v.size());
+        for (const HoldSample& s : v) ms.push_back(s.ms);
+        std::sort(ms.begin(), ms.end());
+        const size_t n = ms.size();
+        const double p95 = ms[(size_t) ((double) (n - 1) * 0.95)];
         char buf[160];
         std::snprintf(buf, sizeof buf, "card %d lock: %zu holds by the command thread, max %.2f ms, p95 %.2f ms",
-                      card, n, (double) v.back(), p95);
-        return buf;
+                      card, n, (double) ms.back(), p95);
+        std::string out = buf;
+        out += " | card ";
+        out += std::to_string(card);
+        out += " lock by site: ";
+        struct SiteStat { const char* site = nullptr; std::vector<float> ms{}; };
+        std::vector<SiteStat> sites;
+        for (const HoldSample& s : v) {
+            SiteStat* st = nullptr;
+            for (SiteStat& x : sites)
+                if (x.site == s.site || (x.site != nullptr && s.site != nullptr && std::strcmp(x.site, s.site) == 0)) {
+                    st = &x;
+                    break;
+                }
+            if (st == nullptr) {
+                sites.push_back(SiteStat{s.site, {}});
+                st = &sites.back();
+            }
+            st->ms.push_back(s.ms);
+        }
+        for (SiteStat& x : sites) std::sort(x.ms.begin(), x.ms.end());
+        std::sort(sites.begin(), sites.end(),
+                  [](const SiteStat& a, const SiteStat& b) { return a.ms.back() > b.ms.back(); });
+        for (size_t i = 0; i < sites.size() && i < 8; ++i) {
+            const SiteStat& x = sites[i];
+            char sb[96];
+            if (x.ms.size() > 1)
+                std::snprintf(sb, sizeof sb, "%s%s %zux max %.2f p95 %.2f", i == 0 ? "" : "; ",
+                              x.site != nullptr ? x.site : "other", x.ms.size(), (double) x.ms.back(),
+                              (double) x.ms[(size_t) ((double) (x.ms.size() - 1) * 0.95)]);
+            else
+                std::snprintf(sb, sizeof sb, "%s%s %zux max %.2f", i == 0 ? "" : "; ",
+                              x.site != nullptr ? x.site : "other", x.ms.size(), (double) x.ms.back());
+            out += sb;
+        }
+        return out;
     }
 
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
@@ -452,8 +499,10 @@ public:
         return busy_s + (busy_on ? std::chrono::duration<double>(Clock::now() - busy_from).count() : 0.0);
     }
     // gpu-mode pool: the command thread's CardHold times on each card's worker lock (grown on demand), for the report
+    /// One recorded hold: the call site's label (a string literal kept, not copied; null: "other") and its ms.
+    struct HoldSample { const char* site; float ms; };
     mutable std::mutex card_holds_mu_{};
-    mutable std::vector<std::vector<float>> card_holds_{};
+    mutable std::vector<std::vector<HoldSample>> card_holds_{};
     int admit_slot{};
     /// a prompt read is going through card 0's verify windows under card 0's hold (qfn_prompt.cpp read_to): BADM
     /// aborts if a card 0 slot activates while it is set.  Command thread only.
@@ -489,7 +538,7 @@ public:
     bool try_next_line(std::string& out);
 };
 
-inline CardHold::CardHold(const Runtime& rt, int card) : rt_(rt), card_(card) {
+inline CardHold::CardHold(const Runtime& rt, int card, const char* site) : rt_(rt), card_(card), site_(site) {
     std::mutex* const mu = rt.card_mutex(card);
     if (mu == nullptr) return;   // no lock, no record, and no depth: a worker starts once, in init_after_input before
                                  // any request, so a nested hold of a card can never see its worker appear mid-thread
@@ -514,7 +563,7 @@ inline CardHold::~CardHold() {
     if (mu_ == nullptr) return;
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0_).count();
     mu_->unlock();
-    rt_.note_card_hold(card_, ms);   // after the unlock: the card lock is never held over the holds mutex
+    rt_.note_card_hold(card_, ms, site_);   // after the unlock: the card lock is never held over the holds mutex
 }
 
 /// The command thread's locks for every card with a worker, in card order (the command thread's locks while a loop

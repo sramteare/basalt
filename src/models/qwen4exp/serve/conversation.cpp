@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/copy_stream.hpp"
 
+#include <optional>
+
 namespace basalt::models::qwen4exp::serve {
 
 ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss) {
@@ -166,7 +168,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         const basalt::core::OnDevice on0(0);   // rsp and card 0's drafter are device 0's
         if (draft0 != nullptr) {
             // (P1) card 0's drafter - its working state, stores and ring - under card 0's lock, no scope open.
-            const basalt::program::serve::CardHold hold(*this, 0);
+            const basalt::program::serve::CardHold hold(*this, 0, "park_p1");
             if (!mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
             // The sync_device equivalent, one wait short of it: the drafter's stream (the only writer of the
             // state saved below; a no-op when empty) and the legacy stream, neither of which stops a round.
@@ -441,6 +443,10 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
 // dispatch calls this between commands and between the worker-slice waits - never inside a copy - so no park can
 // save or unmap a session it is using.  The worker's next prologue retries the grow, as after any wake-up.
 void QfnRuntime::card0_park_service() {
+    const bool loan_was_out = card0_loan_out.load();
+    card0_loan_out = any_loan_out();   // F2: clears a stale flag left by an errored read, so a waiting slot's next prologue may shrink again
+    if (loan_was_out && !card0_loan_out.load())
+        workers[0].cv.notify_one();   // 6g: the read's loan is gone: the waiting slot retries now (a service below wakes it too)
     const int64_t need = park_want.load(std::memory_order_acquire);
     if (need <= 0) return;
     const bool any = park_want_any.load(std::memory_order_relaxed);   // the asks' policy, the old park(any)'s `any`
@@ -449,7 +455,7 @@ void QfnRuntime::card0_park_service() {
     std::string e;
     int64_t given = 0;
     {
-        const basalt::program::serve::CardHold hold(*this, 0);
+        const basalt::program::serve::CardHold hold(*this, 0, "park_service");
         given = park_idle(nullptr, need, any, e);
     }
     // the result, for the asking slots: a service past their park_ask_served mark that gave <= 0 ends their wait.
@@ -639,9 +645,26 @@ int QfnRuntime::init_conversations() {
     sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-        // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = mtp_on && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
-        if (!e.empty() || (mtp_on && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+        if (mtp_on) {
+            // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage).
+            // The hook shrinks the hold to a batch: draft_kv syncs and `wrote`-reports a batch before releasing the
+            // card, and a round may run in between; taking the card back is the hook's own, with use_main's pages.
+            std::optional<basalt::program::serve::CardHold> draft_lock;
+            const auto batch_hold = [&](bool enter, std::string& he) -> bool {
+                if (!enter) { draft_lock.reset(); return true; }
+                draft_lock.emplace(*this, 0, "chunk_draft");
+                return mtp.use_main(he);
+            };
+            const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, batch_hold);
+            if (batched) mtp.draft_chunks++;
+            if (!e.empty()) return false;
+            if (!batched) {   // the drafter's own pass: one hold over all of it, as ever
+                const basalt::program::serve::CardHold draft_hold(*this, 0, "chunk_draft");
+                if (!mtp.use_main(e) || !mtp.prefill(R_rows, nxt.data(), T, p0, e)) return false;
+            }
+        } else if (!e.empty()) {
+            return false;
+        }
         // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
         const int64_t done = p0 + T;
         pp_reached = done;
@@ -667,6 +690,8 @@ int QfnRuntime::init_conversations() {
                 }
                 bool complete = parts.size() == stages.size() + 1;
                 for (const ConvCheckpoint& k : parts) complete = complete && !k.state_a.empty();
+                // checkpoint_at reads and writes only command-thread conversation state and `rsp`, which no round
+                // touches, so it needs no card lock (as `ov_post`).
                 saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
             } else {
                 saved = checkpoint_at(done);

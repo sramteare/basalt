@@ -68,7 +68,7 @@ void Runtime::stats_tick(bool force) {
     {   // expert_map reads and mutates drive's map and reads residency and card 0's cache state, and card_facts reads
         // its cache and every card 0 session's backed K/V cells, which card 0's round worker grows: hold its lock across
         // both. The PCI bus id below is a device call, so it stays outside.
-        const CardHold hold(*this, 0);
+        const CardHold hold(*this, 0, "stats");
         mapped = expert_map(total, homes, routed);
         facts = card_facts();
     }

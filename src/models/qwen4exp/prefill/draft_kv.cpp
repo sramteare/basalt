@@ -23,7 +23,11 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
-                       std::string& err) {
+                       std::string& err, const std::function<bool(bool enter, std::string&)>& batch_hold) {
+    // with a hook the card comes before the first touch of the drafter: `kv_state_rw` below swaps its working store,
+    // which a round's use_store (decode/mtp/batching.cpp) must never do at the same time; an early return false may
+    // leave it held, and the caller's release at the end of its block is right (its fallback then nests its hold)
+    if (batch_hold && !batch_hold(true, err)) return false;
     Impl& m = *impl_;
     // A ring (KV streaming: the drafter's window, page p in slot p % n_slots over a host copy) takes the same appends
     // with its own page table and host copy, as a streamed main layer does; the cells written are those the window can
@@ -66,6 +70,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
         B = std::min<int64_t>(B, ((st.n_slots - 1) * basalt::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
     if (B < 64) return false;
+    mtp.draft_batches += (n - r0 + B - 1) / B;   // what a read beside the slots releases its card lock between
+    mtp.draft_batch_rows = std::max(mtp.draft_batch_rows, B);
     uint8_t* q = m.region;
     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
     float* emb = (float*) carve((size_t) B * Nn * 4);
@@ -110,6 +116,15 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         m.mmq_ctx->run(p, m.cs);
     };
     for (int64_t b0 = r0; b0 < n; b0 += B) {
+        // the first batch came in holding the card (the top's enter); the later ones come back from between the
+        // rounds: take the card, then wait for its store swap's copies (on cs_) before this batch writes on m.cs.
+        // Nothing a round runs rewrites what the batch reads: first_needed()'s prompt_len_/window_ (mtp.hpp:72,
+        // serve/qfn_restore.cpp:317, load/sessions.cpp:602, mtp/load.cpp:207) and the ring's n_slots
+        // (decode/layer.cpp:500,739) are command-thread and setup values; batching.cpp only swaps stores.
+        if (batch_hold && b0 > r0) {
+            if (!batch_hold(true, err)) return false;
+            if (!mtp.idle(err)) return false;
+        }
         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
         for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
@@ -160,8 +175,20 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host);
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
         }
+        if (batch_hold) {   // on the device and reported before the lock goes: a round's store swap copies out only
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {   // the cells written so far
+                err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            mtp.wrote(c0, c0 + nb);
+            if (!batch_hold(false, err)) return false;
+        }
+    }
+    if (batch_hold) {   // every batch synced and reported as it went: the end pass below would repeat both
+        mtp.ms_prefill += ms_since(t0);
+        return true;
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());

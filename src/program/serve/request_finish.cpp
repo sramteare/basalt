@@ -117,7 +117,7 @@ Flow Request::complete() {
         // unlocked, so the card keeps decoding through them.
         std::optional<CardHold> card_hold;
         if (cont && in_slot) {   // the slot holds the prompt already; only its draft K/V is staged
-            card_hold.emplace(runtime_, runtime_.slot_card(runtime_.admit_slot));   // its card must not round over the rebind and the staging
+            card_hold.emplace(runtime_, runtime_.slot_card(runtime_.admit_slot), "badm");   // its card must not round over the rebind and the staging
             slot_state_back(runtime_.admit_slot);
             if (!slot_draft_keep(runtime_.admit_slot)) {
                 basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
@@ -134,7 +134,7 @@ Flow Request::complete() {
             }
             // safety net: a true copy always left the target card's hold in card_hold; take it here if it ever did
             // not, so the activation below is covered the same way.
-            if (cont && !card_hold) card_hold.emplace(runtime_, runtime_.slot_card(runtime_.admit_slot));
+            if (cont && !card_hold) card_hold.emplace(runtime_, runtime_.slot_card(runtime_.admit_slot), "badm");
         }
         if (cont) {
             if (runtime_.slot0_solo() && runtime_.admit_slot == 0) runtime_.live_ok = false;   // the batch windows move the state on
@@ -147,6 +147,7 @@ Flow Request::complete() {
                 basalt::log::error("basalt serve", "a card 0 slot was activated during a windows read under card 0's hold");
                 std::abort();
             }
+            runtime_.slot_activating(runtime_.admit_slot);   // under this card's hold: its round marks start clean (6g)
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);

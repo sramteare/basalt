@@ -52,8 +52,13 @@ public:
     /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another
     /// device, too little scratch), the caller runs the drafter's own pass.  Not bit-identical to that pass: the
     /// drafts may differ, never the target's tokens' logits.
+    /// With `batch_hold` set (a read beside the decoding slots): it is called (true) before the very first touch of
+    /// `mtp` and of every later batch, and (false) after each batch - only between those is card 0 off the lock, so
+    /// a round can run.  A batch is synchronized and its cells `wrote`-reported before (false); (true) must take the
+    /// card back and `mtp.use_main` before it returns.  An early `return false` may leave the card held: the caller
+    /// holds it to the end of its block, and the fallback's own hold nests.
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
-                  std::string& err);
+                  std::string& err, const std::function<bool(bool enter, std::string&)>& batch_hold = {});
     Prefill();
     ~Prefill();
     Prefill(const Prefill&) = delete;

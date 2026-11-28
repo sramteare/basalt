@@ -280,6 +280,13 @@ public:
     std::mutex* card_mutex(int card) const override { return card_on_worker(card) ? &workers[(size_t) card].mu : nullptr; }
     void card_waiting(int card, int delta) const override { if (card >= 0 && card < (int) workers.size()) workers[(size_t) card].waiting += delta; }
     void slot_admitted(int b) override { if (slot_on_worker(b)) workers[(size_t) slot_card(b)].cv.notify_one(); }
+    /// gpu-mode pool (6g): a slot's card cannot see a cancelled slot's stale wait marks as the new conversation's own
+    /// wait (round_prologue keeps an old park_ask_served once kv_wait says "already waiting", kv.cpp's futile-ask
+    /// check).  The activation calls this under the card's hold, before the slot becomes active.
+    void slot_activating(int b) override {
+        if (b >= 0 && b < (int) kv_wait.size()) kv_wait[(size_t) b] = 0;
+        if (b >= 0 && b < (int) park_ask_served.size()) park_ask_served[(size_t) b] = -1;
+    }
     bool worker_failed() const override { for (const CardWorker& w : workers) if (w.failed.load()) return true; return false; }
     bool worker_running() const override {
         for (const CardWorker& w : workers) if (w.on && w.thr.joinable() && !w.failed.load()) return true;
@@ -327,6 +334,9 @@ private:
         std::vector<std::pair<int32_t, int32_t>> lent;
     };
     std::vector<PfPart> pf_parts{};
+    /// gpu-mode pool (F2): does any prompt or encoder loan still hold card 0's cache tail?  The command thread's,
+    /// read and written under its card 0 holds; card 0's round prologue reads `card0_loan_out` (batch.cpp)
+    bool any_loan_out() const { for (const PfPart& p : pf_parts) if (!p.lent.empty()) return true; return false; }
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
@@ -490,6 +500,7 @@ private:
         bool quit = false;                    ///< mu-guarded: the loop ends and card_stop joins the thread
         mutable std::atomic<int> waiting{0};  ///< command-thread CardHolds waiting for mu: the worker yields the lock to them
         std::atomic<bool> failed{false};      ///< its round failed: dispatch ends the run with Flow::error
+        std::vector<float> pro_ms{};          ///< card_loop's own round_prologue times, ms; reported and cleared at idle (this thread only: no lock)
     };
     std::array<CardWorker, 2> workers{};      ///< indexed by card (cards[ci].card); gpu-mode pool supports 2 cards
     /// gpu-mode pool: does card `ci` have a worker running its rounds?  False for a card with no worker record
@@ -531,6 +542,9 @@ private:
     Clock::time_point bt_start{};
     std::atomic<bool> ov_active{false};   // the command thread writes it around an overlapped prompt read; a round's
                                           // prologue (a card worker's too) reads it
+    std::atomic<bool> card0_loan_out{false};   // F2: a prompt or encoder loan holds card 0's cache tail: the command
+                                               // thread sets it under its card 0 holds, and card 0's round prologue
+                                               // keeps the elastic-KV shrink off while a loan is out (batch.cpp)
     std::function<bool ()> ov_post{};   // what the overlapped read's thread does right after its last chunk
     bool ov_post_done{};
 
@@ -620,6 +634,9 @@ private:
     void card_stop(int ci);
     /// gpu-mode pool: card ci's round thread: one round per wake-up under workers[ci].mu (pool_cards.cpp)
     void card_loop(int ci);
+    /// gpu-mode pool: card 0's round-end summary from its round counters and stats: the command thread prints it at a
+    /// round end, or card 0's own worker prints it when that card goes idle
+    void print_card0_round_summary();
     /// the round's elastic K/V prologue (batch.cpp): the active slots of `card` get their next cells backed, the ones
     /// the expert cache's floor stops end here (BDONE), the ones that must wait take kv_wait, which gets that slot's
     /// fresh mark (0 or 1); the caller clears the card's slots' entries first.  Only card 0 has elastic K/V: any other

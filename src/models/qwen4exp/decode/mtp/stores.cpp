@@ -41,6 +41,18 @@ void MtpDrafter::note_cells(int64_t lo, int64_t hi) {
     end = lo + 4 * (int64_t) max_t_ + 64 < end ? hi : std::max(end, hi);
 }
 
+void MtpDrafter::reset_store_end(int id, int64_t cells) {
+    if (id < 0 || store_hi_.empty() || (size_t) id >= store_hi_.size()) return;
+    cells = std::min(std::max(cells, (int64_t) 0), st_.max_cells);   // the cap note_cells puts on a write's end
+    store_hi_[(size_t) id] = cells;
+    // a dirty range that belongs to the store now in the working state and reaches past the new end carries the
+    // request that was here before: its pages go no further than the new request's valid cells
+    if (cur_ == id && dirty_hi_ > cells) {
+        dirty_hi_ = cells;
+        if (dirty_hi_ <= dirty_lo_) dirty_lo_ = dirty_hi_ = 0;
+    }
+}
+
 void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay,
                             int na) {
     // the working state holds every page in place, or with KV streaming its ring (`block % n_slots`), which reaches as
@@ -112,6 +124,7 @@ void MtpDrafter::drop_pending(int id) {
 }
 
 bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::string& err) {
+    if (!idle(err)) return false;
     if (n_stores_ == 0) return conversation_kv_save(out, st_, *g_, cells, false, err);
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
     const int prev = cur_;

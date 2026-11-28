@@ -90,9 +90,8 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 else if (mail.fin) break;
             }
             if (job) {
-                // card 0's lock: the draft work and the checkpoint end in a chunk job never overlap a
-                // worker 0 round; the side thread's sp.run stays unlocked, as it ran beside the windows before
-                const basalt::program::serve::CardHold hold(runtime_, 0);
+                // card 0's lock is taken inside orig_chunk: chunk_draft around the drafter call and chunk_ckpt
+                // around checkpoint_at; the side thread's sp.run stays unlocked, as it ran beside the windows before
                 const auto tj = Clock::now();
                 job();
                 const double jm = std::chrono::duration<double, std::milli>(Clock::now() - tj).count();
@@ -130,6 +129,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         }
         th.join();
         runtime_.ov_active = false;
+        runtime_.workers[0].cv.notify_one();   // 6g: the read is over: a slot waiting on card 0's worker shrinks now
         basalt::log::info("basalt batch", "overlapped prompt read: %lld windows (%.1f ms avg, %.0f ms max) beside "
                              "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",
                      (long long) ov_wins, ov_wins ? ov_win_ms / (double) ov_wins : 0.0, ov_win_max,

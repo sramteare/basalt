@@ -108,7 +108,7 @@ bool QfnRequest::refill_one(PfPart& p, std::string& e) {
 bool QfnRequest::refill(std::string& e) {
     // card 0's cache and residency: beside its worker the refills and the restored rows must not land while a
     // round reads them.  The hold is re-entrant, so the `res_upload` hold below just nests.
-    const basalt::program::serve::CardHold hold(runtime_, 0);
+    const basalt::program::serve::CardHold hold(runtime_, 0, "refill");
     int64_t n_lent = 0, n_parts = 0;
     for (PfPart& p : runtime_.pf_parts)
         if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
@@ -125,6 +125,10 @@ bool QfnRequest::refill(std::string& e) {
         const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's residency table: the refilled slots turn resident again
         runtime_.res_upload();
     }
+    const bool loan_was_out = runtime_.card0_loan_out.load();
+    runtime_.card0_loan_out = runtime_.any_loan_out();   // F2: what this refill gave back lifts the round prologue's shrink block
+    if (loan_was_out && !runtime_.card0_loan_out.load())
+        runtime_.workers[0].cv.notify_one();   // 6g: the shrink is open again: a slot waiting on card 0's worker retries now
     ov_copied = false;
     return true;
 }
@@ -144,7 +148,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     if (runtime_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
     // card 0's cache and residency: the loan's layout, its give-back, the slots marked away and the table upload
     // move the cache while a worker's round is lending it experts
-    const basalt::program::serve::CardHold hold(runtime_, 0);
+    const basalt::program::serve::CardHold hold(runtime_, 0, "lend");
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? runtime_.kRingDecoding : kFullRing);
@@ -248,7 +252,10 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
         p.lent_chunk = want;
     }
-    if (any) runtime_.res_upload();
+    if (any) {
+        runtime_.res_upload();
+        runtime_.card0_loan_out = true;   // F2: a loan is out: card 0's round prologue keeps the elastic-KV shrink off (batch.cpp)
+    }
     return true;
 }
 

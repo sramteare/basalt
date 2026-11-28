@@ -53,6 +53,9 @@ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
 }
 
 bool QfnRequest::restore_begin() {
+    // gpu-mode pool: under card 0's lock: ver's commit being waited for may be one card 0's worker round queued, so
+    // the wait may wait for that round to end (the round holds the lock; the wait is on its commit event)
+    const basalt::program::serve::CardHold hold(runtime_, 0, "restore_begin");
     if (!runtime_.drive.d.usage.empty()) runtime_.sp.route_hist_reset();   // counts this request's prompt rows for the usage seed
     // the last request's final commit may still be running on the verifier's stream (set_commit_async):
     // everything below reads, restores or zeroes the session from other streams and the host (the end of the
@@ -119,7 +122,7 @@ void QfnRequest::validate_incoming() {
 Flow QfnRequest::make_room() {
     // card 0's elastic K/V: the fitting, the other sessions' spare cells, the idle slot's cells - all resize its
     // expert cache while it may be lending to a worker's round
-    const basalt::program::serve::CardHold hold(runtime_, 0);
+    const basalt::program::serve::CardHold hold(runtime_, 0, "make_room");
     // the elastic KV: every cell this request writes is backed before anything (a restore, a slot's copy, the
     // read) writes it
     // (a restore writes the snapshot's whole live K/V, which can be longer than this prompt)
@@ -189,7 +192,7 @@ Flow QfnRequest::restore_image() {
         {
             // (R1) card 0's drafter (runtime_.mtp): the main store, and the snapshot's draft K/V rows into it.  No
             // copy-stream scope is open: with the hold keeping card 0's round off, the legacy copy path is right.
-            const basalt::program::serve::CardHold hold(runtime_, 0);
+            const basalt::program::serve::CardHold hold(runtime_, 0, "restore_r1");
             // the draft layer's K/V goes to the main sequence, which then holds it as written
             if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
@@ -311,6 +314,11 @@ void QfnRequest::draft_begin() {
     if (runtime_.mtp_on) {
         const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's drafter (runtime_.mtp): its main store's ring and request state
         if (resume > 0) runtime_.mtp.kv_restore(resume);
+        // the main store's end follows this request: `resume` cells are valid (a restore wrote them, or the prompt
+        // starts from 0), whatever the request before it left behind.  Only after `kv_restore`: it decides what the
+        // ring physically holds from the old end, and a longer previous request's blocks past `resume` took older
+        // blocks' ring slots (slot `b % n_slots`) - only the old end's `bh` makes it fetch those from the host copy
+        runtime_.mtp.reset_store_end(runtime_.mtp.main_store(), resume);
         runtime_.mtp.set_prompt_len(n);
         runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
     }
