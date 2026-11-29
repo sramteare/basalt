@@ -492,7 +492,7 @@ class ProcessEngine:
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
-            self.wait_lens: list[list[int]] = []        # their prompt lengths
+            self.wait_lens: list[list[int]] = []        # what each has left to read: prompt minus its held prefix
             self.ctl_epoch = 0                          # times ctl was taken
             self.ctl = threading.Lock()                 # one admission or solo request at a time
             self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -1257,8 +1257,9 @@ class ProcessEngine:
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
-        already waiting go first."""
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: what this request still
+        has to read (see `to_read` in `_generate_batched`), which a reading request compares its own prompt against
+        before it gives way. `after_epoch`: let requests already waiting go first."""
         entry = [plen]
         with self.slot_cv:
             self.waiting += 1
@@ -1377,7 +1378,30 @@ class ProcessEngine:
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
-        ok = yield from self._take_control(cancel, size())
+
+        def prefix() -> int:    # the tokens of this prompt a slot already holds FOR IT, as the server's own
+            # bookkeeping knows: what PMATCH matched or one of this request's earlier runs left in a slot (`note`)
+            # while that slot still holds it (its epoch unchanged); else, while PMATCH has not run for this request
+            # (its `meet` empty), the most a free slot owned by its session holds: that is the slot pick_slot would
+            # give it, and the conversation a pass continued from a reply cut short extends. Once PMATCH has run its
+            # answer stands - none of this session's slots holds a start of this prompt (another agent's history,
+            # another branch) - so every later wait reads all of it, rather than naming the same false rest again and
+            # giving another reader way after way. A slot another request took holds nothing for it: meets() zeroes it
+            # (epoch moved) and it is busy or owned by that request now.
+            with self.slot_cv:
+                h = max(meets(), default=0)         # 0 once PMATCH found no start of it: a prompt no slot holds
+                if not meet and session is not None:  # reads all of itself; the fallback is only for before PMATCH
+                    h = max((self.slot_held[b] for b in self.slot_order
+                             if not self.slot_busy[b] and self.slot_owner.get(b) == session and
+                             0 < self.slot_held[b] < size()), default=0)
+                return h
+
+        def to_read() -> int:   # the length a wait for the control lines registers: what this request still has to
+            # read, not the whole prompt - a slot holding its start reads only the rest, and that rest is the wait a
+            # reader is asked to give way to (`_shorter_waiting` compares it against the reader's own length)
+            return max(1, size() - prefix())
+
+        ok = yield from self._take_control(cancel, to_read())
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -1393,7 +1417,7 @@ class ProcessEngine:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, size())
+                    ok = yield from self._take_control(cancel, to_read())
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -1514,14 +1538,14 @@ class ProcessEngine:
                                         return
                             if refresh:
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, size())
+                                    ok = yield from self._take_control(cancel, to_read())
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, size())
+                            ok = yield from self._take_control(cancel, to_read())
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -1539,7 +1563,7 @@ class ProcessEngine:
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch)
+                            ok = yield from self._take_control(cancel, to_read(), after_epoch=ctl_epoch)
                             if not ok:
                                 return
                             holding, born = True, self.gen
