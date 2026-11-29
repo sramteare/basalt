@@ -243,6 +243,9 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 e = "BYIELD: parking the prompt read failed: " + ye;
                 return false;
             }
+            // the park was only declined on this boundary and the read goes on: its buffers are on its own
+            // device memory, so the failed copy cannot hurt the read and the BYIELD is simply not taken
+            park_failed = false;   // (park_read set it; a later failure here is not the request's own)
             basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld%s%s", ys, (long long) q,
                          (long long) n, ye.empty() ? "" : ": ", ye.c_str());
         }

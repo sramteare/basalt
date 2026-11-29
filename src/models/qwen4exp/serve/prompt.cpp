@@ -300,6 +300,7 @@ bool QfnRequest::park_read(int64_t q, int ys, std::string& ye, int64_t chunk) {
     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
     if (!runtime_.copy_to_slot(ys, pre, -1, ye)) {   // a prefix read: nothing follows the copied ids yet
         runtime_.bs[(size_t) ys].cached = false;   // half written
+        park_failed = true;   // the engine stays up over a failed park (park_fatal.hpp): the request ends alone
         return false;
     }
     if (in_slot) {   // the read ran in this slot's own state: its PLE token window goes with it

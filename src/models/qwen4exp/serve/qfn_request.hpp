@@ -132,6 +132,11 @@ private:
     static constexpr double decode_share = 0.5;
     bool beside_{};   ///< this part is read beside the decoding slots: lend() found a chunk worth sharing the card
     bool batch_fatal{};
+    // a BYIELD this read tried to take and could not park (serve/prompt.cpp, park_read; serve/prompt_split.cpp and
+    // serve/prompt_read.cpp through it).  Such a failure is the request's own, not the engine's (park_fatal.hpp):
+    // serve/qfn_prompt.cpp reads this to end only the request with the reason.  A failed loan refill before the
+    // park is NOT marked: it fails on the same cause again in prompt_end's refill, which ends the engine anyway.
+    bool park_failed{};
     int64_t il_parts{};
     double il_ms{};
     // ---- the prompt-time layer split: a part of the prompt longer than a chunk is read across the cards at the start's
