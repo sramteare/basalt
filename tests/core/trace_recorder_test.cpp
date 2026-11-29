@@ -208,8 +208,8 @@ void recorder_end_to_end() {
     push_event(0, old, old + 1000, (uint8_t) Site::batch_window, 999222, -1);
     CHECK(rec.dropped() == 0);
     const uint64_t t1 = rec.request_dump("test");
-    CHECK(t1 != 0);
-    CHECK(rec.request_dump("again") == 0);   // one dump at a time: refused while one is pending or writing
+    CHECK(t1 != 0);   // the one-at-a-time rule is checked in ticket_results, where a refused request cannot
+                      // upset the dumps that come after it
     std::string path, derr;
     bool got = false;
     for (int i = 0; i < 500 && !got; ++i) {   // up to 5 s: the thread wakes within one 20 ms tick
@@ -376,10 +376,37 @@ void ticket_results() {
     std::string err;
     CHECK(rec.start(1.0, dir.string(), err));
     std::string path, derr;
+    // One dump at a time, checked against a dump that may be over by the next call: a test cannot hold the
+    // recorder mid-write, so retry (at most 50 tries) until a second request is refused while the first one is
+    // in flight.  Every busy result is taken, so none of these dumps counts against the kept 8.
+    bool refused_seen = false;
+    for (int i = 0; i < 50 && !refused_seen; ++i) {
+        uint64_t a = 0;
+        for (int k = 0; k < 500 && (a = rec.request_dump("busy")) == 0; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(a != 0);
+        const uint64_t b = rec.request_dump("busy2");   // at once: accepted only if a was already over
+        if (b == 0) refused_seen = true;   // b was refused while a was the waiting or the writing one
+        DumpState as = rec.take_result(a, path, derr);
+        CHECK(as != DumpState::gone);   // a is waiting, being written or just finished: it can never be gone
+        for (int k = 0; k < 500 && as != DumpState::done; ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            as = rec.take_result(a, path, derr);
+        }
+        CHECK(as == DumpState::done);
+        CHECK(fs::exists(path));
+        if (b != 0) {   // a was over when b came, so b's dump runs now: take its result too
+            DumpState bs = rec.take_result(b, path, derr);
+            for (int k = 0; k < 500 && bs != DumpState::done; ++k) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                bs = rec.take_result(b, path, derr);
+            }
+            CHECK(bs == DumpState::done);
+        }
+    }
+    CHECK(refused_seen);
     const uint64_t t1 = rec.request_dump("first");
     CHECK(t1 != 0);
-    CHECK(rec.take_result(t1, path, derr) == DumpState::pending);   // waiting or being written: pending
-    CHECK(rec.request_dump("again") == 0);                          // one dump at a time
     // a request is refused until the previous dump ended, so the request that comes through says the one
     // before it is done - and its result waits untaken under its ticket
     uint64_t t2 = 0;
@@ -399,25 +426,27 @@ void ticket_results() {
     for (int i = 0; i < 500 && rec.take_result(t3, path, derr) != DumpState::done; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(path.find("-third.json") != std::string::npos);
-    // ten dumps with none of their results taken: the first is pushed out of the kept 8, the other nine are there
+    // nine dumps with none of their results taken
     const uint64_t oldest = rec.request_dump("oldest");
     CHECK(oldest != 0);
-    uint64_t later[9];
-    for (int i = 0; i < 9; ++i) {
+    uint64_t later[8];
+    for (int i = 0; i < 8; ++i) {
         uint64_t t = 0;
         for (int k = 0; k < 500 && (t = rec.request_dump("newer")) == 0; ++k)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         CHECK(t != 0);
-        later[i] = t;
+        later[i] = t;   // the request came through: the dump before it is over, its result kept
     }
-    CHECK(rec.take_result(oldest, path, derr) == DumpState::gone);   // pushed out by 8 newer results
-    for (int i = 0; i < 8; ++i)
-        CHECK(rec.take_result(later[i], path, derr) == DumpState::done);   // the eight kept ones
-    for (int i = 0; i < 500 && rec.take_result(later[8], path, derr) != DumpState::done; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));   // the last one, still being written
-    CHECK(fs::exists(path));
+    // the stop comes before the checks: thread_main takes the stop flag and a pending request in one turn under
+    // mx_ and writes that dump before it exits, so the kept results are fixed now - later[0..7], with `oldest`
+    // pushed out by the eighth newer result - and nothing can drop one behind the checks' backs.
     rec.stop();
     CHECK(!rec.running());
+    CHECK(rec.take_result(oldest, path, derr) == DumpState::gone);   // pushed out by 8 newer results
+    for (int i = 0; i < 8; ++i) {   // the eight kept ones, each with its written file
+        CHECK(rec.take_result(later[i], path, derr) == DumpState::done);
+        CHECK(fs::exists(path));
+    }
     fs::remove_all(dir, ec);
 }
 
