@@ -1407,7 +1407,16 @@ size_t hc8_bytes() {
     return g_hc8_bytes;
 }
 
-bool hc_fused_supported() { return dev_info().ok; }
+bool hc_fused_supported() {
+    // --exp sanitize_waits=1: hc_fused_kernel's unbounded cross-CTA spins and mbarrier waits starve a serializing
+    // compute-sanitizer (its initcheck reports stall the run), so the read is off and every caller takes the
+    // per-kernel hyper-connection path instead: dec_hc (record.hpp), dec_draft_hcf (mtp/forward.cpp) and
+    // mid_chain_supported all gate on this.  The exp map is filled by the command line before any thread starts
+    // and read-only after (diag.hpp), so caching it in this static is race-free.  The expression is sanitize_waits()'s
+    // (decode/verify.hpp) copied: a kernel file does not include the decode header.
+    static const bool sanitize = basalt::core::exp_flag("sanitize_waits", 0) == 1;
+    return hc_fused_allowed(dev_info().ok, sanitize);
+}
 void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }

@@ -54,8 +54,10 @@ struct DecMoe;
 
 /// --exp sanitize_waits=1: the verify window runs with no device wait whose producer a serializing compute-sanitizer
 /// can starve (the hand-off is raised before the graph launch, the commit is synchronous, the mid chain and PDL are
-/// off, and doorbell mode is refused at start-up).  Results identical, windows slower.  The exp map is filled by the
-/// command line before any thread starts and read-only after, and the function-local static is initialised once
+/// off, and doorbell mode is refused at start-up).  The waits gate the same values and the model is the same, but
+/// with the hyper-connection read running per kernel the last bits can differ (hc_fused_parity's tolerance), so
+/// tokens can diverge from a flag-off run; windows slower.  The exp map is filled by the command line before any
+/// thread starts and read-only after, and the function-local static is initialised once
 /// (thread-safe since C++11), so reading it from a card worker thread (pool mode) is safe.
 inline bool sanitize_waits() {
     static const bool on = basalt::core::exp_flag("sanitize_waits", 0) == 1;
