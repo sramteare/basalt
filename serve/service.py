@@ -1654,6 +1654,7 @@ class Service:
                         looped = False                  # the wrap is for a repeated token, not the budget
                         loop_soft = False               # the loop guard stopped the engine softly: awaiting its last token
                         loop_soft_at = 0                # the total token count when that soft stop was set
+                        loop_run_n = 0                  # the run length the loop guard fired on, which the log prints
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
@@ -1762,6 +1763,7 @@ class Service:
                                             soft.set()
                                             looped = loop_soft = True
                                             loop_soft_at = n
+                                            loop_run_n = run_n      # the run can break in the window: keep its count
                                         else:
                                             wrap = looped = True      # no soft stop to ask for: STOP and lose the window
                                             break
@@ -1895,7 +1897,11 @@ class Service:
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                # the count the guard fired on: after a soft stop the run can break inside the window
+                                # (the model moves to another token) and run_n would then be that short new run, while
+                                # an engine that ignores the stop streams on and its longer run is what was sent
+                                repeated = max(run_n, loop_run_n)
+                                print(f"[server] thinking repeated one token {repeated} times, ending it", flush=True)
                             else:
                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
                         elif resumed:

@@ -58,6 +58,12 @@ class EndsEngine(LoopEngine):
     THOUGHT = HEAD + "0" * 256 + " ok"
 
 
+class SwitchEngine(LoopEngine):
+    """The run breaks a few tokens after the guard fires and the model moves to another token while still thinking: at
+    the wrap `run_n` is the short new run, not the one that fired the guard."""
+    THOUGHT = HEAD + "0" * 259 + "1" * 40
+
+
 class BriefEngine(LoopEngine):
     """The run ends on its own and the turn ends right after it, in the same window as the guard."""
     THOUGHT = HEAD + "0" * 256
@@ -186,6 +192,24 @@ class LoopSoftWrap(unittest.TestCase):
         self.assertIn(f"thinking repeated one token {self.repeats(b['choices'][0]['message'])} times, ending it", log)
         self.assertNotIn("answer now", log)
         self.assertNotIn("budget reached", log)
+
+    def test_the_log_counts_the_run_that_fired_not_the_one_left_by_a_switch(self):
+        """The model switches token inside the soft window and keeps thinking: the run at the wrap is the new short one,
+        so the line prints the count the guard fired on (the hard break prints what it prints today: no soft stop, no
+        window, `run_n` is still the run that fired)."""
+        self.start(SwitchEngine)
+        loop = self.svc.thinking_loop_tokens
+        code, b, log = self.chat_log(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], HEAD + "0" * (loop + 3) + "1" * 2 + CLOSE, msg["reasoning_content"])
+        self.assertIn(f"thinking repeated one token {loop} times, ending it", log)
+        self.assertEqual(log.count("thinking repeated one token"), 1, log)
+        self.assertEqual(msg["content"], SwitchEngine.ANSWER)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        (_, held), (prompt, _) = self.engine.passes[0], self.engine.passes[1]
+        self.assertEqual(prompt, held + self.tok.encode(REASONING_CLOSE, parse_special=True))
+        self.assert_extends()
 
     def test_a_capped_pass_stops_the_loop_softly(self):
         """The default answer room caps the thinking pass; the loop fires far before that cap, where the soft stop is
