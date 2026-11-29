@@ -59,6 +59,7 @@ protected:
     bool slot_swapped{};
     bool slot_bound{};
     bool solo_req{};
+    bool first_in_batch{};   // gpu-mode pool: the slot's first batch window makes the first token (admission.hpp)
     using SoloBook = Runtime::SoloBook;
     SoloBook solo_book{};
     bool solo_moved{};

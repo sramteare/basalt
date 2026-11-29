@@ -478,15 +478,32 @@ void QfnRequest::decode_end() {
 }
 
 Flow QfnRequest::decode() {
+    if (first_in_batch) {
+        // gpu-mode pool (admission.hpp): the first token comes from the slot's first batch window, so no solo
+        // window runs here: the loop is skipped (decode_loop.hpp) and the warning below has nothing to warn about
+        // - the slots being active is the point.  What is left is decode_loop's host-side setup and its teardown,
+        // plus the drafter rebind and the due peer handoff of decode_begin: those plain verifier/drafter/elastic
+        // KV states belong to card 0's worker rounds too, so they and the commit wait below take a hold - a short
+        // one, not the generation-long solo_decode hold.  read_windows already settled the read's last window
+        // itself (prompt_windows.cpp read_win_wait), and a worker settles its own commit inside its locked round,
+        // so these waits find nothing open here; they stay because complete_begin's waits assume this one ran.
+        const basalt::program::serve::CardHold hold(runtime_, 0, "admit_setup");
+        const Flow f = decode_loop(*this);
+        if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+        return f;
+    }
     // once card 0 runs its rounds on a worker, this hold stalls them for the whole generation: the server's _may_go_solo,
     // stop_when and ctl lock keep a solo generation from starting over an active slot, so a hit here is a server bug
     for (size_t i = 0; i < runtime_.bs.size(); ++i)
         if (runtime_.bs[i].active)
             basalt::log::warn("basalt serve", "solo generation while slot %d is active: card 0's rounds wait for it "
                               "(the server should not do this)", (int) i);
-    // card 0, held over the whole loop: it samples on ver's bound session (the solo session here, and the first
-    // window of a BGEN admission too - in pool mode this loop is the solo path), reads the drafter and resizes
-    // the elastic KV (long until 6d splits the loop into per-window holds)
+    // card 0, held over the whole loop: it samples on ver's bound session (the solo session here - in gpu-mode pool
+    // this loop is the solo path, and a BGEN admission is not in it: first_in_batch above), reads the drafter and
+    // resizes the elastic KV (long until 6d splits the loop into per-window holds)
     const basalt::program::serve::CardHold hold(runtime_, 0, "solo_decode");
     const Flow f = decode_loop(*this);
     // F3: the loop's last window commits async: settle it while card 0's lock is still held, so the waits in

@@ -1,4 +1,5 @@
 // src/program/serve/request_restore.cpp - request restore operations.
+#include "admission.hpp"
 #include "prefix_anchor.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
@@ -75,6 +76,13 @@ Flow Request::restore() {
     slot_b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     in_slot = runtime_.slot0_solo() && slot_b > 0;
     solo_req = in_slot && runtime_.solo_slot > 0;   // decoded here, solo-style, on the slot's own state
+    // gpu-mode pool (admission.hpp admits_first_in_batch): the same for a slot admission read on the solo
+    // session here and copied into the slot at its end: its first token comes from the slot's first batch
+    // window.  False for a plain GEN (no admit_slot), for every request whose read runs in a slot session
+    // (in_slot, the SGEN solo_req included), where there is no replica pool (a layer split decodes solo)
+    // and for a max_new of 1 (its solo window makes the one token and BADM says 0: no copy).
+    first_in_batch = admits_first_in_batch(runtime_.admit_slot, in_slot, runtime_.replica_pool(),
+                                           runtime_.layer_split(), runtime_.admit_max_new);
     if (runtime_.stats.on) {   // the slot's console figures are this request's from here
         runtime_.stats.start(slot_b);
         runtime_.stats_tick(true);

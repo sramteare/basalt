@@ -319,6 +319,8 @@ public:
     Flow run_request() override;
     int batch_check();
     bool slot0_solo() const override { return slot0_is_solo; }
+    bool replica_pool() const override { return pool_mode; }
+    bool layer_split() const override { return !stages.empty(); }
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot % slot_cap.size()]; }   // gpu-mode pool: every card's slots have card 0's contexts
     /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
     bool window_parts(basalt::core::WindowParts& p) const;
@@ -664,7 +666,7 @@ private:
     /// (park_want, kv.cpp) under card 0's lock, wakes the worker, and says what it did
     void card0_park_service() override;
     void enc_command(const std::string& cmd) override;
-    bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e,
+    bool copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t tail_id, std::string& e,
                       std::optional<basalt::program::serve::CardHold>* keep = nullptr) override;
     /// Everything that wrote the solo session (`rsp`) waited for - the verifier's commit event, the drafter's
     /// stream - in place of the admission copy's device sync, which would stop card 0's round streams too (slots.cpp)

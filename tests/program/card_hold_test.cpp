@@ -90,7 +90,7 @@ public:
     bool park_current(size_t, int64_t) override { std::abort(); }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { std::abort(); }
     int64_t slot_context(int) const override { std::abort(); }
-    bool copy_to_slot(int, const std::vector<int32_t>&, std::string&, std::optional<CardHold>*) override {
+    bool copy_to_slot(int, const std::vector<int32_t>&, int64_t, std::string&, std::optional<CardHold>*) override {
         std::abort();
     }
     bool slot0_solo() const override { std::abort(); }

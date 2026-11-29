@@ -172,7 +172,7 @@ basalt::core::SessionState& QfnRuntime::slot_state(int b) {
 }
 
 // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
-bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e,
+bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t tail_id, std::string& e,
                               std::optional<basalt::program::serve::CardHold>* keep) {
     const int64_t upto = (int64_t) ids.size();
     // The hold the function takes for its LAST phase is handed out through `keep` when one is given, so it outlives
@@ -218,8 +218,10 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
         if (batch_spec) {
             const basalt::core::OnDevice on0(0);
             const basalt::program::serve::CardHold hold(*this, 0, "copy_to_slot_draft");
-            // the (A) -> (B) check: admit_draft wrote the main store's last cell (for the prompt's last token, the one
-            // pairing the first generated token), so its end is `upto` - the same position phase (A) saved the K/V to.
+            // the (A) -> (B) check: the main store's end is `upto`, the same position phase (A) saved the K/V to.
+            // A solo-path admission got it from admit_draft's last cell (for the prompt's last token, the one
+            // pairing the first generated token); a first_in_batch admission's read ran to that token itself and
+            // its windows' draft rows end there (request_finish.cpp skips admit_draft for it).
             // A different number means the drafter advanced between them, so img_draft would be from another position.
             const int64_t written = mtp.store_cells(mtp.main_store());
             if (written != upto)
@@ -329,8 +331,13 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, std::strin
             c.mtp->wrote(0, upto);   // the working state goes back to store j on its next use_store
             // this card's drafter never saw the request: as card 0's `draft_begin` does at its start, clear the
             // draft head's extra context rows (the previous reply's notes) and queue this conversation's tokens
-            // the draft subset lacks; `begin_request` switches to its own device
-            const std::vector<int64_t> prompt_ids(ids.begin(), ids.end());
+            // the draft subset lacks; `begin_request` switches to its own device.  A first_in_batch admission's
+            // ids end at the prompt's next-to-last token and `tail_id` is its last one (the request's x, which
+            // its first window feeds): card 0's drafter noted all n tokens at draft_begin (qfn_restore.cpp),
+            // and this one must see the same prompt.  A solo-path admission's live already holds every token
+            // and passes -1, so its list is exactly as before.
+            std::vector<int64_t> prompt_ids(ids.begin(), ids.end());
+            if (tail_id >= 0) prompt_ids.push_back(tail_id);
             c.mtp->begin_request(prompt_ids.data(), (int64_t) prompt_ids.size());
             if (!sync_device("batch admission: device sync failed", e)) return false;
         }

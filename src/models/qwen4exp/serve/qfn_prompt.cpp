@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans, the split.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "../../../program/serve/admission.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -104,7 +105,10 @@ Flow QfnRequest::read_to(int64_t to) {
     int64_t rto = to;
     if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
-        if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
+        // admission.hpp: a first_in_batch read does not fold: fold_p0 = n - 1, so its last window commits the
+        // prompt's last token and the slot's first batch round (which folds no prompt rows) feeds the draft with it.
+        const int64_t f0 = read_fold_p0(first_in_batch, n, p0);
+        if (!runtime_.mtp_on || n - f0 <= runtime_.S_mtp) { rto = f0; fold_p0 = f0; }
     }
     if (win && !refill(runtime_.err)) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());

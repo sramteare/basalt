@@ -1,4 +1,5 @@
 // src/program/serve/request_finish.cpp - request complete operations.
+#include "admission.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -104,12 +105,16 @@ Flow Request::complete() {
         return Flow::error;
     }
     if (runtime_.admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
-        bool cont = ram_out ? false : in_slot ? !cancelled && (int64_t) runtime_.live.size() == p
-                            : !cancelled && produced_n == 1 && runtime_.admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
-                              (int64_t) runtime_.live.size() == p;
+        // admission.hpp: in_slot continues on the slot already holding the prompt alone; first_in_batch after the
+        // copy, the slot's first window making token 1; the solo path only after its GEN 1 token, with more wanted.
+        bool cont = !ram_out && admission_cont(first_in_batch, in_slot, cancelled, (long long) produced_n,
+                                               (long long) runtime_.admit_max_new, finish,
+                                               (int64_t) runtime_.live.size() == p);
         const auto tc0 = Clock::now();
-        // the draft layer's cell for the prompt's last token (it pairs with the first generated one), then its K/V
-        if (cont && !in_slot && !admit_draft()) {
+        // the draft layer's cell for the prompt's last token (it pairs with the first generated one), then its K/V.
+        // Not for first_in_batch: its read ran to the prompt's last token and the slot's first batch round's
+        // draft_seq writes that cell from the last window's pick (slot_session.cpp).
+        if (cont && !in_slot && !first_in_batch && !admit_draft()) {
             basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
             cont = false;
         }
@@ -130,7 +135,10 @@ Flow Request::complete() {
         } else if (cont) {   // cont && !in_slot: the prompt's state copies into the slot on its card
             // copy_to_slot hands its last phase's card hold straight into card_hold, so the card's lock runs from
             // the copy's last phase through the BADM line with no gap.
-            if (!runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err, &card_hold)) {
+            // a first_in_batch's live stops at the prompt's next-to-last token: its x (the last one, which the
+            // slot's first window feeds) goes along so the target card's drafter notes the whole prompt (slots.cpp)
+            if (!runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live,
+                                       first_in_batch ? (int64_t) x : (int64_t) -1, runtime_.err, &card_hold)) {
                 basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
                 runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
                 card_hold.reset();   // a failed copy may have left the card's lock held: drop it at once
@@ -157,7 +165,7 @@ Flow Request::complete() {
             slot_init(sl);
             sl.x = x;
             sl.p = p;
-            sl.produced = in_slot ? 0 : 1;
+            sl.produced = (in_slot || first_in_batch) ? 0 : 1;   // (first_in_batch: token 1 comes from its first window)
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
             sl.ids = runtime_.live;
@@ -187,7 +195,7 @@ Flow Request::complete() {
             if (const std::string sum = runtime_.gaps.take_request_summary(runtime_.admit_slot); !sum.empty()) basalt::log::raw_text(sum);
         }
         if (!ram_out)   // (after ERR the server reads no BADM)
-            std::printf("BADM %d %d\n", runtime_.admit_slot, cont ? (in_slot ? 2 : 1) : 0);   // 2: no token yet
+            std::printf("BADM %d %d\n", runtime_.admit_slot, admission_badm(first_in_batch, in_slot, cont));   // 2: no token yet
         std::fflush(stdout);
         card_hold.reset();   // the slot's card's worker can take its rounds back now BADM is out
         if (cont) runtime_.slot_admitted(runtime_.admit_slot);   // wake the thread running the slot's rounds

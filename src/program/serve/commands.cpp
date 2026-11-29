@@ -211,7 +211,10 @@ Flow Runtime::dispatch() {
         } else if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
-    // request's prompt and first token as a GEN 1, then continues it in that slot
+    // request's prompt, then continues it in that slot: one-GPU and split read the first token too, as a GEN 1,
+    // and BADM says 1; gpu-mode pool with max_new > 1 (admission.hpp first_in_batch) reads to the prompt's last
+    // token and the slot's first window makes the first token, so BADM says 2.  A 1-token pool BGEN keeps the
+    // GEN 1 path: the request answers its token itself and BADM says 0
     if (line.rfind("BSTOP ", 0) == 0) {
         const int b = std::atoi(line.c_str() + 6);
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
@@ -321,8 +324,8 @@ Flow Runtime::dispatch() {
             return Flow::next;
         }
         admit_slot = (int) b;
-        admit_max_new = mn;
-        line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
+        admit_max_new = mn;   // >= 1 by the check above; a pool BGEN is first_in_batch only for > 1 (admission.hpp)
+        line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;   // a first_in_batch request runs no solo window of it
     }
     between_requests(line);
     if (line == "QUIT") return Flow::quit;
