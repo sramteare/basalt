@@ -140,6 +140,15 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one).
 
+## Flight recorder: `POST /v1/trace`
+
+With `--trace-ring`, the engine keeps its last seconds of trace events in RAM. `POST /v1/trace` (no body, or `{}`) asks for
+a dump and answers `200 {"path": FILE}`: the JSON file opens in [ui.perfetto.dev](https://ui.perfetto.dev). The dump works
+also while a request decodes; it needs no gap between requests. A refusal answers `409` with the reason (the recorder is
+off without `--trace-ring`, or a dump is still being written), `503` when the engine cannot be asked and `504` when it did
+not answer in time. `basalt-server --debug` turns the recorder on for every model; `--trace-dir` says where the dumps go,
+and `--trace-gap-ms` lets a long decode gap dump it on its own ([diagnostics](configuration/diagnostics.md)).
+
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
