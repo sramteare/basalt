@@ -338,10 +338,12 @@ int QfnRuntime::init_prompt() {
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
 
-    // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
+    // a cache too small to lend the prompt path's buffers would make it allocate them on top - on a card
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
-    // chunk is the largest one every participant can lend (a smaller chunk only reads slower)
-    if (pf_borrow && d_res != nullptr) {
+    // chunk is the largest one every participant can lend (a smaller chunk only reads slower).
+    // --exp sanitize_waits=1: a read lends its buffers from the cache's tail, which takes the tail's experts out
+    // of VRAM for the read's whole time: the prompt path allocates its own buffers instead (the no-loan path)
+    if (pf_borrow && d_res != nullptr && !basalt::core::sanitize_waits()) {
         pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
         for (auto& st : stages)
             pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
@@ -553,7 +555,9 @@ int QfnRuntime::init_prompt() {
 
     // its buffers' and the hand-off buffers' size; a larger chunk reads on CUDA0
     split_chunk_max = read_cap();
-    split_ready = split_stages >= 2 && !pstages.empty();
+    // --exp sanitize_waits=1: a split stage reads its chunks from buffers lent out of its card's cache tail;
+    // with no loans there is nothing to split, so the reads stay on the primary GPU with its own buffers
+    split_ready = split_stages >= 2 && !pstages.empty() && !basalt::core::sanitize_waits();
     // the longest chunk every stage's lent slots hold beside its weights and session: the prompt buffers of a chunk grow
     // with the expert format, so a card may take only a shorter chunk than the main card reads
     if (split_ready && split_chunk_max >= 4096) {

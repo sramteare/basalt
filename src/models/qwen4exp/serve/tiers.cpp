@@ -271,6 +271,9 @@ void QfnRuntime::rank_once(std::vector<Swap>& swaps, size_t room) {
 }
 
 bool QfnRuntime::adapt() {
+    // --exp sanitize_waits=1: a round moves experts between RAM and VRAM, and while one is in flight the residency
+    // table has experts out of VRAM: the doorbell window needs the host mid-graph, so the tier stays as started
+    if (basalt::core::sanitize_waits()) return true;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
     std::vector<Swap> swaps;
     rank_swaps(swaps, false);
@@ -354,6 +357,9 @@ void QfnRuntime::xq_settle() {
 
 // `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
 bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
+    // --exp sanitize_waits=1: the round's staged swaps take experts out of VRAM while they are in flight; the
+    // xq queue stays empty, so xq_advance and xq_drain have nothing to do
+    if (basalt::core::sanitize_waits()) return true;
     xq_settle();
     std::vector<Swap> swaps;
     if (ranked != nullptr) swaps.swap(*ranked);

@@ -31,6 +31,12 @@ void QfnRuntime::save_profile(const char* why) {
 // dropped; the adaptive tier's settings apply to the requests that follow.  Only slots whose expert differs
 // are copied, in rounds of as many as the RAM copy has free places for.
 bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
+    // --exp sanitize_waits=1: the probe moves experts between RAM and VRAM; the doorbell window needs the host
+    // mid-graph, so the command fails instead of swapping
+    if (basalt::core::sanitize_waits()) {
+        e = "--exp sanitize_waits=1: the PROBE adapt would take experts out of VRAM (the doorbell window needs the host mid-graph)";
+        return false;
+    }
     const auto t0 = Clock::now();
     if (drive.d.usage.empty() || !adapt_fast || host_res.empty()) {
         e = "PROBE adapt: needs the adaptive tier on the main card (--adapt-every and --adapt-swaps above 0, "

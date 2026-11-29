@@ -92,7 +92,12 @@ int decode(Context& context) {
         // CS-T: the file tier since the decode began (the prompt path's copies are before this)
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();
         const uint64_t fall0 = src.file_read_bytes();
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !basalt::core::sanitize_waits())
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        else if (o.adapt_every > 0 && o.adapt_swaps > 0)
+            // --exp sanitize_waits=1: a round evicts experts while its copies are in flight, which is exactly the
+            // residency gap the doorbell window exists for; the run keeps the tier as loaded instead
+            basalt::log::info("basalt generate", "sanitize_waits: adaptive rounds are off, the tier stays as loaded");
         int64_t swaps_total = 0;
         double ms_adapt = 0;
         cudaStream_t adapt_stream = nullptr;

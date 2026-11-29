@@ -23,6 +23,12 @@ void QfnRuntime::enc_command(const std::string& cmd) {
         std::fflush(stdout);
     };
     if (!o.vision_in_engine) { reply_err("this engine was started without --vision"); return; }
+    // --exp sanitize_waits=1: the encoder reads into an arena lent from the cache's tail, which takes the tail's
+    // experts out of VRAM while it runs: the doorbell window needs the host mid-graph, so it is refused
+    if (basalt::core::sanitize_waits()) {
+        reply_err("--exp sanitize_waits=1: the image encoder would take experts out of VRAM (the doorbell window needs the host mid-graph)");
+        return;
+    }
     const bool video = cmd.rfind("ENCV ", 0) == 0;
     if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
         reply_err("the in-engine image encoder needs one GPU's expert cache with a prompt lend region");

@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "kv_park_policy.hpp"
 #include "qfn_state.hpp"
+#include "kv_shrink_guard.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -392,6 +393,13 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         // whole tail segments: everything from the first one at or past `keep` goes
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
+        // --exp sanitize_waits=1: a shrink that uncovers an expert takes it out of VRAM, and the doorbell window
+        // needs the host mid-graph: refuse like the floor does (kv_short - the request ends, the engine runs on)
+        if (basalt::core::sanitize_waits() && shrink_loses_experts(host_res, xcache.slots_after_shrink(keep))) {
+            kv_short = true;
+            e = "--exp sanitize_waits=1: the elastic KV grow would take experts out of VRAM (the doorbell window needs the host mid-graph)";
+            return false;
+        }
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;
         const int64_t live = xcache.slots();

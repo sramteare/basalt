@@ -94,6 +94,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     refresh_ar();
+    if (!no_doorbell(err)) return false;   // --exp sanitize_waits=1: a gap is an error, never the doorbell graph
     if (!capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -122,7 +123,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     ms_host += ms_since(t0);
     if (prof_on_) decode_gaps().verify_end = 0;   // set again only by a collected window
-    const Clock::time_point tl = Clock::now();
+    Clock::time_point tl = Clock::now();
     DecodeEvents& dev = decode_events();
     dev.stamp(5);
     if (next_ == nullptr && dev.on) { dev.next_window(); dev.record(DecodeEvents::kVerifyPre, cs_); }
@@ -141,6 +142,19 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     set_head_keep(head_keep());
     if (!hs_launch(T, err)) return false;
+    // sanitize_waits: a serializing compute-sanitizer does not return from the launch while the graph runs, so the
+    // hand-off goes up BEFORE it and the layer-1 wait finds the flag already raised.  Rewriting h_ple_/h_flag_ here
+    // is safe: the previous window has ended (this window's stage_inputs already reset the words and nothing reads
+    // them before the launch), and the next window's stage_inputs resets them again.  Same host work, only earlier.
+    if (handoff_before_launch(sanitize_waits(), ar_on())) {
+        if (do_ple) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            ms_host += ms_since(tp);
+        }
+        ar_handoff();
+        tl = Clock::now();   // the hand-off is host work: ms_launch keeps covering only the graph launch
+    }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
@@ -179,12 +193,14 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.early_sample = early_sample;
     fl_.probe = probe;
     if (ar_on()) {
-        if (do_ple) {
-            const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
-            ms_host += ms_since(tp);
+        if (!handoff_before_launch(sanitize_waits(), ar_on())) {   // sanitize_waits: already handed off before the launch
+            if (do_ple) {
+                const Clock::time_point tp = Clock::now();
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+                ms_host += ms_since(tp);
+            }
+            ar_handoff();
         }
-        ar_handoff();
     } else {
     // the side branch of layer 1's PLE projections waits for the rows alone
     const bool ple_early = ple_side_ && do_ple;

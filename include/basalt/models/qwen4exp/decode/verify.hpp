@@ -24,6 +24,7 @@
 #include <functional>
 #include <cstdio>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -50,6 +51,26 @@ class LoadPlan;
 class NativeHead;
 class PeerExperts;
 struct DecMoe;
+
+/// --exp sanitize_waits=1: the verify window runs with no device wait whose producer a serializing compute-sanitizer
+/// can starve (the hand-off is raised before the graph launch, the commit is synchronous, the mid chain and PDL are
+/// off, and doorbell mode is refused at start-up).  Results identical, windows slower.  The exp map is filled by the
+/// command line before any thread starts and read-only after, and the function-local static is initialised once
+/// (thread-safe since C++11), so reading it from a card worker thread (pool mode) is safe.
+inline bool sanitize_waits() {
+    static const bool on = basalt::core::exp_flag("sanitize_waits", 0) == 1;
+    return on;
+}
+
+/// Whether commit() may return before its graph has finished: only a single-GPU session, and never under
+/// sanitize_waits (the async commit's finisher waits on the commit graph running concurrently on another stream).
+inline bool commit_async_wanted(bool multi_gpu, bool sanitize) { return !multi_gpu && !sanitize; }
+inline bool commit_async_wanted(bool multi_gpu) { return commit_async_wanted(multi_gpu, sanitize_waits()); }
+
+/// --exp sanitize_waits=1: the hand-off must go BEFORE the launch, since the serializing sanitizer does not return
+/// to the host while the graph runs and the graph's layer-1 wait reads the hand-off flag.  Off, the hand-off stays
+/// after the launch, as today.  One decision for both windows: run_begin and run_slot_segs order it the same way.
+inline bool handoff_before_launch(bool sanitize, bool ar) { return sanitize && ar; }
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -379,6 +400,13 @@ public:
     /// Whether the windows run the doorbell graph: refresh_ar's ar_off_, true when the residency table has an
     /// expert of [lb_, le_) out of VRAM (capture.cpp).  The window's own thread reads and writes it.
     bool doorbell_mode() const { return ar_off_; }
+    /// --exp sanitize_waits=1: no window may run the doorbell graph, so a residency gap that refresh_ar() found
+    /// is an error where the window would launch, not a mode to launch in.  True (proceed) with the flag off.
+    bool no_doorbell(std::string& err) const {
+        if (!ar_off_ || !sanitize_waits()) return true;
+        err = "--exp sanitize_waits=1: the residency gap would take experts out of VRAM (the doorbell window needs the host mid-graph)";
+        return false;
+    }
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();

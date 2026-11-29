@@ -129,6 +129,11 @@ void QfnRuntime::sleep_command(bool down, std::string& verr) {
         verr = "gpu-mode pool: SLEEP moves only the main card's cache; not supported in pool mode yet";
         return;
     }
+    if (basalt::core::sanitize_waits()) {   // --exp sanitize_waits=1: refuse before anything sleeps: SLEEP shrinks
+                                            // the cache to its floor, which takes the tail's experts out of VRAM
+        verr = "--exp sanitize_waits=1: the SLEEP shrink would take experts out of VRAM (the doorbell window needs the host mid-graph)";
+        return;
+    }
     std::string perr, reply, uerr;
     const auto tp = Clock::now();
     const bool repin = !down && src.complement_unpinned();

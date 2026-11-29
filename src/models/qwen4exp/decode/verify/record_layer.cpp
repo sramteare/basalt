@@ -130,8 +130,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the recurrence and the output projection, bitwise the kernels it replaces
     bool mid_ok = false;
     MidChainArgs ma;
-    if (dec_hc && read_q8 && router_multi && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
-        n <= v_.mid_max_t_ && N == 2560 && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
+    // sanitize_waits: the mid chain is a persistent kernel whose waits need all its CTAs resident at once, which a
+    // serializing sanitizer starves; the per-kernel path below gives the same bits (mid_chain_parity).
+    if (!sanitize_waits() && dec_hc && read_q8 && router_multi && !is_qsa_layer(g, l) && !v_.prof_on_ &&
+        !v_.batch_rec_ && !gs_split && n <= v_.mid_max_t_ && N == 2560 && dec_gdnf_mode() != 0 &&
+        (dense_tc_mask() & 4)) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
                         *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),

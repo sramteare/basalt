@@ -374,6 +374,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; }
     }
+    if (sanitize_waits()) {   // --exp sanitize_waits=1: the window must run with no producer-starvable wait
+        bool all_now = all_resident_ && hits.h_res != nullptr;
+        for (int64_t l = lb_; all_now && l < le_; ++l) {
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                if (hits.h_res[l * g.n_expert + e] < 0) { all_now = false; break; }
+            }
+        }
+        if (!all_now) {   // refresh_ar would fall the window back to doorbell mode, which the sanitizer deadlocks on
+            err = "--exp sanitize_waits=1 needs every expert resident (the doorbell window needs the host mid-graph)";
+            return false;
+        }
+        pdl_off_ = true;   // every window graph is then captured without programmatic dependent launches
+        static const bool sw_logged = [] {
+            basalt::log::info("basalt verify", "sanitize_waits: hand-off before launch, commit sync, mid chain off, PDL off");
+            return true;
+        }();
+        (void) sw_logged;
+    }
     if (!dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) count.used / 1048576.0,

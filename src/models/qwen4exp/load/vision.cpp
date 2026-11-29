@@ -177,7 +177,9 @@ int vision(Context& context) {
         return 1;
     }
 
-    basalt::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
+    // see Verifier::set_commit_async; never async under --exp sanitize_waits=1 (its finisher waits on the commit
+    // graph running concurrently on another stream, which a serializing sanitizer starves)
+    basalt::core::Verifier::set_commit_async(basalt::core::commit_async_wanted(multi_gpu));
 
     context.ple_table = &ple_table;
     context.vis_enc = &vis_enc;

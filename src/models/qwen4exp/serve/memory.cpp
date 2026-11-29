@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "kv_shrink_guard.hpp"
 
 #include "basalt/core/host_plan.hpp"
 
@@ -132,6 +133,12 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
         if (keep < floor_b) {
             keep = floor_b;
             note = " (the cache keeps its smallest size: the prompt path's buffers)";
+        }
+        // --exp sanitize_waits=1: the shrink uncovers experts that keep their RAM homes (home_given_up passes
+        // them) and so takes them out of VRAM: the doorbell window needs the host mid-graph, so it refuses
+        if (basalt::core::sanitize_waits() && shrink_loses_experts(host_res, xcache.slots_after_shrink(keep))) {
+            e = "--exp sanitize_waits=1: the VRAM command would take experts out of VRAM (the doorbell window needs the host mid-graph)";
+            return false;
         }
         if (!home_given_up(xcache.slots_after_shrink(keep), e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
         // the homes are committed by now: whatever the shrink left or took is followed from the cache itself

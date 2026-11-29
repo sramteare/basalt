@@ -51,6 +51,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             return false;
         }
     refresh_ar();
+    if (!no_doorbell(err)) return false;   // --exp sanitize_waits=1: a gap is an error, never the doorbell graph
     if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -149,6 +150,9 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (handoff_before_launch(sanitize_waits(), ar_on()))
+        ar_handoff();   // --exp sanitize_waits=1: the graph's layer-1 wait must find the flag already raised;
+                        // stage_batch gathered h_ple_ and reset the flag words, and the previous window ended
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -157,7 +161,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer: with all experts resident
                                                      // this loop (and its ms_wait and ms_pool) does not run; the window's
                                                      // GPU time is the end-of-window sync, counted in ms_sync
-    if (ar_on()) ar_handoff();
+    if (ar_on() && !handoff_before_launch(sanitize_waits(), ar_on())) ar_handoff();   // flag off: after the launch, as today
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
