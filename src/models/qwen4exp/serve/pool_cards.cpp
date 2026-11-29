@@ -7,6 +7,14 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+// the pool card trace ids and their naming call: extension sites 32..34, the card threads' NVTX category base,
+// defined in shared code beside CardHold (src/program/serve/card_trace.hpp, reached through qfn_state.hpp -> state.hpp)
+using basalt::program::serve::card_lock_wait;
+using basalt::program::serve::card_lock_hold;
+using basalt::program::serve::card_round;
+using basalt::program::serve::kCardCategory0;
+using basalt::program::serve::name_card_sites;
+
 int QfnRuntime::init_pool_cards() {
     if (!pool_mode || o.batch <= 0) return 0;
     for (size_t ci = 0; ci < replicas.size(); ++ci) {
@@ -138,6 +146,8 @@ void QfnRuntime::print_pool_replica_summary(int dev, const BatchTimes& t) {
 void QfnRuntime::card_start(int ci) {
     CardWorker& w = workers[(size_t) ci];
     if (!w.ok) return;
+    name_card_sites();   // trace: name the pool's trace sites on the command thread, before any card worker is
+                         // started and can use them (name_site is first-wins, so a repeat call is a no-op)
     w.on = true;
     w.thr = std::thread([this, ci] { card_loop(ci); });
     basalt::log::info("basalt serve", "pool: card %d worker started (slots %d-%d on CUDA%d)", ci,
@@ -173,6 +183,21 @@ void report_pro_ms(int ci, std::vector<float>& pro_ms) {
 void QfnRuntime::card_loop(int ci) {
     CardWorker& w = workers[(size_t) ci];
     Runtime::on_round_worker = true;   // a failed round logs here instead of writing ERR to stdout
+    basalt::core::trace::bind_lane(1 + ci);   // trace: ring lane 1+ci (lane 0 is the command thread; 1..15 are the
+                                              // reserved worker lanes).  This thread pushes into that lane's ring from
+                                              // here on, so it must be joined before the recorder frees the rings:
+                                              // Runtime::trace_error_dump calls stop_round_threads() before rec.stop()
+                                              // (runtime.cpp:91-92), and ~QfnRuntime calls stop_round_threads() before
+                                              // ~Runtime stops the recorder (state.hpp:138-141)
+    // trace: this thread's NVTX category name: one per card worker, sized to the workers array (a new card's worker
+    // adds its name to the table too, or this assert fires)
+    static constexpr const char* const kCardNames[] = {"card 0", "card 1"};
+    static_assert(sizeof kCardNames / sizeof kCardNames[0] == sizeof workers / sizeof workers[0],
+                  "pool card trace: one NVTX category name per card worker");
+    basalt::core::trace::bind_category(kCardCategory0 + (uint32_t) ci, kCardNames[(size_t) ci]);
+    basalt::core::trace::Recorder::get().name_lane(
+        1 + ci, "card " + std::to_string(ci));   // trace: the lane name in the ring dumps (a no-op string-wise if the
+                                                 // recorder never runs; the name is kept under the recorder's mutex)
     if (cudaSetDevice(cards[(size_t) ci].dev) != cudaSuccess) {
         basalt::log::error("basalt batch", "card %d worker: CUDA%d could not be set: the worker stopped",
                            ci, cards[(size_t) ci].dev);
@@ -205,7 +230,16 @@ void QfnRuntime::card_loop(int ci) {
         std::string rt_line;
         if (card_fair) w.wants.fetch_add(1, std::memory_order_relaxed);   // card_fair: this worker now wants w.mu (a giving-way CardHold reads it)
         {
-            std::unique_lock<std::mutex> lk(w.mu);
+            // trace: try first, so an uncontended acquire records no card_lock_wait range (CardHold's rule: a Span
+            // only over a real wait).  Equivalent for std::mutex: try_lock either takes it (what the plain
+            // constructor did at once) or fails, and the lock() below then waits for it exactly as before
+            std::unique_lock<std::mutex> lk(w.mu, std::try_to_lock);
+            if (!lk.owns_lock()) {   // this round really waits for w.mu: its card_lock_wait Span covers that wait and
+                                     // the scoped block ends it right after the lock is held (Span's dtor ends it once
+                                     // on any path out of the block)
+                const basalt::core::trace::Span wait(card_lock_wait, ci);
+                lk.lock();
+            }
             // decode gaps (decode_gaps.hpp): the acquire wait counts when the between-rounds span gap_between_ms counts
             // too (round_end_ set); the exception is the iteration that goes idle: it resets round_end_ below, reaching no judged gap
             if (round_end_.time_since_epoch().count() != 0)
@@ -300,11 +334,15 @@ void QfnRuntime::card_loop(int ci) {
                         }
                         if (round_end_.time_since_epoch().count() != 0)
                             gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
-                        ok = batch_round_part(act);
-                        round_end_ = Clock::now();   // the round ends on the way out, at every return path
-                        if (ok) {
-                            if (rt) rt_ts = Clock::now();
-                            ok = commit_settle(c, round_err);
+                        {   // trace: one card round as a nesting Scope: batch_round_part and its commit settle both
+                            // end inside the block, on the one thread that opened it, so the NVTX push/pop nests
+                            const basalt::core::trace::Scope round(card_round, nullptr, (int64_t) act.size());
+                            ok = batch_round_part(act);
+                            round_end_ = Clock::now();   // the round ends on the way out, at every return path
+                            if (ok) {
+                                if (rt) rt_ts = Clock::now();
+                                ok = commit_settle(c, round_err);
+                            }
                         }
                         if (rt && ok) {   // rtrace: the round's parts, and the line when round, gap or slot_gap crosses the bar
                             const Clock::time_point te = Clock::now();
@@ -431,7 +469,12 @@ void QfnRuntime::card_loop(int ci) {
         // fair hand-off: a worker that unlocks and relocks at once starves the command thread (std::mutex is not
         // fair); stand aside while a CardHold of this card waits for the lock
         const Clock::time_point y_t0 = Clock::now();   // decode gaps: standing aside is part of this worker's wait for w.mu (two clock reads a round, ~20 ns each)
-        while (w.waiting.load() > 0) std::this_thread::yield();
+        if (w.waiting.load() > 0) {   // trace: standing aside for a waiting CardHold is part of this worker's wait
+                                      // for the next round's lock, so it is a card_lock_wait Span too - only when the
+                                      // loop really waits (CardHold's rule: a Span only over a real wait)
+            const basalt::core::trace::Span aside(card_lock_wait, ci);
+            while (w.waiting.load() > 0) std::this_thread::yield();
+        }
         // decode gaps (decode_gaps.hpp): the yield counts when the between-rounds span gap_between_ms counts too
         // (round_end_ set); the exception is the iteration that goes idle: it resets round_end_ above, reaching no judged gap
         if (round_end_.time_since_epoch().count() != 0)

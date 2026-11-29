@@ -1,7 +1,8 @@
 // tests/program/card_hold_test.cpp - a CPU-only stress test of the command thread's card lock: the inline `CardHold`
 // (state.hpp ~596-670) against a fake of the card worker's lock dance (pool_cards.cpp ~197-202, 405, 409) on two
 // fake workers. The round's real work is not here (no model, no GPU): only the lock, the give-way, the depth, the
-// waiting hand-off, the hold records read from a third thread and ConsoleStats' own mutex. Built twice (CMakeLists,
+// waiting hand-off, the hold records read from a third thread, ConsoleStats' own mutex and, in case (g), the
+// card_lock_wait/card_lock_hold ring events (card_trace.hpp sites 32/33, drained from this thread's lane). Built twice (CMakeLists,
 // next to console_stats_test): once plain, once under ThreadSanitizer as card_hold_tsan_test; any TSan report there
 // (or a run past the 60 s watchdog here) is a failure of the lock code under test.
 #include "state.hpp"
@@ -407,6 +408,78 @@ int main() {
     run_case("f_depth_of_clean", [&rt] {
         CHECK(depth_probe(rt, 0));
         CHECK(depth_probe(rt, 1));
+    });
+
+    // (g) the card trace sites (card_trace.hpp) with the rings on: an outermost CardHold pushes its card_lock_hold
+    //     range when it ends, a blocked lock also pushes a card_lock_wait range, an uncontended lock and a nested
+    //     hold push no wait range.  Events land on this thread's lane 0 ring (the command lane); the fake worker
+    //     here only holds the mutex - it binds no lane and pushes nothing - so every drained event is this thread's.
+    run_case("g_card_trace_sites", [&opts, &file, &err, &vocab, &tables] {
+        FakeRuntime tr(opts, file, err, vocab, tables);
+        tr.cards = 3;
+        tr.fw[2].on = true;   // its own card with a mutex answer, no worker thread; card 2, so a payload of 2 proves
+                              // "the card" rather than a default 0
+        basalt::core::trace::enable_rings();
+        basalt::core::trace::bind_lane(0);
+        const auto drain_sites = [](int& holds, int& waits) {
+            holds = waits = 0;
+            std::array<basalt::core::trace::Event, 16> ev{};
+            const size_t n = basalt::core::trace::lane_ring(0)->drain(ev.data(), ev.size());
+            for (size_t i = 0; i < n; ++i) {
+                CHECK(ev[i].kind == 0);      // both sites are ranges (Spans push kind 0)
+                CHECK(ev[i].payload == 2);   // every event here is this fake runtime's card 2
+                if (ev[i].site == (uint8_t) card_lock_hold) ++holds;
+                else if (ev[i].site == (uint8_t) card_lock_wait) ++waits;
+                else ++g_fail;               // nothing else runs on this lane in this case
+            }
+        };
+        int holds = 0, waits = 0;
+        // an outermost hold of a free lock: nothing on the ring while it holds (the range event is pushed at its
+        // end), then exactly one hold event and no wait event
+        {
+            const CardHold h(tr, 2, "g_free");
+            drain_sites(holds, waits);
+            CHECK(holds == 0 && waits == 0);
+        }
+        drain_sites(holds, waits);
+        CHECK(holds == 1 && waits == 0);
+        // a nested hold locks nothing, so it opens no range either: still just the outer hold's one event
+        {
+            const CardHold outer(tr, 2, "g_outer");
+            const CardHold inner(tr, 2);
+            (void) inner;
+        }
+        drain_sites(holds, waits);
+        CHECK(holds == 1 && waits == 0);
+        // a thread holding the mutex: the hold's try_lock fails and its lock blocks - one wait event and one hold
+        // event.  On a machine so loaded that the hold is always made while the lock is free, a cycle is uncontended
+        // (no wait event) and repeats; like the other cases the case ends on progress counts bounded by 10 s.
+        const auto deadline = Clock::now() + std::chrono::seconds(10);
+        int total_holds = 0, total_waits = 0, cycles = 0;
+        do {
+            std::atomic<bool> locked{false};
+            std::thread holder([&tr, &locked] {
+                const std::lock_guard<std::mutex> lk(tr.fw[2].mu);
+                locked.store(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));   // hold it just long enough
+            });
+            while (!locked.load()) std::this_thread::yield();
+            { const CardHold h(tr, 2, "g_contended"); }
+            holder.join();
+            drain_sites(holds, waits);
+            ++cycles;
+            total_holds += holds;
+            total_waits += waits;
+            CHECK(holds == 1);                 // its hold range ended: its event is in the ring, contended or not
+            CHECK(waits == 0 || waits == 1);   // only a blocked lock adds a wait range
+        } while (total_waits < 1 && Clock::now() < deadline);
+        CHECK(total_waits >= 1);
+        CHECK(total_holds == cycles);
+        if (total_waits < 1)
+            std::printf("FAIL g: no CardHold blocked on the held mutex within 10 s (%d uncontended cycles)\n", cycles);
+        // disable_rings frees the rings and may only run after every producer has stopped (trace_ring.hpp:103): the
+        // last holder is joined above, and lane 0 is this thread, which pushes nothing from here on
+        basalt::core::trace::disable_rings();
     });
 
     if (std::getenv("CARD_HOLD_TEST_RACE") != nullptr) race_selfcheck();

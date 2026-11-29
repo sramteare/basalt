@@ -322,7 +322,10 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const;
     /// The same over card `ci`'s verifier chain(s): a slot reads its own card, not card 0's.  Card 0 is the runtime's own
     /// two chains; a gpu-mode pool replica runs its windows on `cards[ci].ver` and has no second chain.  False when `ci`
-    /// is no card of this engine or that card has no verifier.
+    /// is no card of this engine or that card has no verifier.  The chain's `launch_ms` only counts the solo and
+    /// prompt-read paths (the Verifier's own run_begin times it - a prompt read's windows reach it too,
+    /// prompt_windows.cpp:49 -> Verifier::run); a batch round never adds to it, so a batch window, and a pool replica,
+    /// report 0 - "not measured" there, not "no launch time".
     bool card_window_parts(int ci, basalt::core::WindowParts& p) const;
 
 private:

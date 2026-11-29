@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../cli/tokens.hpp"
+#include "card_trace.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -114,6 +115,12 @@ private:
     std::mutex* mu_ = nullptr;   // the mutex this hold locked: null for a nested hold, and where no worker runs the card
     int* depth_ = nullptr;       // this thread's nesting depth of `card_`, moved by this hold; null when not tracked
     Clock::time_point t0_{};
+    /// trace: the card_lock_hold range of the outermost lock of this thread, emplaced after the lock only with the
+    /// rings on (an uncontended hold with the rings off must add no clock read and no NVTX call, only the relaxed
+    /// ring_on load in the ctor) - so hold ranges appear only in the ring dumps, not in NVTX with the rings off.
+    /// A Span, not a Scope: other_card_holds destroys its holds first to last, so the hold ranges end out of
+    /// nesting order (a Scope's NVTX push/pop stack needs LIFO ends).  Ended on this thread before the unlock.
+    std::optional<basalt::core::trace::Span> hold_span_{};
     /// This thread's CardHold nesting depth per card; a card outside [0, 4) is not tracked and locks as before.
     static inline thread_local std::array<int, 4> depth_of_{};
 };
@@ -704,26 +711,43 @@ inline CardHold::CardHold(const Runtime& rt, int card, const char* site) : rt_(r
             const auto deadline =
                 Clock::now() + std::chrono::duration<double, std::milli>(card_fair_ms);
             bool timed_out = true;
-            for (;;) {
-                uint64_t t = 0;
-                if (!rt.card_worker_wants(card, t) || t != taken0) { timed_out = false; break; }
-                if (Clock::now() >= deadline) break;
-                std::this_thread::yield();
+            {
+                // trace: this give-way really waits, so its card_lock_wait Span covers the yield loop (the scoped
+                // block ends the Span right after it; the first wants check above runs without one, being no wait)
+                const basalt::core::trace::Span wait(card_lock_wait, card);
+                for (;;) {
+                    uint64_t t = 0;
+                    if (!rt.card_worker_wants(card, t) || t != taken0) { timed_out = false; break; }
+                    if (Clock::now() >= deadline) break;
+                    std::this_thread::yield();
+                }
             }
             rt.note_card_fair(timed_out);
         }
     }
     rt.card_waiting(card, +1);   // the card's worker yields the lock to a waiting hold
-    mu->lock();
+    // trace: the Span covers only a lock that would block.  Equivalent for std::mutex: try_lock either takes it
+    // (what a non-blocking lock() would do) or fails, and the lock() below then waits for it exactly as before
+    if (!mu->try_lock()) {
+        const basalt::core::trace::Span wait(card_lock_wait, card);   // the scoped call ends it right after the lock
+        mu->lock();
+    }
     rt.card_waiting(card, -1);
     mu_ = mu;
     t0_ = Clock::now();
+    // trace: the hold range only with the rings on (the whole outermost lock cost with the rings off is this one
+    // relaxed load); emplaced on this path only - the only one that locks - and ended in ~CardHold before the unlock
+    if (basalt::core::trace::ring_on.load(std::memory_order_relaxed)) hold_span_.emplace(card_lock_hold, card);
 }
 
 inline CardHold::~CardHold() {
     if (depth_ != nullptr) --*depth_;
-    if (mu_ == nullptr) return;
+    if (mu_ == nullptr) return;   // no lock (no worker, or a nested hold): no hold range to end either
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0_).count();
+    if (hold_span_) hold_span_->end();   // trace: end the hold range just before the unlock.  No reset(): an
+                                         // explicit optional::reset() makes GCC 15 warn that Span's members may be
+                                         // uninitialized, and the idempotent end() above means ~Span has nothing left
+                                         // to do; with the rings off there was no range to end
     mu_->unlock();
     rt_.note_card_hold(card_, ms, site_);   // after the unlock: the card lock is never held over the holds mutex
 }
