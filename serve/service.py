@@ -57,7 +57,7 @@ REASONING_CLOSE = "\n</think>\n\n"
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
 ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
-WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
+WRAP_SOFT_MAX = 32          # tokens a wrap that stops the engine softly may keep past the budget or the loop guard
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
@@ -1652,6 +1652,8 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token, not the budget
+                        loop_soft = False               # the loop guard stopped the engine softly: awaiting its last token
+                        loop_soft_at = 0                # the total token count when that soft stop was set
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
@@ -1741,10 +1743,28 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens
-                                        and parser.state == "reasoning" and not parser.buf and not detok.pending()):
-                                    wrap = looped = True
-                                    break
+                                if (self.thinking_loop_tokens and parser.state == "reasoning"
+                                        and not parser.buf and not detok.pending()):
+                                    # a soft stop already set for the loop is not re-armed: the guard would fire again
+                                    # on every token of the run
+                                    if loop_soft:
+                                        if n - loop_soft_at >= WRAP_SOFT_MAX:
+                                            wrap = True     # the engine did not stop soon enough: the answer keeps its room
+                                            break
+                                    elif run_n >= self.thinking_loop_tokens:
+                                        # a pass the thinking budget caps is not left out as it is for the budget itself:
+                                        # such a pass stops on the budget's own token anyway, and the guard fires before
+                                        # it, so a soft stop here cannot make the engine write past the pass's cap
+                                        if soft is not None and max_new - n >= 2 * WRAP_SOFT_MAX:
+                                            # the loop ends the thinking but the pass goes on: the engine stops at its own
+                                            # pace and the tokens it still writes are kept, so the next pass extends what
+                                            # it holds instead of reading them again through the prompt path
+                                            soft.set()
+                                            looped = loop_soft = True
+                                            loop_soft_at = n
+                                        else:
+                                            wrap = looped = True      # no soft stop to ask for: STOP and lose the window
+                                            break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
@@ -1839,7 +1859,7 @@ class Service:
                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
                                 wrap = True
-                                asked = not over
+                                asked = not over and not looped     # a wrap the loop guard asked for is not answer now
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
                         if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
