@@ -1,10 +1,10 @@
 // src/program/serve/card_trace.hpp - the trace layout of the card worker locks and rounds: the three extension
 // sites (trace.hpp kReserved..kCount) a card's lock waits, lock holds and rounds use, and the NVTX category base of
-// the card round threads.  CardHold (state.hpp) is one user; a model's card round threads (e.g. the gpu-mode pool's
-// card_loop, src/models/qwen4exp/serve/pool_cards.cpp) are the other.  They live here, in shared code beside
-// CardHold, because the shared CardHold cannot include a model's header (qfn_state.hpp includes state.hpp, so the
-// include would cycle) and "logic exists once" wants one definition of these ids for both.  name_card_sites() names
-// the sites before any card worker starts (pool_cards.cpp card_start).
+// the card round threads.  CardHold (state.hpp) is one user; a model's card round threads (its own round loop) are
+// the other.  They live here, in shared code beside CardHold, because the shared CardHold cannot include a model's
+// header (a model's state header includes state.hpp, so the include would cycle) and "logic exists once" wants one
+// definition of these ids for both.  name_card_sites() names the sites before any card worker starts (a model's
+// card start).
 #pragma once
 
 #include "basalt/core/trace.hpp"
