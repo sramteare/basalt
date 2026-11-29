@@ -555,8 +555,9 @@ private:
     /// gpu-mode pool (6d8): per slot, park_served at its wait's first ask (-1: no ask of the current wait yet):
     /// a service past that mark that gave <= 0 ends the wait as the old park() returning 0 did (kv.cpp, batch.cpp)
     std::vector<int64_t> park_ask_served{};
-    /// per slot, the K/V wait's reason log (kv_wait_stat.hpp): its current reason and segment, the loan/park ms
-    /// split and which reason lines went.  Written only by round_prologue and slot_activating - the command thread (next_batch_window)
+    /// per slot, the K/V wait's reason log (kv_wait_stat.hpp): its current reason and segment, the loan/park/other
+    /// ms split and which reason lines went.  Written only by round_prologue and slot_activating - the command
+    /// thread (next_batch_window)
     /// when card 0 has no worker, its worker (card_loop) when it has one, the activation under the card's hold:
     /// the same thread and lock that own kv_wait and park_ask_served, so no lock guards these
     std::vector<KvWaitStat> kv_wait_log{};

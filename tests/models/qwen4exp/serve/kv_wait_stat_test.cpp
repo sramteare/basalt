@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/serve/kv_wait_stat_test.cpp - the card 0 K/V wait's reason log (kv_wait_stat.hpp): the
-// verdicts and the loan/park ms split for a wait that is (L) only, (P) only, (L) then (P) then (L), (P) then (L)
-// then (P), one that ends
+// verdicts and the loan/park/other ms split for a wait that is (L) only, (P) only, (O) only, (L) then (P) then
+// (L), (P) then (L)
+// then (P), (L) then (O) then (P), one that ends
 // at the expert cache's floor, a stop that never waited (no End line), a cancelled wait (reset: silent, the
 // next wait starts fresh) and a second wait after an End (fresh totals).  Host only: round_prologue itself runs
 // only on the engine's card threads.
@@ -71,6 +72,24 @@ void end_then_fresh() {
     check(st.loan_ms == 3.0 && st.park_ms == 0.0, "fresh: its total is its own 3 ms only");
 }
 
+void other_only() {
+    KvWaitStat st;
+    check(st.visit(ms(0), true, KvWaitStat::Other, false) == KvWaitStat::Start, "O: first round starts");
+    check(st.visit(ms(3), true, KvWaitStat::Other, false) == KvWaitStat::Stay, "O: same reason stays");
+    check(st.visit(ms(4), false, KvWaitStat::Other, true) == KvWaitStat::End, "O: the fit ends it");
+    check(st.loan_ms == 0.0 && st.park_ms == 0.0 && st.other_ms == 4.0, "O: the whole wait was the guard reason");
+}
+
+void loan_other_park() {
+    KvWaitStat st;
+    check(st.visit(ms(0), true, KvWaitStat::Loan, false) == KvWaitStat::Start, "L-O-P: the (L) line goes once");
+    check(st.visit(ms(2), true, KvWaitStat::Other, false) == KvWaitStat::Turn, "L-O-P: the (O) line goes too");
+    check(st.visit(ms(5), true, KvWaitStat::Park, false) == KvWaitStat::Turn, "L-O-P: the (P) line goes too");
+    check(st.loan_ms == 2.0 && st.other_ms == 3.0 && st.park_ms == 0.0, "L-O-P: 2 ms of loan, 3 ms of guard");
+    check(st.visit(ms(9), false, KvWaitStat::Park, true) == KvWaitStat::End, "L-O-P: the fit ends it");
+    check(st.loan_ms == 2.0 && st.other_ms == 3.0 && st.park_ms == 4.0, "L-O-P: the split adds up to the 9 ms");
+}
+
 void stop_without_waiting() {
     KvWaitStat st;
     check(st.visit(ms(0), false, KvWaitStat::Loan, true) == KvWaitStat::Stay, "floor: a stop with no wait ends nothing");
@@ -90,8 +109,10 @@ void cancelled_then_fresh() {
 int main() {
     loan_only();
     park_only();
+    other_only();
     loan_then_park();
     park_loan_park();
+    loan_other_park();
     stop_without_waiting();
     cancelled_then_fresh();
     end_then_fresh();

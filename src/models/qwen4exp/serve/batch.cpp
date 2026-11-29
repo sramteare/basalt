@@ -30,22 +30,31 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
                                  Clock::now().time_since_epoch()).count();   // the prologue's timestamp
         // one prologue visit of slot b's wait log (kv_wait_stat.hpp): attribute the time since its previous visit to
         // the reason seen there, and log what the verdict asks: the reason line when the wait starts or turns, the
-        // loan/park split when it ends.  park_asked/loan_short_b are QfnRuntime members under card 0's lock (the
-        // worker's w.mu, the activation/round CardHold on the command thread), read right after kv_fit under it.
+        // loan/park/other split when it ends.  park_asked/loan_short_b are QfnRuntime members under card 0's lock
+        // (the worker's w.mu, the activation/round CardHold on the command thread), read right after kv_fit under
+        // it.  A refusal with neither set is (O): no kv_fit path returns false with `e` empty and neither value set
+        // (the (L) refusal sets loan_short_b, the ask sets park_asked, everything else sets `e`), so (O) is a guard
+        // against a future path being labelled as a prompt read's doing.
         auto wait_log = [this, wnow](int b, bool waiting, bool ends) {
             KvWaitStat& st = kv_wait_log[(size_t) b];
-            const KvWaitStat::Reason r = park_asked > 0 ? KvWaitStat::Park : KvWaitStat::Loan;
+            const KvWaitStat::Reason r = park_asked > 0   ? KvWaitStat::Park
+                                        : loan_short_b > 0 ? KvWaitStat::Loan
+                                                           : KvWaitStat::Other;
             switch (st.visit(wnow, waiting, r, ends)) {
                 case KvWaitStat::Start:
                 case KvWaitStat::Turn:
-                    basalt::log::info("basalt batch", "slot %d waits for K/V: %s (%lld MiB short)", b,
-                                      r == KvWaitStat::Park ? "the command thread is asked to park"
-                                                            : "a prompt read beside the slot blocks the shrink",
-                                      (long long) ((r == KvWaitStat::Park ? park_asked : loan_short_b) >> 20));
+                    if (r == KvWaitStat::Other)
+                        basalt::log::info("basalt batch", "slot %d waits for K/V: the grow was refused (other)", b);
+                    else
+                        basalt::log::info("basalt batch", "slot %d waits for K/V: %s (%lld MiB short)", b,
+                                          r == KvWaitStat::Park ? "the command thread is asked to park"
+                                                                : "a prompt read beside the slot blocks the shrink",
+                                          (long long) ((r == KvWaitStat::Park ? park_asked : loan_short_b) >> 20));
                     break;
                 case KvWaitStat::End:
-                    basalt::log::info("basalt batch", "slot %d waited %.1f ms for K/V (loan %.1f + park %.1f)", b,
-                                      st.loan_ms + st.park_ms, st.loan_ms, st.park_ms);
+                    basalt::log::info("basalt batch",
+                                      "slot %d waited %.1f ms for K/V (loan %.1f + park %.1f + other %.1f)", b,
+                                      st.loan_ms + st.park_ms + st.other_ms, st.loan_ms, st.park_ms, st.other_ms);
                     st.reset();
                     break;
                 default: break;
@@ -93,7 +102,7 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             if (!ke.empty()) { e = ke; return false; }   // the caller prints its ERR line, as today
             if (at + 2 * MR > backed) {
                 kv_wait[(size_t) b] = 1;
-                wait_log(b, true, false);   // (L) or (P), once per reason per wait (kv_wait_stat.hpp)
+                wait_log(b, true, false);   // (L), (P) or (O), once per reason per wait (kv_wait_stat.hpp)
             } else {
                 // the 2 windows are backed although the last grow failed.  A waiting slot decodes nothing, so its
                 // `at` stays put and `backed` only grows when a fit succeeds: this branch sees only slots that are
