@@ -320,6 +320,10 @@ public:
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot % slot_cap.size()]; }   // gpu-mode pool: every card's slots have card 0's contexts
     /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
     bool window_parts(basalt::core::WindowParts& p) const;
+    /// The same over card `ci`'s verifier chain(s): a slot reads its own card, not card 0's.  Card 0 is the runtime's own
+    /// two chains; a gpu-mode pool replica runs its windows on `cards[ci].ver` and has no second chain.  False when `ci`
+    /// is no card of this engine or that card has no verifier.
+    bool card_window_parts(int ci, basalt::core::WindowParts& p) const;
 
 private:
     friend class QfnRequest;
@@ -675,6 +679,6 @@ private:
 };
 
 inline SlotCard& QfnSlotSession::card() const { return rt_.cards[(size_t) c_]; }
-inline bool QfnSlotSession::window_parts(basalt::core::WindowParts& p) const { return rt_.window_parts(p); }
+inline bool QfnSlotSession::window_parts(basalt::core::WindowParts& p) const { return rt_.card_window_parts(c_, p); }
 
 }  // namespace basalt::models::qwen4exp::serve

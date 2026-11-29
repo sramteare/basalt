@@ -498,8 +498,19 @@ Flow QfnRequest::decode() {
     return f;
 }
 
-bool QfnRuntime::window_parts(basalt::core::WindowParts& p) const {
-    // both chains' stages: the dedup guards against the two chains overlapping or a chain cycling (ver_same can be
+bool QfnRuntime::window_parts(basalt::core::WindowParts& p) const { return card_window_parts(0, p); }
+
+// The running totals of one card's windows: card 0's own two chains, or a gpu-mode pool replica's single chain.  A
+// batch window reads them from the thread running that card's round (batch_round.cpp), which is the thread writing them;
+// the solo path reads card 0's under its card 0 hold.
+bool QfnRuntime::card_window_parts(int ci, basalt::core::WindowParts& p) const {
+    // card 0 is the runtime's own verifier, so the solo path answers before init_batch built `cards` too; a replica card
+    // runs its slots' windows on its own verifier and has no second chain (a replica's `ver_b` is never initialized or
+    // linked: pool_cards.cpp:26-33, and pipe_on needs a batch of 0, qfn_run.cpp:132)
+    const basalt::core::Verifier* head =
+        ci == 0 ? &ver : (ci > 0 && ci < (int) cards.size() ? cards[(size_t) ci].ver : nullptr);
+    if (head == nullptr) return false;
+    // the chain's stages: the dedup guards against the two chains overlapping or a chain cycling (ver_same can be
     // its own next with split_same), so no Verifier is summed twice and a cycle stops the walk instead of looping
     const basalt::core::Verifier* seen[16];
     int n_seen = 0;
@@ -515,8 +526,10 @@ bool QfnRuntime::window_parts(basalt::core::WindowParts& p) const {
         p.launch_ms += v->ms_launch;
         return true;
     };
-    for (const basalt::core::Verifier* v = &ver; v != nullptr && add(v); v = v->next_stage()) {}
-    for (const basalt::core::Verifier* v = &ver_b; v != nullptr && add(v); v = v->next_stage()) {}
+    for (const basalt::core::Verifier* v = head; v != nullptr && add(v); v = v->next_stage()) {}
+    if (ci == 0) {
+        for (const basalt::core::Verifier* v = &ver_b; v != nullptr && add(v); v = v->next_stage()) {}
+    }
     return true;
 }
 
