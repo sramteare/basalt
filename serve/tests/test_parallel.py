@@ -44,6 +44,10 @@ STEP = 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
 pool = "--slotcards" in args         # pool mode: INFO slot_cards=<list>; a lone request never goes solo
 slotcards = args[args.index("--slotcards") + 1] if pool else None
+badm2 = "--badm2" in args            # a pool admission with no token yet: BADM <slot> 2, and the slot's windows make them all
+hold_first = args[args.index("--hold-first") + 1] if "--hold-first" in args else None     # wait for this file before one first BT
+hold_second = args[args.index("--hold-second") + 1] if "--hold-second" in args else None  # ... once, before a second one
+rx_path = args[args.index("--rx") + 1] if "--rx" in args else None   # every line the engine is sent gets recorded here
 CH = 4096 if (s0 or pool) else 32
 sstore = {}                           # slot -> the stream its storage holds (s0 only)
 pms = "--pms" in args                 # a run that extends an earlier prompt re-reads next to nothing (0.4 ms), else 500 ms
@@ -117,14 +121,40 @@ lp_top = {}          # slot (None: solo) -> the request's logprobs=K
 def lp_fields(t, k):
     return f"{t} -0.25" + "".join(f" {t if i == 0 else 32 + i}:{-0.25 - 2 * i}" for i in range(k))
 stopped = set()      # BSTOPped slots: they end "cancel"
+stopping = set()     # --badm2: a BSTOPped slot ends on its next round with a BDONE and no BT fed (batch_round.cpp ~341)
 wins = {}            # slot -> its windows so far (--windows: BDONE and DONE say how many windows the run took)
+gate = {}            # slot -> the file its next BT round waits for (the test writes it to let the round run)
+gated_first = set()  # a --hold-first round was already held: later slots and runs are not
+gated_second = set() # ... and the same one-shot for --hold-second (its own set, so passing both flags arms both)
 def window():        # one batch window: every active slot one token
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.stdout.flush()
         os._exit(1)                       # (the reader thread holds stdin: a normal exit would abort)
     for b in sorted(active):
+        gf = gate.get(b)
+        if gf and not os.path.exists(gf):
+            continue                      # this slot's round waits for the test; the other slots go on
+        gate.pop(b, None)
+        if gf and log:
+            log.write(f"GATE {b}\n"); log.flush()
         left, max_new, produced = active[b][:3]
+        if b in stopping:                     # --badm2 only: as the engine, a stopped slot ends before another token
+            stopping.discard(b)               # is fed: BDONE "cancel" with no BT line before it (batch_round.cpp ~341)
+            counts = f" {b + 3} {10 * (b + 1)}" if "--bdone-drafts" in args else ""
+            if "--draft-counts" in args:      # a slot stopped before its first token drafted none: 0, as the engine
+                counts = f" {max(produced - 1, 0)} {2 * max(produced - 1, 0)}"
+            if "--windows" in args:
+                counts = (counts or " 0 0") + f" {wins.get(b, 0)}"
+            wins.pop(b, None)
+            gate.pop(b, None)
+            print(f"BDONE {b} {produced} cancel 1.0{counts}", flush=True)
+            if log:                               # the BT-less ending, visible to the tests as a log line too
+                log.write(f"BDONE {b} cancel\n"); log.flush()
+            # as the engine: stopped before its first token, the slot holds the prompt's first n-1 ids (not all n)
+            held_slot[b] = active[b][3][:-1] if not produced else active[b][3] + active[b][4][:produced][:-1]
+            del active[b]
+            continue
         got = []
         while True:
             t = left.pop(0) if left else 257
@@ -136,6 +166,10 @@ def window():        # one batch window: every active slot one token
             for t2 in got:
                 print(f"BP {b} " + lp_fields(t2, lp_top[b]), flush=True)
         print(f"BT {b} " + " ".join(map(str, got)), flush=True)
+        if log and badm2:
+            log.write(f"BTW {b}\n"); log.flush()        # one line per BT line the slot sent: how far its reply is
+        if hold_second and not gated_second:
+            gated_second.add(b); gate[b] = hold_second         # the first round under way is held once: later runs are not
         wins[b] = wins.get(b, 0) + 1
         if t == 257 or produced >= max_new:
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
@@ -146,12 +180,14 @@ def window():        # one batch window: every active slot one token
             if "--windows" in args:
                 counts = (counts or " 0 0") + f" {wins.get(b, 0)}"
             wins.pop(b, None)
+            gate.pop(b, None)                 # a hold armed on this very round must not outlive the slot
             print(f"BDONE {b} {produced} {fin} 1.0{counts}", flush=True)
             held_slot[b] = active[b][3] + active[b][4][:produced][:-1]
             del active[b]
         else:
             active[b][:3] = [left, max_new, produced]
 log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
+rx = open(rx_path, "a") if rx_path else None
 while True:
     try:
         line = lines.get(timeout=STEP if active else None)
@@ -159,17 +195,23 @@ while True:
         line = ""
     if line is None or line == "QUIT":
         break
+    if rx and line:
+        rx.write(line + "\n"); rx.flush()     # what the tests assert on: every line the engine was sent
     if line.startswith("BYIELD "):
         continue                              # too late: the read it was for has ended
     if line == "STATS":
         continue                              # the console's figures: this stub sends none
     if line.startswith("BSTOP "):
         b = int(line.split()[1])
+        gate.pop(b, None)                     # a held round of a stopped slot ends at once, as a window under way would
         if log and pool:
             log.write(f"BSTOP {b}\n"); log.flush()
         if b in active:
-            active[b][1] = 0
-            stopped.add(b)
+            if badm2:
+                stopping.add(b)               # its next round is the BDONE "cancel" with no BT line, as the engine
+            else:
+                active[b][1] = 0
+                stopped.add(b)
         continue
     if line.startswith("PFREE "):
         prompts.pop(int(line.split()[1]), None)
@@ -194,6 +236,7 @@ while True:
         lp = next((int(x[9:]) for x in f if x.startswith("logprobs=")), None)
         lp_top[None] = lp
         if bslot is not None:
+            gate.pop(slot, None)                  # a fresh run in the slot: a hold left over must not gate its rounds
             lp_top[bslot] = lp
         if lp is not None and bytes(int(x) & 255 for x in ids).find(b"PIPELINED") >= 0:   # as a layer-split engine
             print("ERR sampling logprobs: pipelined batch groups are not supported", flush=True)
@@ -245,7 +288,7 @@ while True:
             if bslot is not None:
                 print(f"BADM {slot} 0", flush=True)
             continue
-        n = 1 if bslot is not None else max_new
+        n = (0 if badm2 else 1) if bslot is not None else max_new
         out = 0
         for t in toks[:n]:
             if stop.is_set():
@@ -270,12 +313,19 @@ while True:
             mine = [int(x) for x in ids] + toks[:out]
             held[:] = [h for h in held if mine[:len(h)] != h] + [mine]
         if bslot is not None:
-            cont = fin == "length" and max_new > 1
+            # BADM <slot> 1: continues, its token went as a T line. BADM <slot> 2 (--badm2, as a pool admission with no
+            # token yet): the slot's own windows make every token, the first one included.
+            cont = (fin != "cancel") if badm2 else (fin == "length" and max_new > 1)
+            kind = (2 if cont else 0) if badm2 else (1 if cont else 0)
             if cont:
-                active[slot] = [toks[1:], max_new, 1, [int(x) for x in ids], toks]
+                active[slot] = [toks if badm2 else toks[1:], max_new, 0 if badm2 else 1, [int(x) for x in ids], toks]
+                if hold_first and not gated_first:
+                    gated_first.add(slot); gate[slot] = hold_first   # the first slot admitted is held once: later ones are not
             else:
                 held_slot[slot] = [int(x) for x in ids] + toks[:out][:-1]
-            print(f"BADM {slot} {1 if cont else 0}", flush=True)
+            if log and badm2:
+                log.write(f"BADM {slot} {kind}\n"); log.flush()
+            print(f"BADM {slot} {kind}", flush=True)
         continue
     if line:
         print("ERR unknown " + line[:20], flush=True)
@@ -327,7 +377,8 @@ class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, slotcards=None):
+              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, slotcards=None,
+              badm2=False, hold_first=False, hold_second=False, rx=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -347,6 +398,17 @@ class ParallelService(unittest.TestCase):
         extra += ["--pms"] if pms else []
         extra += ["--windows"] if windows else []
         extra += ["--slotcards", str(slotcards)] if slotcards else []
+        extra += ["--badm2"] if badm2 else []
+        self.gate_first = self.gate_second = self.rx = None
+        if hold_first:                      # the fake waits for this file before the first slot's first BT line
+            self.gate_first = Path(self.tmp.name) / "gate-first"
+            extra += ["--hold-first", str(self.gate_first)]
+        if hold_second:                     # ... and before its second one
+            self.gate_second = Path(self.tmp.name) / "gate-second"
+            extra += ["--hold-second", str(self.gate_second)]
+        if rx:                              # every line the engine is sent, for the tests to assert on
+            self.rx = Path(self.tmp.name) / "rx.log"
+            extra += ["--rx", str(self.rx)]
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
