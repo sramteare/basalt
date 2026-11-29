@@ -242,6 +242,7 @@ public:
     static inline thread_local double gap_idle_ms = 0, gap_between_ms = 0;   // the thread that runs a slot's rounds
     static inline thread_local double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
     static inline thread_local double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
+    static inline thread_local double gap_lock_ms = 0;   ///< decode gaps: a card worker's wait for its card's lock back (yield + acquire), running total; own thread only
     static inline thread_local const char gap_thread_tok = 0;   ///< decode gaps: its address names this thread: a slot's baselines judge only on the thread that took them
     static inline thread_local Clock::time_point round_end_{};   ///< end of this thread's last batch round (zero: none yet)
     std::atomic<int> trace_state_{0};   ///< TRACE pending: 0 none, 1 dump requested, 2 refused (busy), 3 recorder
@@ -392,6 +393,7 @@ public:
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
         double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
+        double lock0 = 0;   // gap_lock_ms at the slot's previous emit: its lane's card-lock waits since then judge into the gap
         const char* base_tok = nullptr;   // the gap_thread_tok of the thread that took these baselines
         // a wait for KV room inside the gap (the slot was skipped by its rounds): when it began, the thread's
         // gap_work_ms / idle / between-rounds totals then, and whether the slot's card was lent during it; summed
@@ -399,9 +401,11 @@ public:
         Clock::time_point wait_t0{};
         double wait_work0 = 0;
         double wait_idle0 = 0, wait_between0 = 0;   // the thread's idle and between-rounds totals when the wait began
+        double wait_lock0 = 0;   // the thread's card-lock total when the wait began: the wait's lock time stays with the wait
         bool wait_lent = false;
         double kv_ms = 0, kv_work = 0;   // this gap's waits so far, and the decode work other slots did during them
         double kv_idle = 0, kv_between = 0;   // the thread's idle and between-rounds time during this gap's waits
+        double kv_lock = 0;   // the thread's card-lock time during this gap's waits: kept out of lock_ms, it is the waits'
         bool kv_lent = false;
     };
     std::vector<BSlot> bs{};

@@ -138,7 +138,7 @@ class Lines(unittest.TestCase):
         h = parse_xgap(XGAP)
         self.assertEqual((h["v"], h["enabled"], h["bar_ms"], h["now_ms"], h["start_ms"]), (1, True, 50.0, 5000, 1000))
         self.assertEqual(h["counts"], {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2,
-                                       "command": 0, "other": 0, "loan": 0})   # no loan on the line: the parser gives 0
+                                       "command": 0, "other": 0, "loan": 0, "card_lock": 0})   # neither loan nor card_lock on the line: the parser gives 0
         self.assertEqual((h["gap_max_ms"], h["decode_busy_s"], h["decode_tokens"]), (12.5, 3.25, 812))
         self.assertEqual(h["last"], [{"slot": 2, "t_ms": 4900, "gap_ms": 60.0, "cause": "window_gpu",
                                       "site": "decode_window", "card": None},
@@ -166,6 +166,11 @@ class Lines(unittest.TestCase):
         self.assertEqual(parse_xgap(with_loan)["counts"]["loan"], 4)
         self.assertEqual(parse_xgap(with_loan)["counts"]["other"], 0)
         self.assertIsNone(parse_xgap(with_loan.replace("loan:4", "loan:4,loan:5")))   # loan repeated: reject the line
+        with_lock = XGAP.replace("other:0", "other:0,loan:4,card_lock:2")   # card_lock joins last, after loan
+        self.assertEqual(parse_xgap(with_lock)["counts"]["loan"], 4)
+        self.assertEqual(parse_xgap(with_lock)["counts"]["card_lock"], 2)
+        self.assertEqual(parse_xgap(with_lock)["counts"]["other"], 0)
+        self.assertIsNone(parse_xgap(with_lock.replace("card_lock:2", "card_lock:2,card_lock:5")))   # repeated: reject
 
     def test_the_xgap_parser_reads_the_cards_of_the_last_entries(self):
         with_cards = XGAP.replace(" slots=", " last_cards=1;-1 slots=")   # the pool's engine: slot 2 ran on card 1
@@ -182,7 +187,7 @@ class Lines(unittest.TestCase):
         self.assertTrue(c.feed(XGAP))
         self.assertEqual(c.gaps(), {
             "v": 1, "enabled": True, "bar_ms": 50.0,
-            "counts": {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2, "command": 0, "other": 0, "loan": 0},
+            "counts": {"window_gpu": 3, "cpu_offload": 0, "kv": 7, "emit": 1, "idle": 2, "command": 0, "other": 0, "loan": 0, "card_lock": 0},
             "gap_max_ms": 12.5,
             "last": [{"slot": 2, "card": None, "t": 999.9, "gap_ms": 60.0, "cause": "window_gpu",
                       "site": "decode_window"},

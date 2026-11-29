@@ -2,7 +2,8 @@
 // the largest once and `other` as the remainder, the records that count nothing, the counters that run with gap warnings
 // off, the per-(slot, cause) line limit and its suppressed count, `all`, the 1000 lines an hour, their capped line
 // and the next hour's dropped count, the kv gaps that count but never speak (the loan gaps that do), the request summaries, the parts
-// difference over a window, the exact XGAP text and its due rule.
+// difference over a window, the exact XGAP text and its due rule, the card_lock cause (a card worker's wait for its
+// card's lock back, kept out of command and out of the KV waits).
 #include "decode_gaps.hpp"
 
 #include <chrono>
@@ -85,14 +86,25 @@ void pick_causes() {
     CHECK(pick_cause(l) == GapCause::loan);         // same value and place as kv, only the name differs
     l.kv_lent = false;
     CHECK(pick_cause(l) == GapCause::kv);
+    WindowRecord d;                                 // card_lock: a worker's wait for its card's lock, not command
+    d.gap_ms = 100;
+    d.window_ms = 5;
+    d.lock_ms = 80;
+    CHECK(pick_cause(d) == GapCause::card_lock);    // the largest part
+    d.command_ms = 80;                              // a tie with command
+    CHECK(pick_cause(d) == GapCause::command);      // command comes first in the tie order
+    d.command_ms = 0;
+    d.window_ms = 10;
+    d.lock_ms = 50;                                 // other is 100-10-50 = 40, shrunk by lock_ms: card_lock wins it
+    CHECK(pick_cause(d) == GapCause::card_lock);
 }
 
 void wait_spans() {
     WindowRecord r;   // a card worker's only slot: a 120 ms gap, window 10, a 100 ms KV wait inside it
     r.gap_ms = 120;
     // the thread's deltas over the gap: work 10, idle 0, between-rounds 105; the wait's: 100 of between, none of idle
-    gap_record_spans(10, 10, 0, 0, 105, 0, 100, r);
-    CHECK(r.round_ms == 0 && r.idle_ms == 0 && r.command_ms == 5);   // command is what is left of between
+    gap_record_spans(10, 10, 0, 0, 105, 0, 100, 0, 0, r);
+    CHECK(r.round_ms == 0 && r.idle_ms == 0 && r.command_ms == 5 && r.lock_ms == 0);   // command is what is left of between
     r.kv_ms = 100;
     CHECK(pick_cause(r) == GapCause::kv);        // with the wait's share subtracted, the single-slot wait is kv...
     r.kv_lent = true;
@@ -100,6 +112,13 @@ void wait_spans() {
     r.kv_lent = false;
     r.command_ms = 105;   // the old shape: the wait counted as command too, and command beat kv
     CHECK(pick_cause(r) == GapCause::command);
+    WindowRecord m;   // the worker waited 40 for its lock in this gap: 25 inside the 60 ms KV wait, 15 outside
+    gap_record_spans(10, 10, 0, 0, 105, 0, 60, 40, 25, m);
+    CHECK(m.lock_ms == 15);                      // the wait's lock time stays with the wait
+    CHECK(m.command_ms == 30);                   // 105 - 60 - 15 of between is neither wait nor lock
+    WindowRecord n;   // more lock time inside the wait than the gap's raw delta (a baseline oddity): the clamp
+    gap_record_spans(10, 10, 0, 0, 105, 0, 100, 5, 20, n);
+    CHECK(n.lock_ms == 0 && n.command_ms == 5);
 }
 
 void batch_rounds() {
@@ -183,7 +202,7 @@ void lines_and_limits() {
     CHECK(l.size() == 1);
     CHECK(l.empty() ||
           l[0] == "basalt gap: warning: slot=0 cause=window_gpu gap_ms=200.0 bar_ms=50 site=decode_window card=-1 "
-                  "window_ms=120.0 round_ms=0.0 emit_ms=10.0 kv_ms=0.0 idle_ms=0.0 command_ms=0.0 gpu_wait_ms=85.0 "
+                  "window_ms=120.0 round_ms=0.0 emit_ms=10.0 kv_ms=0.0 idle_ms=0.0 command_ms=0.0 lock_ms=0.0 gpu_wait_ms=85.0 "
                   "cpu_offload_ms=30.0 host_ms=7.0 launch_ms=3.0 t=1000 suppressed=0\n");
     WindowRecord s = rec(0, 100, tp(1500));
     s.window_ms = 100;   // cause window_gpu again: the same (slot, cause) pair as the line above
@@ -219,6 +238,13 @@ void lines_and_limits() {
     CHECK(h.on_window(n) && h.counts(GapCause::loan) == 1);
     const std::vector<std::string> l5 = h.take_lines();
     CHECK(l5.size() == 1 && !l5.empty() && l5[0].find("cause=loan") != std::string::npos);
+    WindowRecord p = rec(0, 100, tp(5000));
+    p.window_ms = 5;
+    p.lock_ms = 90;   // cause card_lock: a worker's wait for its lock; unlike kv it does make a line
+    CHECK(h.on_window(p) && h.counts(GapCause::card_lock) == 1);
+    const std::vector<std::string> l6 = h.take_lines();
+    CHECK(l6.size() == 1 && !l6.empty() && l6[0].find("cause=card_lock") != std::string::npos &&
+          l6[0].find("lock_ms=90.0") != std::string::npos);
 }
 
 void all_and_cap() {
@@ -265,11 +291,11 @@ void request_summaries() {
     CHECK(!h.on_window(u));
     CHECK(h.take_request_summary(0) ==
           "basalt gap: warning: summary slot=0 card=2 over_bar=2 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=1 "
-          "emit=0 idle=0 command=0 other=1 loan=0\n");
+          "emit=0 idle=0 command=0 other=1 loan=0 card_lock=0\n");
     CHECK(h.on_window(rec(0, 100, tp(210))));   // taking the summary resets the card too: this window has none
     CHECK(h.take_request_summary(0) ==
           "basalt gap: warning: summary slot=0 card=-1 over_bar=1 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=0 "
-          "emit=0 idle=0 command=0 other=1 loan=0\n");
+          "emit=0 idle=0 command=0 other=1 loan=0 card_lock=0\n");
     CHECK(h.take_request_summary(0).empty());   // taking it resets the tally: it prints once
     CHECK(h.take_request_summary(1).empty());   // per slot
     h.request_begin(0);
@@ -277,7 +303,15 @@ void request_summaries() {
     CHECK(h.on_window(rec(0, 100, tp(250))));   // the card resets with the request: this window has none
     CHECK(h.take_request_summary(0) ==
           "basalt gap: warning: summary slot=0 card=-1 over_bar=1 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=0 "
-          "emit=0 idle=0 command=0 other=1 loan=0\n");
+          "emit=0 idle=0 command=0 other=1 loan=0 card_lock=0\n");
+    h.request_begin(0);
+    WindowRecord q = rec(0, 100, tp(280));
+    q.window_ms = 5;
+    q.lock_ms = 90;   // cause card_lock: the summary counts it at the end
+    CHECK(h.on_window(q));
+    CHECK(h.take_request_summary(0) ==
+          "basalt gap: warning: summary slot=0 card=-1 over_bar=1 gap_max_ms=100.0 window_gpu=0 cpu_offload=0 kv=0 "
+          "emit=0 idle=0 command=0 other=0 loan=0 card_lock=1\n");
     h.configure(false);
     CHECK(h.on_window(rec(2, 100, tp(300))));
     CHECK(h.take_request_summary(2).empty());   // gap warnings off: no summary
@@ -304,7 +338,7 @@ void xgap_text() {
     GapWarnings e;
     CHECK(e.xgap_line(tp(5), tp(1)) ==
           "XGAP v=1 enabled=0 bar_ms=50 now_ms=5 start_ms=1 "
-          "counts=window_gpu:0,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0 "
+          "counts=window_gpu:0,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0,card_lock:0 "
           "gap_max_ms=0.0 decode_busy_s=0.000 decode_tokens=0 last=- last_cards=- slots=-\n");
 
     GapWarnings h;
@@ -328,7 +362,7 @@ void xgap_text() {
     h.add_tokens(10);
     CHECK(h.xgap_line(tp(2000), tp(0)) ==
           "XGAP v=1 enabled=1 bar_ms=50 now_ms=2000 start_ms=0 "
-          "counts=window_gpu:1,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0 "
+          "counts=window_gpu:1,cpu_offload:0,kv:0,emit:0,idle:0,command:0,other:0,loan:0,card_lock:0 "
           "gap_max_ms=120.0 decode_busy_s=0.500 decode_tokens=10 "
           "last=0:1000:120.0:window_gpu:decode_window last_cards=-1 slots=0:120.0,3:10.0\n");
     std::vector<std::string> w0 = h.take_lines();   // slot 0's warning line: its card stayed the default -1

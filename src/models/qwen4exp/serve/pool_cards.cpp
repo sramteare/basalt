@@ -201,10 +201,15 @@ void QfnRuntime::card_loop(int ci) {
     for (;;) {
         std::string round_err;
         const Clock::time_point rt_t0 = rt ? Clock::now() : Clock::time_point{};   // rtrace: before taking the lock
+        const Clock::time_point lk_t0 = Clock::now();   // decode gaps: this worker's own wait for w.mu, timed from here (two clock reads a round, ~20 ns each)
         std::string rt_line;
         if (card_fair) w.wants.fetch_add(1, std::memory_order_relaxed);   // card_fair: this worker now wants w.mu (a giving-way CardHold reads it)
         {
             std::unique_lock<std::mutex> lk(w.mu);
+            // decode gaps (decode_gaps.hpp): the acquire wait counts when the between-rounds span gap_between_ms counts
+            // too (round_end_ set); the exception is the iteration that goes idle: it resets round_end_ below, reaching no judged gap
+            if (round_end_.time_since_epoch().count() != 0)
+                gap_lock_ms += std::chrono::duration<double, std::milli>(Clock::now() - lk_t0).count();
             if (card_fair) {   // card_fair: w.mu held - stop wanting it and tell a yielding hold this round took it
                 w.wants.fetch_sub(1, std::memory_order_relaxed);
                 w.taken.fetch_add(1, std::memory_order_relaxed);
@@ -425,7 +430,12 @@ void QfnRuntime::card_loop(int ci) {
         if (!rt_line.empty()) basalt::log::info("rtrace", "%s", rt_line.c_str());   // stderr, outside the card lock
         // fair hand-off: a worker that unlocks and relocks at once starves the command thread (std::mutex is not
         // fair); stand aside while a CardHold of this card waits for the lock
+        const Clock::time_point y_t0 = Clock::now();   // decode gaps: standing aside is part of this worker's wait for w.mu (two clock reads a round, ~20 ns each)
         while (w.waiting.load() > 0) std::this_thread::yield();
+        // decode gaps (decode_gaps.hpp): the yield counts when the between-rounds span gap_between_ms counts too
+        // (round_end_ set); the exception is the iteration that goes idle: it resets round_end_ above, reaching no judged gap
+        if (round_end_.time_since_epoch().count() != 0)
+            gap_lock_ms += std::chrono::duration<double, std::milli>(Clock::now() - y_t0).count();
     }
 }
 

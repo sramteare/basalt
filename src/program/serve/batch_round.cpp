@@ -255,7 +255,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         // the between-rounds span holds the idle waits and the KV waits: the wait's share goes to the wait alone,
         // so a KV wait is not counted twice (as kv and as command, command then winning)
         gap_record_spans(gap_work_ms - sl.work0, w.win_ms, sl.kv_work, gap_idle_ms - sl.idle0,
-                         gap_between_ms - sl.between0, sl.kv_idle, sl.kv_between, rec);
+                         gap_between_ms - sl.between0, sl.kv_idle, sl.kv_between, gap_lock_ms - sl.lock0, sl.kv_lock, rec);
         rec.kv_ms = sl.kv_ms;
         rec.kv_lent = sl.kv_lent;
         rec.have_parts = w.have_parts;
@@ -268,9 +268,10 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         sl.between0 = gap_between_ms;
         sl.work0 = gap_work_ms;
         sl.emit0 = gap_emit_ms;
+        sl.lock0 = gap_lock_ms;
         sl.base_tok = &gap_thread_tok;
         sl.gap_armed = true;
-        sl.kv_ms = 0; sl.kv_work = 0; sl.kv_idle = 0; sl.kv_between = 0;   // the gap's waits are judged with this
+        sl.kv_ms = 0; sl.kv_work = 0; sl.kv_idle = 0; sl.kv_between = 0; sl.kv_lock = 0;   // the gap's waits are judged with this
         sl.kv_lent = false;   // window
         gaps.add_tokens(w.kept);
     }
@@ -378,6 +379,7 @@ void Runtime::gap_wait_begin(int b) {
         sl.wait_work0 = gap_work_ms;
         sl.wait_idle0 = gap_idle_ms;
         sl.wait_between0 = gap_between_ms;
+        sl.wait_lock0 = gap_lock_ms;
         sl.wait_lent = lent;
     } else
         sl.wait_lent = sl.wait_lent || lent;   // the wait goes on: a loan if the card was lent at any point in it
@@ -390,11 +392,13 @@ void Runtime::gap_wait_end(int b) {
     sl.kv_work += gap_work_ms - sl.wait_work0;   // the decode work other slots did while this one waited
     sl.kv_idle += gap_idle_ms - sl.wait_idle0;   // the wait's share of the thread's idle and between-rounds time
     sl.kv_between += gap_between_ms - sl.wait_between0;
+    sl.kv_lock += gap_lock_ms - sl.wait_lock0;   // the lock waits during the wait stay with the wait, out of lock_ms
     sl.kv_lent = sl.kv_lent || sl.wait_lent || card_lent(slot_card(b));
     sl.wait_t0 = Clock::time_point{};
     sl.wait_work0 = 0;
     sl.wait_idle0 = 0;
     sl.wait_between0 = 0;
+    sl.wait_lock0 = 0;
     sl.wait_lent = false;
 }
 

@@ -30,7 +30,7 @@ DECAY = 0.85            # a sampled expert's recent lookups fade by this much a 
 COUNTS = ("windows", "tokens", "hits", "lookups", "offloaded", "files")
 
 GAP_COUNTS = ("window_gpu", "cpu_offload", "kv", "emit", "idle", "command", "other")
-GAP_OPTIONAL = ("loan",)   # an engine without the pool's KV loan prints no loan: the parsed counts default it to 0
+GAP_OPTIONAL = ("loan", "card_lock")   # an engine without the pool's loan or card_lock: the parsed counts default them to 0
 
 
 def parse_xslot(line: str) -> tuple[int, dict] | None:

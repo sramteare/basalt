@@ -30,14 +30,15 @@ namespace basalt::program::serve {
 
 using GapClock = std::chrono::steady_clock;
 
-/// Why a decode gap went over the bar.  Fixed names (they are a protocol: XGAP, /metrics); 7 is unused and 9..15 are
-/// reserved (the pool's ids are fixed at 8+, loan = 8).
+/// Why a decode gap went over the bar.  Fixed names (they are a protocol: XGAP, /metrics); 7 is unused and 10..15 are
+/// reserved (the pool's ids are fixed at 8+, loan = 8, card_lock = 9).
 /// `loan` is a `kv` wait that happened while a prompt or encoder read held the slot's card cache.
+/// `card_lock` is a card worker's wait to get its card's lock back (outside KV waits), counted as `command` before.
 enum class GapCause : uint8_t {
-    window_gpu, cpu_offload, kv, emit, idle, command, other, loan = 8, kReserved = 9, kCount = 16
+    window_gpu, cpu_offload, kv, emit, idle, command, other, loan = 8, card_lock = 9, kReserved = 10, kCount = 16
 };
 
-/// The name of a cause; "reserved" for 9..15, which the protocol never says.
+/// The name of a cause; "reserved" for 10..15, which the protocol never says.
 inline const char* cause_name(GapCause c) {
     switch (c) {
         case GapCause::window_gpu: return "window_gpu";
@@ -48,6 +49,7 @@ inline const char* cause_name(GapCause c) {
         case GapCause::command: return "command";
         case GapCause::other: return "other";
         case GapCause::loan: return "loan";
+        case GapCause::card_lock: return "card_lock";
         default: return "reserved";
     }
 }
@@ -66,6 +68,7 @@ struct WindowRecord {
     bool kv_lent = false;              ///< the KV wait in kv_ms happened while the slot's card was lent (a prompt or encoder read held it)
     double idle_ms = 0;                ///< command thread waiting for input/napping within the gap
     double command_ms = 0;             ///< command thread busy between windows within the gap (not idle)
+    double lock_ms = 0;                ///< a card worker getting its card's lock back within the gap (outside KV waits)
     bool have_parts = false;           ///< `parts` holds this window's difference of WindowParts
     basalt::core::WindowParts parts;   ///< differences over the window (not running totals)
     bool excluded = false;             ///< first window after admission or a read, park/cancel, cold (graph capture)
@@ -85,30 +88,35 @@ inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now
 
 /// The cause: the largest of window_gpu (window_ms + round_ms minus parts.cpu_offload_ms when have_parts: a batch
 /// round's other decode work is GPU time too), cpu_offload (parts.cpu_offload_ms clamped to [0, window_ms]: a model
-/// whose chains overlap can count more offload than the window's wall time), kv, emit, idle, command, and other =
-/// gap_ms minus the sum of all of those (when > 0).  Ties go to the earlier name in the enum order.  With kv_lent
-/// the kv cause carries the name `loan` (same value, same place).
+/// whose chains overlap can count more offload than the window's wall time), kv, emit, idle, command, card_lock, and
+/// other = gap_ms minus the sum of all of those (when > 0).  Ties go to the earlier name in this list's order (the
+/// candidate order, not the enum's: card_lock = 9 sits after other = 6).  With kv_lent the kv cause carries the name
+/// `loan` (same value, same place).
 inline GapCause pick_cause(const WindowRecord& r) {
     const double off = r.have_parts ? std::min(r.window_ms, std::max(0.0, r.parts.cpu_offload_ms)) : 0;
     const double win = r.window_ms + r.round_ms - off;
-    const double v[7] = {win, off, r.kv_ms, r.emit_ms, r.idle_ms, r.command_ms,
-                         r.gap_ms - (win + off + r.kv_ms + r.emit_ms + r.idle_ms + r.command_ms)};
+    const double v[8] = {win, off, r.kv_ms, r.emit_ms, r.idle_ms, r.command_ms, r.lock_ms,
+                         r.gap_ms - (win + off + r.kv_ms + r.emit_ms + r.idle_ms + r.command_ms + r.lock_ms)};
+    static constexpr GapCause kPick[8] = {GapCause::window_gpu, GapCause::cpu_offload, GapCause::kv, GapCause::emit,
+                                          GapCause::idle, GapCause::command, GapCause::card_lock, GapCause::other};
     int best = 0;
-    for (int i = 1; i < 6; ++i)
+    for (int i = 1; i < 7; ++i)
         if (v[i] > v[best]) best = i;
-    if (v[6] > 0 && v[6] > v[best]) best = 6;
+    if (v[7] > 0 && v[7] > v[best]) best = 7;
     if (best == 2 && r.kv_lent) return GapCause::loan;   // the wait was a loan of the card's cache, not plain KV work
-    return (GapCause) best;
+    return kPick[best];
 }
 
-/// The record's three spans from the gap's baseline deltas and its KV waits (slot_window_end calls it): the
-/// between-rounds span holds the idle waits and the KV waits, so idle loses the waits' idle, command is what is
-/// left of between, and the decode work done during a wait is the wait's, not window_gpu's (round_ms).
+/// The record's spans from the gap's baseline deltas and its KV waits (slot_window_end calls it): the
+/// between-rounds span holds the idle waits, the KV waits and the card worker's lock waits, so idle loses the waits'
+/// idle, lock loses the waits' lock (it belongs to the waits, they are already inside kv_between), command is what
+/// is left of between, and the decode work done during a wait is the wait's, not window_gpu's (round_ms).
 inline void gap_record_spans(double work_ms, double win_ms, double kv_work, double idle_ms, double between_ms,
-                             double kv_idle, double kv_between, WindowRecord& r) {
+                             double kv_idle, double kv_between, double lock_ms, double kv_lock, WindowRecord& r) {
     r.round_ms = std::max(0.0, work_ms - win_ms - kv_work);
     r.idle_ms = std::max(0.0, idle_ms - kv_idle);
-    r.command_ms = std::max(0.0, (between_ms - idle_ms) - (kv_between - kv_idle));
+    r.lock_ms = std::max(0.0, lock_ms - kv_lock);   // the lock waits outside the KV waits; the waits' stay with them
+    r.command_ms = std::max(0.0, (between_ms - idle_ms) - (kv_between - kv_idle) - r.lock_ms);
 }
 
 /// The gap warning lines of the decode gaps that went over the bar, their counters and their limiter: at most 1000
@@ -196,11 +204,11 @@ public:
         if (over == 0) return "";
         return basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                    "summary slot=%d card=%d over_bar=%lld gap_max_ms=%.1f window_gpu=%lld cpu_offload=%lld "
-                                   "kv=%lld emit=%lld idle=%lld command=%lld other=%lld loan=%lld",
+                                   "kv=%lld emit=%lld idle=%lld command=%lld other=%lld loan=%lld card_lock=%lld",
                                    slot, card, (long long) over, q.gap_max_ms, (long long) q.counts[0],
                                    (long long) q.counts[1], (long long) q.counts[2], (long long) q.counts[3],
                                    (long long) q.counts[4], (long long) q.counts[5], (long long) q.counts[6],
-                                   (long long) q.counts[(int) GapCause::loan]);
+                                   (long long) q.counts[(int) GapCause::loan], (long long) q.counts[(int) GapCause::card_lock]);
     }
 
     /// The XGAP state line: the counters, the latest over-bar gaps and the last gap of every slot that had one.
@@ -214,7 +222,7 @@ public:
         s += buf;
         s += " counts=";
         bool first_cause = true;
-        for (const GapCause c : kNamed) {   // the named causes, loan last; the reserved columns never show
+        for (const GapCause c : kNamed) {   // the named causes, card_lock last; the reserved columns never show
             if (!first_cause) s += ",";
             first_cause = false;
             s += cause_name(c);
@@ -293,7 +301,8 @@ public:
 private:
     /// The named causes, in the enum's order: the lines print them in this order, the tables index them by value.
     static constexpr GapCause kNamed[] = {GapCause::window_gpu, GapCause::cpu_offload, GapCause::kv, GapCause::emit,
-                                          GapCause::idle, GapCause::command, GapCause::other, GapCause::loan};
+                                          GapCause::idle, GapCause::command, GapCause::other, GapCause::loan,
+                                          GapCause::card_lock};
     static constexpr int kLastRing = 8;    ///< the latest over-bar gaps kept for XGAP
     static constexpr int64_t kNoLine = -1; ///< (slot, cause) never made a line
 
@@ -371,18 +380,18 @@ private:
             line = r.have_parts
                        ? basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s card=%d window_ms=%.1f round_ms=%.1f "
-                                             "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f gpu_wait_ms=%.1f "
+                                             "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f lock_ms=%.1f gpu_wait_ms=%.1f "
                                              "cpu_offload_ms=%.1f host_ms=%.1f launch_ms=%.1f t=%lld suppressed=%lld",
                                              r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.card, r.window_ms, r.round_ms,
-                                             r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.parts.gpu_wait_ms,
+                                             r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.lock_ms, r.parts.gpu_wait_ms,
                                              r.parts.cpu_offload_ms, r.parts.host_ms, r.parts.launch_ms,
                                              (long long) now, (long long) sup)
                        : basalt::log::render(basalt::log::Level::warning, "basalt gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s card=%d window_ms=%.1f round_ms=%.1f "
-                                             "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f t=%lld "
+                                             "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f lock_ms=%.1f t=%lld "
                                              "suppressed=%lld",
                                              r.slot, cause_name(cause), r.gap_ms, bar_ms_, site, r.card, r.window_ms, r.round_ms,
-                                             r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, (long long) now,
+                                             r.emit_ms, r.kv_ms, r.idle_ms, r.command_ms, r.lock_ms, (long long) now,
                                              (long long) sup);
         }
         pending_.push_back(std::move(line));
