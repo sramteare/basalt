@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans, the split.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "park_fatal.hpp"
 #include "../../../program/serve/admission.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -9,6 +10,7 @@ bool QfnRequest::prompt_begin() {
     ov_copied = false;
 
     batch_fatal = false;
+    park_failed = false;
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
     runtime_.mtp.draft_batches = runtime_.mtp.draft_batch_rows = runtime_.mtp.draft_chunks = 0;   // prompt_end reports
@@ -165,6 +167,19 @@ Flow QfnRequest::read_to(int64_t to) {
     if (sp_ok && win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
         if (yielded_at < 0 && (batch_fatal || !(runtime_.stop_req.load() || runtime_.stdin_lost.load() || runtime_.ram_stop.load()))) {
+            // a BYIELD whose park failed hurt nothing the slots share: no CUDA state, no batch window
+            // (park_fatal.hpp).  The request ends with the reason - prompt_end unwinds the read, then complete()
+            // prints it as this request's single ERR and no DONE - while the engine and the decoding slots go on;
+            // every other failure here ends the process as before.  cudaPeekAtLastError sees only an error still
+            // pending: a non-sticky one already read by cudaGetLastError on the park's path (kv.cpp) leaves the
+            // context usable, so ending only the request stays safe
+            if (!park_failure_fatal(park_failed, batch_fatal, cudaPeekAtLastError() != cudaSuccess)) {
+                basalt::log::warn("basalt serve", "%s", runtime_.err.c_str());
+                kv_stop = runtime_.err;
+                runtime_.err.clear();
+                cancelled = true;   // prompt_end refills the lent slots and logs the pre-grow, as a stopped read
+                return Flow::quit;
+            }
             basalt::log::error("basalt serve", "%s", runtime_.err.c_str());
             std::printf("ERR %s\n", runtime_.err.c_str());
             // a CUDA fault (an illegal address) poisons the context for the whole process, and unwinding

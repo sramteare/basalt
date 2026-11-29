@@ -281,6 +281,10 @@ while True:
         if given:
             if log:
                 log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
+            if bytes(int(x) & 255 for x in ids).find(b"PARKFAIL") >= 0:   # the parking itself failed: this one
+                print("ERR BYIELD: parking the prompt read failed: the slot has no room for the parked read",
+                      flush=True)                                          # request is over - one ERR, no DONE
+                continue                                                   # and no BADM; the engine goes on idle
             if slot is not None:
                 held_slot[slot] = [int(x) for x in ids][:given[1]]     # the part read so far stays in the slot
             print(f"YIELDED {given[0]} {given[1]}", flush=True)
@@ -556,6 +560,65 @@ class ParallelService(unittest.TestCase):
         log = self.log.read_text().splitlines()
         self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
         self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_failed_park_fails_only_its_own_request(self):
+        """A batched read that gave way and could not park its KV answers with one ERR and no DONE: the runs in
+        the other slots and the short request it gave way to are answered, the released slot takes the next
+        request, and the failed one is the only request lost."""
+        self.start(4, rx=True, hold_first=True, hold_second=True)
+        self.chat("warm")                   # the engine boots on this one: the requests below all arrive while it runs
+        out = {}
+
+        def go(key, text, **kw):
+            try:
+                out[key] = ("ok", self.chat(text, **kw))
+            except urllib.error.HTTPError as e:
+                out[key] = (e.code, e.read().decode())
+
+        # keeper takes the first batch slot (held before its first window) and holder the second one (held at its
+        # second): both keep their slots busy while the failing read is admitted into the third
+        th = {k: threading.Thread(target=go, args=(k, t), kwargs=kw)
+              for k, t, kw in (("bg", "background", {"max_tokens": 60}),
+                               ("keeper", "keeper question LONGREPLY", {"max_tokens": 200}),
+                               ("holder", "holder question LONGREPLY", {"max_tokens": 200}),
+                               ("parkfail", "PARKFAIL " + "long " * 600, {}))}
+        gen0 = self.engine.gen             # which engine process this is; a restart bumps it (process.py:501)
+        for t in th.values():
+            t.start()
+            time.sleep(0.02)
+        def under_way():    # the failing read admitted: the one batch line with the default 64-token max (the
+            return any(f[0] in ("BGEN", "BGENT") and int(f[2]) == 64           # held ones and retries are shorter)
+                   for f in (l.split() for l in self.rx.read_text().splitlines()))
+        deadline = time.time() + 15          # the failing read under way before the short one arrives
+        while time.time() < deadline and not under_way():
+            time.sleep(0.02)
+        self.assertTrue(under_way(), self.rx.read_text())
+        short = threading.Thread(target=go, args=("short", "short"))
+        short.start()
+        deadline = time.time() + 20          # the failed request gets its answer (bounded)
+        while time.time() < deadline and "parkfail" not in out:
+            time.sleep(0.02)
+        self.assertIn("parkfail", out, out.keys())
+        self.gate_first.write_text("go\n")   # the two held slots now run to their end
+        self.gate_second.write_text("go\n")
+        for t in [*th.values(), short]:
+            t.join(30)
+        self.assertEqual(out["parkfail"][0], 500, out["parkfail"])   # an engine-side failure: a 500, not a bad request
+        self.assertIn("parking the prompt read failed", out["parkfail"][1])
+        for k, text in (("keeper", "ok, " + "la " * 15 + "done."), ("holder", "ok, " + "la " * 15 + "done."),
+                        ("short", "ok, done.")):
+            self.assertIn(k, out, out.keys())
+            self.assertEqual(out[k][0], "ok", out[k])
+            self.assertEqual(out[k][1]["choices"][0]["message"]["content"], text, out[k])
+        log = self.log.read_text().splitlines()
+        yields = [int(x.split()[1]) for x in log if x.startswith("YIELD ")]
+        self.assertEqual(len(yields), 1, log)                            # the failing read gave way once
+        admits = [int(l.split()[1]) for l in self.rx.read_text().splitlines() if l.split()[0] in ("BGEN", "BGENT")]
+        self.assertEqual(admits[-2:], yields * 2, self.rx.read_text())   # the failed read's slot took the next request
+        self.assertFalse(any(self.engine.slot_busy), self.engine.slot_busy)
+        self.assertEqual(self.engine.gen, gen0, "the failed park restarted the engine")   # same engine process
+        # the engine was not killed: it answers the next request too
+        self.assertEqual(self.chat("next question")["choices"][0]["message"]["content"], "ok, done.")
 
     def test_a_silent_admission_gives_way_without_progress_lines(self):
         """The engine reads a prompt beside the slots' windows and sends no progress line: a short request that

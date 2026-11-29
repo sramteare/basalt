@@ -159,6 +159,12 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 runtime_.rsp->ple_prev[0] = (int32_t) ids[(size_t) yield_q - 2];
                 runtime_.rsp->ple_prev[1] = (int32_t) ids[(size_t) yield_q - 1];
             }
+            // parking shrinks card 0's K/V, and kv_drain (kv.cpp) refuses while the read's loan is out: the
+            // loan goes back first, its slots refilled from the RAM copies (lend() lent only RAM-backed ones)
+            if (!refill(ye)) {
+                e = "BYIELD: refilling the prompt path's loan before parking failed: " + ye;
+                return false;
+            }
             if (!park_read(yield_q, yield_slot, ye, runtime_.sp.chunk())) {
                 e = "BYIELD: parking the prompt read failed: " + ye;
                 return false;
@@ -205,13 +211,41 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         if (ys >= 0) {
             std::string ye;
             const auto ty = Clock::now();
-            if (can_yield(q, b0, ys) && park_read(q, ys, ye)) {
+            const bool take = can_yield(q, b0, ys);
+            // what makes going on after a failed park unsafe is the read's buffers lying in the cache:
+            // `first_now >= 0` means the prompt path is laid out at device_slot(first_now) (lend()'s
+            // relayout, prompt.cpp) - and that holds even with `lent` empty: a beside part 0 with nothing
+            // to mark still moved the routed experts below `first` (move_routed_below, prompt.cpp) and
+            // laid its buffers out there.  The test is "buffers in the cache", not K12a2's "a loan is
+            // out": the park's kv_drain (kv.cpp) passes with `lent` empty, may shrink the tail these
+            // buffers live in (relend() relays out only for the next loan), and going on would read and
+            // write VRAM that is gone or handed back to the cache
+            const bool in_cache = take && !runtime_.pf_parts.empty() && runtime_.pf_parts[0].first_now >= 0;
+            // the same order as the overlapped read: the park's kv_drain refuses while a loan is out, so
+            // it goes back first - and only when one really is out: refill() recomputes card0_loan_out
+            // from the (now empty) lent lists, and running it with nothing lent would clear the flag a
+            // moved-but-unmarked part set and open the round prologue's shrink to this tail mid-read
+            if (take && runtime_.any_loan_out() && !refill(ye)) {
+                e = "BYIELD: refilling the prompt path's loan before parking failed: " + ye;
+                return false;
+            }
+            if (take && park_read(q, ys, ye)) {
                 basalt::log::info("basalt batch", "the prompt read gives way at %lld of %lld tokens; slot %d "
                                      "holds it (copied in %.1f ms)", (long long) q, (long long) n, ys,
                              std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
                 e = "yield";
                 return false;
             }
+            if (in_cache) {
+                // the two declines differ: this read's buffers lie in cache slots the failed park may
+                // already have shrunk away - the read ends.  A read on its own buffers (no pf_parts, or
+                // part 0 planned as its own) is untouched by the park and goes on as before
+                e = "BYIELD: parking the prompt read failed: " + ye;
+                return false;
+            }
+            // the park was only declined on this boundary and the read goes on: its buffers are on its own
+            // device memory, so the failed copy cannot hurt the read and the BYIELD is simply not taken
+            park_failed = false;   // (park_read set it; a later failure here is not the request's own)
             basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld%s%s", ys, (long long) q,
                          (long long) n, ye.empty() ? "" : ": ", ye.c_str());
         }
