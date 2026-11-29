@@ -1,14 +1,16 @@
 // tests/core/trace_recorder_test.cpp - the flight recorder: chrome_json's exact text (a range and a mark on two
 // lanes, the metadata names, otherData, the start-time merge) and, when python3 is on PATH, that the whole output
-// parses as JSON; and a Recorder end to end: start(1.0, a temp dir), events pushed through the rings from this
+// parses as JSON; chrome_json's lane_names (a given name, the defaults, JSON escaping) and a name_site'd site
+// shown by name; and a Recorder end to end: start(1.0, a temp dir), events pushed through the rings from this
 // thread, request_dump and take_result per ticket, a second request refused while one is pending, events older than the
 // window kept out of the dump, the dump name (epoch ms, pid, seq, reason), the newest-20 pruning by that leading
 // time - the file just written never removed, even though it sorts oldest - two same-reason dumps getting two
-// names, and stop().
+// names, stop(), and Recorder::name_lane reaching a dump file.
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -95,6 +97,78 @@ void json_text() {
     }
     std::error_code ec;
     fs::remove(p, ec);
+}
+
+void lane_names_json() {
+    Event ev[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        ev[i].t0_ns = 5000 + 100 * i;
+        ev[i].t1_ns = ev[i].t0_ns + 50;
+        ev[i].payload = 900 + i;
+        ev[i].site = (uint8_t) Site::emit;
+        ev[i].kind = 0;
+    }
+    ev[0].lane = 0;
+    ev[1].lane = 2;
+    ev[2].lane = 3;
+    ev[3].lane = 4;
+    std::array<std::string, kLanes> names{};
+    names[3] = std::string("lock \"x\" \\y") + '\x01';   // quotes, a backslash, a control character
+    names[4] = std::string("\x01\x02", 2);              // only control characters: escapes to empty, must fall back
+    const std::string s = chrome_json(ev, 4, 7, "t", 1.0, 0, &names);
+    CHECK(s.find("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":7,\"tid\":3,\"args\":{\"name\":\"lock \\\"x\\\" "
+                 "\\\\y\"}}") != std::string::npos);   // escaped; the control char dropped
+    CHECK(s.find("\"lane 3\"") == std::string::npos);   // the given name replaced the default
+    CHECK(s.find("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":7,\"tid\":4,\"args\":{\"name\":\"lane 4\"}}")
+              != std::string::npos);   // a name that escapes to empty falls back to "lane N", not "name":""
+    CHECK(s.find("\"args\":{\"name\":\"\"}") == std::string::npos);   // chrome_json never writes an empty name
+    CHECK(s.find("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":7,\"tid\":2,\"args\":{\"name\":\"lane 2\"}}")
+              != std::string::npos);   // an empty name in the array: the default
+    CHECK(s.find("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":7,\"tid\":0,\"args\":{\"name\":\"command\"}}")
+              != std::string::npos);   // lane 0's default stays too
+    const std::string d = chrome_json(ev, 4, 7, "t", 1.0, 0);   // no lane_names at all: all defaults
+    CHECK(d.find("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":7,\"tid\":3,\"args\":{\"name\":\"lane 3\"}}")
+              != std::string::npos);
+    const fs::path p = fs::path(BASALT_TEST_TMPDIR) / ("trace_recorder_lanes_json_" + pid_tag() + ".json");
+    {
+        std::ofstream f(p, std::ios::binary);
+        f << s;
+    }
+    if (std::system("command -v python3 >/dev/null 2>&1") == 0) {
+        const std::string cmd = "python3 -c 'import json,sys; json.load(open(sys.argv[1]))' '" + p.string() + "'";
+        CHECK(std::system(cmd.c_str()) == 0);   // the escaped name keeps the whole output valid JSON
+    }
+    std::error_code ec;
+    fs::remove(p, ec);
+}
+
+void named_site_json() {
+    name_site(Site::kReserved, "ext_lock");   // the ring test's literals are another binary; name it here
+    Event e{};
+    e.t0_ns = 7000;
+    e.t1_ns = 8000;
+    e.payload = 3;
+    e.site = (uint8_t) Site::kReserved;
+    e.kind = 0;
+    e.lane = 0;
+    const std::string s = chrome_json(&e, 1, 9, "t", 1.0, 0);
+    CHECK(s.find("{\"name\":\"ext_lock\",\"ph\":\"X\"") != std::string::npos);   // the name_site'd name shows
+    // a name with a quote and a backslash must appear escaped, so the dump stays valid JSON (a fresh site: first wins)
+    const Site quoted = (Site) ((int) Site::kReserved + 1);
+    name_site(quoted, "q\"uote\\x");
+    Event g{};
+    g.t0_ns = 7000;
+    g.t1_ns = 8000;
+    g.payload = 4;
+    g.site = (uint8_t) quoted;
+    g.kind = 0;
+    g.lane = 0;
+    const std::string s3 = chrome_json(&g, 1, 9, "t", 1.0, 0);
+    CHECK(s3.find(R"({"name":"q\"uote\\x","ph":"X")") != std::string::npos);   // the quote/backslash escaped
+    Event f = e;
+    f.site = (uint8_t) ((int) Site::kCount - 1);   // an unnamed extension site still shows "other"
+    const std::string s2 = chrome_json(&f, 1, 9, "t", 1.0, 0);
+    CHECK(s2.find("{\"name\":\"other\",\"ph\":\"X\"") != std::string::npos);
 }
 
 bool all_digits(const std::string& s) {
@@ -245,6 +319,45 @@ void error_pruning() {
     }
     CHECK(n_err == 3);     // 5 error dumps: the newest 3 stayed
     CHECK(n_other == 20);  // 25 others: the newest 20 stayed
+}
+
+void lane_name_dump() {   // Recorder::name_lane reaches the dump's thread_name metadata
+    const fs::path dir = fs::path(BASALT_TEST_TMPDIR) / ("trace_recorder_lanes_dump_" + pid_tag());
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    Recorder& rec = Recorder::get();
+    std::string err;
+    CHECK(rec.start(1.0, dir.string(), err));
+    rec.name_lane(1, "spin \"s1\"");   // thread-safe; reaches the next dump, escaped
+    rec.name_lane(3, std::string("\x01", 1));   // control char only: escapes to empty, so the lane keeps its default
+    rec.name_lane(-1, "ignored");      // out of range: ignored, no crash
+    rec.name_lane(kLanes, "ignored");
+    const uint64_t t = now_ns();
+    bind_lane(1);
+    push_event(0, t, t + 100, (uint8_t) Site::emit, 833111, -1);
+    bind_lane(2);
+    push_event(0, t, t + 100, (uint8_t) Site::emit, 833222, -1);   // lane 2 stays unnamed: "lane 2"
+    bind_lane(3);
+    push_event(0, t, t + 100, (uint8_t) Site::emit, 833333, -1);   // lane 3's control-only name: falls back to "lane 3"
+    const uint64_t ticket = rec.request_dump("lanes");
+    CHECK(ticket != 0);
+    std::string path, derr;
+    bool got = false;
+    for (int i = 0; i < 500 && !got; ++i) {
+        got = rec.take_result(ticket, path, derr) == DumpState::done;
+        if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(got);
+    CHECK(derr.empty());
+    const std::string body = read_file(path);
+    CHECK(body.find("\"args\":{\"name\":\"spin \\\"s1\\\"\"}") != std::string::npos);
+    CHECK(body.find("\"name\":\"lane 1\"") == std::string::npos);   // the given name replaced the default
+    CHECK(body.find("\"args\":{\"name\":\"lane 2\"}") != std::string::npos);
+    CHECK(body.find("\"args\":{\"name\":\"lane 3\"}") != std::string::npos);   // the control-only name fell back
+    CHECK(body.find("\"args\":{\"name\":\"\"}") == std::string::npos);          // never an empty thread_name
+    CHECK(body.find("\"ignored\"") == std::string::npos);   // the out-of-range names were dropped
+    rec.stop();
+    CHECK(!rec.running());
     fs::remove_all(dir, ec);
 }
 
@@ -310,9 +423,12 @@ void ticket_results() {
 
 int main() {
     json_text();
+    lane_names_json();
+    named_site_json();
     recorder_end_to_end();
     error_pruning();
     ticket_results();
+    lane_name_dump();
     if (g_fail) return 1;
     std::printf("trace_recorder_test: all passed\n");
     return 0;

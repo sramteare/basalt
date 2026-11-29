@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 using namespace basalt::core::trace;
@@ -164,6 +165,78 @@ void lane_binding() {
     disable_rings();
 }
 
+void site_naming() {
+    CHECK(std::strcmp(site_name((Site) (int) Site::kReserved), "other") == 0);      // unnamed extension site
+    CHECK(std::strcmp(site_name((Site) ((int) Site::kCount - 1)), "other") == 0);   // the top one too
+    name_site(Site::kGeneric, "not_ext");   // kGeneric is not in [kReserved, kCount): ignored
+    CHECK(std::strcmp(site_name(Site::kGeneric), "other") == 0);
+    name_site(Site::decode_window, "not_ext");   // a named core site: ignored
+    CHECK(std::strcmp(site_name(Site::decode_window), "decode_window") == 0);
+    name_site((Site) ((int) Site::kCount), "oob");      // out of range: ignored...
+    name_site((Site) 255, "oob");                       // ...both ends
+    name_site(Site::kReserved, "ext_a");
+    CHECK(std::strcmp(site_name(Site::kReserved), "ext_a") == 0);
+    name_site(Site::kReserved, "ext_b");   // a second name_site keeps the first name
+    CHECK(std::strcmp(site_name(Site::kReserved), "ext_a") == 0);
+    const Site top = (Site) ((int) Site::kCount - 1);
+    name_site(top, "ext_top");   // sites are independent
+    CHECK(std::strcmp(site_name(top), "ext_top") == 0);
+    CHECK(std::strcmp(site_name(Site::kReserved), "ext_a") == 0);
+}
+
+void spans_out_of_order() {
+    bind_lane(0);
+    enable_rings(64);
+    Ring* r = lane_ring(0);
+    CHECK(r != nullptr);
+    // three spans, ended in the opposite order to their start (and one only by its destructor)
+    Span a(Site::kGeneric, 11, 1);
+    Span b(Site::emit, 22, 2);
+    {
+        Span c(Site::kReserved, 33, 3);
+        b.end();
+        a.end();
+        a.end();   // idempotent: the second call pushes nothing
+    }   // c ends here, last
+    Event out[4];
+    CHECK(r->drain(out, 4) == 3);   // one range event per span, in end order
+    CHECK(out[0].payload == 22 && out[0].slot == 2 && out[0].site == (uint8_t) Site::emit);
+    CHECK(out[1].payload == 11 && out[1].slot == 1 && out[1].site == (uint8_t) Site::kGeneric);
+    CHECK(out[2].payload == 33 && out[2].slot == 3 && out[2].site == (uint8_t) Site::kReserved);
+    for (int i = 0; i < 3; ++i)
+        CHECK(out[i].kind == 0 && out[i].lane == 0 && out[i].t1_ns >= out[i].t0_ns);
+    CHECK(r->dropped() == 0);
+    disable_rings();
+}
+
+void span_off_is_a_noop() {
+    bind_lane(0);
+    CHECK(lane_ring(0) == nullptr);   // rings off
+    {
+        Span s(Site::emit, 55, 4);   // dtor ends it: nothing to push into
+        s.end();                     // and an explicit end with the rings off: still nothing
+    }
+    enable_rings(16);
+    Event out[4];
+    CHECK(lane_ring(0)->drain(out, 4) == 0);   // neither pushed anything
+    disable_rings();
+}
+
+void category_binding() {
+    bind_lane(5);
+    CHECK(thread_lane == 5);
+    bind_category(7, "worker");   // the NVTX category only: thread_lane stays as it was
+    CHECK(thread_lane == 5);
+    CHECK(thread_category == 7);
+    bind_category(7, "worker");   // twice with the same id is harmless
+    CHECK(thread_lane == 5);
+    bind_category((uint32_t) Category::command, "command");   // back to the default for this thread
+    CHECK(thread_lane == 5);
+    CHECK(thread_category == (uint32_t) Category::command);
+    bind_lane(-1);
+    CHECK(thread_lane == kUnbound);   // bind_category never touches the lane, either way
+}
+
 void unbound_thread() {
     enable_rings(16);
     const uint64_t before = unbound_dropped();
@@ -213,6 +286,10 @@ int main() {
     lane_binding();
     unbound_thread();
     scope_opened_before_enable();
+    site_naming();
+    spans_out_of_order();
+    span_off_is_a_noop();
+    category_binding();
     if (g_fail) return 1;
     std::printf("trace_ring_test: all passed\n");
     return 0;

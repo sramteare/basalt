@@ -39,9 +39,25 @@ std::string dump_reason(const std::string& name) {
     return name.substr(pos, name.size() - 5 - pos);
 }
 
+/// the one funnel every string chrome_json writes goes through (a lane name, a site name, the reason).  Makes it
+/// safe inside a JSON string: escapes " and \, drops control characters (< 0x20 and 0x7F).  Bytes >= 0x80 pass
+/// through unchanged, so the input should be ASCII or valid UTF-8 (a lone high byte is left as is)
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        const unsigned char u = (unsigned char) c;
+        if (u < 0x20u || u == 0x7Fu) continue;
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(c);
+    }
+    return out;
+}
+
 }  // namespace
 
-std::string chrome_json(const Event* ev, size_t n, int pid, const char* reason, double window_s, uint64_t dropped) {
+std::string chrome_json(const Event* ev, size_t n, int pid, const char* reason, double window_s, uint64_t dropped,
+                        const std::array<std::string, kLanes>* lane_names) {
     std::vector<size_t> order(n);
     for (size_t i = 0; i < n; ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return ev[a].t0_ns < ev[b].t0_ns; });
@@ -54,14 +70,16 @@ std::string chrome_json(const Event* ev, size_t n, int pid, const char* reason, 
                       ",\"tid\":0,\"args\":{\"name\":\"basalt\"}}";
     for (int lane = 0; lane < kLanes; ++lane) {
         if (!lane_used[lane]) continue;
-        const std::string tname = lane == 0 ? "command" : "lane " + std::to_string(lane);
+        // escape first, then test empty: a name that escapes to nothing (control characters only) falls back
+        std::string tname = lane_names != nullptr ? json_escape((*lane_names)[(size_t) lane]) : std::string();
+        if (tname.empty()) tname = lane == 0 ? "command" : "lane " + std::to_string(lane);   // the safe default
         out += ",{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":" + pid_s + ",\"tid\":" + std::to_string(lane) +
                ",\"args\":{\"name\":\"" + tname + "\"}}";
     }
     for (const size_t i : order) {   // merged over the lanes by start time
         const Event& e = ev[i];
         out += ",{\"name\":\"";
-        out += site_name((Site) e.site);
+        out += json_escape(site_name((Site) e.site));   // an extension site's name is arbitrary text: escape it too
         out += e.kind == 1 ? "\",\"ph\":\"i\",\"s\":\"t\",\"pid\":" : "\",\"ph\":\"X\",\"pid\":";
         out += pid_s;
         out += ",\"tid\":";
@@ -82,7 +100,7 @@ std::string chrome_json(const Event* ev, size_t n, int pid, const char* reason, 
     char w[64];   // %.3f of a finite double fits
     std::snprintf(w, sizeof w, "%.3f", window_s);
     out += "],\"otherData\":{\"reason\":\"";
-    out += reason != nullptr ? reason : "";
+    out += json_escape(reason != nullptr ? reason : "");   // clean_reason restricts it, but route it through the escaper
     out += "\",\"window_s\":";
     out += w;
     out += ",\"dropped\":";
@@ -164,6 +182,12 @@ uint64_t Recorder::request_dump(const char* reason) {
     pending_ticket_ = ++ticket_seq_;
     cv_.notify_all();
     return pending_ticket_;
+}
+
+void Recorder::name_lane(int lane, std::string name) {
+    if (lane < 0 || lane >= kLanes) return;   // ignored, as documented
+    std::lock_guard<std::mutex> g(mx_);
+    lane_names_[(size_t) lane] = std::move(name);
 }
 
 DumpState Recorder::take_result(uint64_t ticket, std::string& path, std::string& err) {
@@ -265,7 +289,13 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
     fs::create_directories(dir_, ec);
     if (ec) { err = "cannot create " + dir_ + ": " + ec.message(); return; }
     const int pid = (int) basalt::platform::process_id();
-    const std::string json = chrome_json(win.data(), win.size(), pid, reason.c_str(), window_s_, dropped());
+    std::array<std::string, kLanes> lane_names;
+    {
+        std::lock_guard<std::mutex> g(mx_);   // a copy only: mx_ is back off before the JSON build and the write
+        lane_names = lane_names_;
+    }
+    const std::string json =
+        chrome_json(win.data(), win.size(), pid, reason.c_str(), window_s_, dropped(), &lane_names);
     // the name leads with the epoch ms zero-padded to 13 digits, then the pid and a per-process sequence number:
     // the name order is the time order, and two dumps never share a name
     const uint64_t epoch_ms = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
