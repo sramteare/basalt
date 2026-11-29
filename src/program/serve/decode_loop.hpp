@@ -43,7 +43,7 @@ Flow Request::decode_loop(B& b) {
     bool armed = false;
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
-    while (!cancelled && produced_n < max_new && (!in_slot || solo_req)) {   // (a batch slot's first token comes from the batch window)
+    while (!cancelled && produced_n < max_new && !first_in_batch && (!in_slot || solo_req)) {   // (a batch slot's first token comes from the batch window; first_in_batch: gpu-mode pool's, from the slot's first round - admission.hpp)
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();

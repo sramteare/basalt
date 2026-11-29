@@ -298,7 +298,7 @@ bool QfnRequest::can_yield(int64_t q, int64_t b0, int ys, bool beside) {
 // (`chunk`: the chunk of a read beside decoding slots, 0 for any other)
 bool QfnRequest::park_read(int64_t q, int ys, std::string& ye, int64_t chunk) {
     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
-    if (!runtime_.copy_to_slot(ys, pre, ye)) {
+    if (!runtime_.copy_to_slot(ys, pre, -1, ye)) {   // a prefix read: nothing follows the copied ids yet
         runtime_.bs[(size_t) ys].cached = false;   // half written
         return false;
     }
