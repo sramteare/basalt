@@ -264,6 +264,7 @@ public:
         : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {}
     /// The error path never calls at_exit, and a joinable card worker at destruction would abort the process.
     ~QfnRuntime() override;
+    void stop_round_threads() override;
     int init_before_input() override;
     int init_after_input() override;
     void after_input_start() override;

@@ -223,6 +223,19 @@ public:
     void stats_tick(bool force = false);
     /// Writes the queued gap warning lines and, when due, the XGAP line (decode_gaps.hpp).
     void gaps_flush();
+    /// The TRACE command's one reply line, from trace_state_ and the recorder's result (commands.cpp): answered
+    /// between windows by gaps_flush, and waited for by the command itself.  It never waits while batch slots
+    /// are active (their rounds run on this thread); dispatch's idle branch answers a TRACE left pending when a
+    /// batch ended.  Command thread only.
+    void trace_reply(bool wait);
+    /// --trace-gap-ms: a judged window gap of REC.gap_ms or more requests a flight-recorder dump, at most once a
+    /// minute (commands.cpp).  An excluded window (cold: expert loads) never dumps, the same ones on_window does
+    /// not judge.  Safe from any thread that runs rounds.
+    void trace_on_gap(const WindowRecord& rec);
+    /// The engine leaves on an error, not a clean exit: the recorder's last dump, nothing on stdout (runtime.cpp).
+    void trace_error_dump();
+    /// Joins the threads other than this one that run rounds (none here): before the flight recorder stops on an error exit.
+    virtual void stop_round_threads() {}
     // ---- decode gap warnings (decode_gaps.hpp); the baseline totals below are per thread
     GapWarnings gaps{};   ///< configured once here from diagnostics()
     Clock::time_point gap_start = Clock::now();
@@ -231,6 +244,14 @@ public:
     static inline thread_local double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
     static inline thread_local const char gap_thread_tok = 0;   ///< decode gaps: its address names this thread: a slot's baselines judge only on the thread that took them
     static inline thread_local Clock::time_point round_end_{};   ///< end of this thread's last batch round (zero: none yet)
+    std::atomic<int> trace_state_{0};   ///< TRACE pending: 0 none, 1 dump requested, 2 refused (busy), 3 recorder
+                                        ///< off (the reader thread sets it, trace_reply on the command thread clears it)
+    std::atomic<uint64_t> trace_ticket_{0};     ///< the TRACE's dump ticket, 0 none (the reader thread sets it
+                                                ///< before state 1, trace_reply clears it)
+    std::atomic<uint64_t> trace_gap_ticket_{0}; ///< the gap trigger's dump ticket, 0 none (trace_on_gap sets it,
+                                                ///< trace_reply on the command thread clears it)
+    std::atomic<int64_t> trace_gap_ms_at_{INT64_MIN};   ///< the last gap dump's steady ms: the once-a-minute limit
+                                                        ///< (compare_exchange by any thread that runs rounds)
     basalt::program::CommonOptions& o;
     basalt::core::ModelFile& model_file;
     std::string& err;

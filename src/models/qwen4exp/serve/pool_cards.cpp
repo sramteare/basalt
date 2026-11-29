@@ -115,7 +115,14 @@ bool QfnRuntime::pool_worker_gate(std::string& why) {
 // taken and nothing is written under it.
 
 QfnRuntime::~QfnRuntime() {
-    for (int ci = 1; ci >= 0; --ci) card_stop(ci);   // the error path never calls at_exit; a joinable thread would abort
+    stop_round_threads();   // the error path never calls at_exit; a joinable thread would abort
+}
+
+// Safe to call more than once (an error dump, then the destructor): card_stop returns at once when the worker
+// thread is not joinable, and the quit flag it leaves set is read by no thread that is still running once the
+// join returned.
+void QfnRuntime::stop_round_threads() {
+    for (int ci = 1; ci >= 0; --ci) card_stop(ci);
 }
 
 // the idle summary of one replica card: the same line next_batch_window prints per replica at a round end
