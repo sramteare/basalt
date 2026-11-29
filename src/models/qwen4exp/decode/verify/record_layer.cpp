@@ -131,7 +131,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     bool mid_ok = false;
     MidChainArgs ma;
     // sanitize_waits: the mid chain is a persistent kernel whose waits need all its CTAs resident at once, which a
-    // serializing sanitizer starves; the per-kernel path below gives the same bits (mid_chain_parity).
+    // serializing sanitizer starves; per-kernel gdn()/qsa() give the mid chain's own stages' same bits
+    // (mid_chain_parity) - the mid chain's, not the layer's: the layer's hc reads run per kernel too.
     if (!sanitize_waits() && dec_hc && read_q8 && router_multi && !is_qsa_layer(g, l) && !v_.prof_on_ &&
         !v_.batch_rec_ && !gs_split && n <= v_.mid_max_t_ && N == 2560 && dec_gdnf_mode() != 0 &&
         (dense_tc_mask() & 4)) {

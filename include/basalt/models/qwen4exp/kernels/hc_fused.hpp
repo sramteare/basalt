@@ -115,7 +115,12 @@ void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, 
 
 /// Allocate the read's scratch on the current device (outside a stream capture, once).
 void hc_fused_init();
-/// The current device runs the fused read (enough SMs for the role split); hc_fused_init ran there.
+/// The fused read's gate: the device runs it, and --exp sanitize_waits=1 has not turned it off (the read's unbounded
+/// cross-CTA spins and mbarrier waits starve a serializing compute-sanitizer, so under that flag the engine takes the
+/// per-kernel hyper-connection read instead).  Pure: hc_fused_supported applies it to the device's answer.
+inline bool hc_fused_allowed(bool device_ok, bool sanitize) { return device_ok && !sanitize; }
+/// The current device runs the fused read (enough SMs for the role split; hc_fused_init ran there), and
+/// --exp sanitize_waits=1 is not set.
 bool hc_fused_supported();
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);

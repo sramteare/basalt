@@ -577,7 +577,10 @@ void mid_chain_init() {
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
     if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
-        basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
+        // hc_fused_supported() is false under sanitize_waits even on a covered device: name what turned the chain
+        // off.  exp_flag as in hc_fused.cu: a kernel file does not include the decode header (verify.hpp).
+        if (basalt::core::exp_flag("sanitize_waits", 0) == 1) basalt::log::info("mid_chain", "off under sanitize_waits");
+        else basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
         return;
     }
     d.ctas = sms < kMidCtas ? sms : kMidCtas;

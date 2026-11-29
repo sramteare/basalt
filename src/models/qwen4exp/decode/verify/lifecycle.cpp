@@ -388,6 +388,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         pdl_off_ = true;   // every window graph is then captured without programmatic dependent launches
         static const bool sw_logged = [] {
             basalt::log::info("basalt verify", "sanitize_waits: hand-off before launch, commit sync, mid chain off, PDL off");
+            basalt::log::info("basalt verify", "sanitize_waits: hc_fused off, the hyper-connection reads run per kernel");
             return true;
         }();
         (void) sw_logged;
