@@ -521,7 +521,7 @@ bool QfnRuntime::card_window_parts(int ci, basalt::core::WindowParts& p) const {
         }
         if (n_seen == 16) return false;
         seen[n_seen++] = v;
-        p.gpu_wait_ms += v->ms_wait;
+        p.gpu_wait_ms += v->ms_wait + v->ms_sync;
         p.cpu_offload_ms += v->ms_pool;
         p.host_ms += v->ms_host;
         p.launch_ms += v->ms_launch;

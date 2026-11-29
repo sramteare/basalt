@@ -154,7 +154,9 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
+    const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer: with all experts resident
+                                                     // this loop (and its ms_wait and ms_pool) does not run; the window's
+                                                     // GPU time is the end-of-window sync, counted in ms_sync
     if (ar_on()) ar_handoff();
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
@@ -210,7 +212,9 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         ms_pool += ms_since(b);
     }
     progress_at("verify batch: waiting for the GPU to finish the window", R);
+    const Clock::time_point tw = Clock::now();
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    ms_sync += std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }

@@ -372,6 +372,9 @@ public:
     GpuPlanSink* plan_sink() { return &sink_; }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
+    /// The batch window's end-of-window stream sync: the host waiting for the GPU to finish the window.  Kept apart from
+    /// ms_wait, which stays the per-layer "GPU-reach wait" the round summaries print.
+    double ms_sync = 0;
     double ms_launch = 0;   ///< host time inside the window graph's launch
     /// Whether the windows run the doorbell graph: refresh_ar's ar_off_, true when the residency table has an
     /// expert of [lb_, le_) out of VRAM (capture.cpp).  The window's own thread reads and writes it.

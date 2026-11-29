@@ -325,7 +325,9 @@ public:
     /// is no card of this engine or that card has no verifier.  The chain's `launch_ms` only counts the solo and
     /// prompt-read paths (the Verifier's own run_begin times it - a prompt read's windows reach it too,
     /// prompt_windows.cpp:49 -> Verifier::run); a batch round never adds to it, so a batch window, and a pool replica,
-    /// report 0 - "not measured" there, not "no launch time".
+    /// report 0 - "not measured" there, not "no launch time".  `gpu_wait_ms` is each stage's ms_wait (the per-layer
+    /// waits, where a layer hands off to its CPU experts) plus its ms_sync (a batch window's end-of-window sync);
+    /// `cpu_offload_ms` is 0 on an all-resident card, which means none: no CPU experts ran.
     bool card_window_parts(int ci, basalt::core::WindowParts& p) const;
 
 private:
