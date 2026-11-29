@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_restore.cpp - what restoring a conversation does to Flash-Next's sessions.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/copy_stream.hpp"
+#include "kv_pregrow.hpp"
 #include "qfn_request.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -119,6 +120,83 @@ void QfnRequest::validate_incoming() {
     }
 }
 
+// K8b: a prompt read beside card 0's decoding slots lends the cache's tail, and F2 keeps the elastic-KV shrink off
+// while a loan is out, so a slot whose K/V runs out mid-read waits for the read instead of growing.  Back each slot
+// with the headroom the read is expected to need, before the loan goes out: one cell per 16 prompt tokens read, on top
+// of what the slot's next rounds need, sized and capped by kv_pregrow.hpp.  Under make_room's card 0 hold - the lock
+// card 0's worker holds over its round prologue, so the two never resize one slot's K/V at once.  A fit the expert
+// cache's floor refuses leaves that slot to wait for the read, as it does without the pre-grow (the request's
+// admission was the fit above's); a fit that fails for any other reason is the room running out on the request, the
+// way that fit's failure does: false with `runtime_.err`, and make_room answers it the same way.
+bool QfnRequest::pre_grow_slots() {
+    pre_grown.clear();   // a request that died before its read's end left its records here
+    // what this request reads: its prompt past what the session holds when the read starts.  make_room runs before
+    // the restore raises `resume` for the incoming image or a slot's copy, so both are folded in here; a slot copy
+    // that fails reads from 0 instead, and then the headroom is an underestimate - the line at the read's end,
+    // which tunes the estimate, is all that costs.
+    int64_t held = resume;
+    if (slot_source >= 0) held = std::max(held, slot_tokens);
+    if (incoming) held = std::max(held, in_tokens);
+    const int64_t read = std::max<int64_t>(0, n - held);
+    // which reads lend: the tests of the read's own layout (lend, prompt.cpp; read_to, qfn_prompt.cpp) that hold at
+    // this point - a read short enough for the windows goes through them and never lends, the layer split reads
+    // exclusive, and below the length rule the read goes alone.  Not known here: lend's loan floor (it needs the
+    // parts and their RAM-backed slots, which lend lays out) and a slot copy's resumed chunk (request_restore sets
+    // it after make_room).  Either can only turn a skip here into a part that lends later; that part's slots then
+    // wait for the read, as they do without the pre-grow.
+    if (windows_ok(held, n - 1)) return true;
+    if (!runtime_.reads_beside_decoding() || !runtime_.stages.empty()) return true;
+    if (!(reads_as_worker0() || read > runtime_.kReadAlone || resumed_chunk > 0)) return true;
+    const int64_t headroom = kv_pregrow_headroom(read, runtime_.kKvGrowCells);
+    if (headroom <= 0 || runtime_.bslot_ss.empty()) return true;
+    const bool saved_short = runtime_.kv_short;   // the refusals below are the headroom's, not the request's
+    for (size_t b = 0; b < runtime_.bs.size() && b < runtime_.bslot_ss[0].size(); ++b) {
+        if (!runtime_.bs[b].active || runtime_.slot_card((int) b) != 0) continue;   // card 0's slots wait on this read
+        basalt::core::SessionState& s = *runtime_.bslot_ss[0][b];
+        const int64_t at = runtime_.bs[b].p;
+        const int64_t target = kv_pregrow_target(at, runtime_.kKvWindowCells, headroom,
+                                                 runtime_.slot_context((int) b), s.max_cells);
+        const int64_t had = basalt::core::session_kv_cells(s);
+        if (target <= had) continue;   // its cap is backed already: nothing to add, nothing to say
+        std::string pe;
+        const auto t0 = Clock::now();
+        // a command-thread fit before the read, like the one above, but `no_park`: it parks no idle conversation and
+        // asks for no park (kv.cpp's park policy).  The headroom is an estimate of a read that has not started, and a
+        // park is the one refusal that costs somebody else their K/V - the conversation parked here may be the next
+        // request.  It still shrinks (the loan is not out yet, and its own fit above shrank too); where a park would
+        // have been tried it goes on as if the park had given nothing, to the partial fit and the floor refusal below.
+        // `may_park` and `slot` are then moot: no_park wins, and `slot` marks only the ask this fit never makes.
+        // `min_cells` is kv_fit's partial-success floor (kv.cpp): as many cells as leave the expert cache at its
+        // floor, down to this - the slot's own window plus one grow block, so a slot the headroom cannot reach
+        // still gets what its next rounds ask.
+        const bool ok = runtime_.kv_fit(s, target, pe, true,
+                                        at + runtime_.kKvWindowCells + runtime_.kKvGrowCells, true, -1, true);
+        const int64_t now = basalt::core::session_kv_cells(s);
+        switch (kv_pregrow_verdict(ok, runtime_.kv_short)) {
+            case KvFitVerdict::Soft:
+                basalt::log::warn("basalt serve", "elastic KV: slot %d got no headroom for the %lld-token read: %s",
+                             (int) b, (long long) read, pe.c_str());
+                break;
+            case KvFitVerdict::Hard:   // the room is gone for the request, not just for the headroom
+                runtime_.err = pe.empty() ? "elastic KV: the headroom of a prompt read was refused" : pe;
+                runtime_.kv_short = saved_short;
+                return false;
+            case KvFitVerdict::Fit: break;
+        }
+        if (now > had) {
+            const int64_t mib = (int64_t) (basalt::core::session_kv_bytes_for(s, now) -
+                                           basalt::core::session_kv_bytes_for(s, had)) >> 20;
+            basalt::log::info("basalt serve", "elastic KV: slot %d backed %lld -> %lld cells ahead of a %lld-token read (+%lld MiB, %.1f ms)",
+                         (int) b, (long long) had, (long long) now, (long long) read, (long long) mib,
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            pre_grown.push_back({(int) b, read, runtime_.bs[b].produced, headroom, at,
+                                 runtime_.kv_wait_started[(size_t) b]});
+        }
+    }
+    runtime_.kv_short = saved_short;
+    return true;
+}
+
 Flow QfnRequest::make_room() {
     // card 0's elastic K/V: the fitting, the other sessions' spare cells, the idle slot's cells - all resize its
     // expert cache while it may be lending to a worker's round
@@ -180,6 +258,14 @@ Flow QfnRequest::make_room() {
         return Flow::next;
     }
     if (!kv_ok) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
+    // K8b: the read that follows lends the cache's tail, and F2 keeps the shrink off while a loan is out: give the
+    // slots that will decode beside it the K/V it will make them need, while this fit's room is already here.  It
+    // knows which reads that is (pre_grow_slots); a hard refusal there is this room running out on the request, so
+    // it ends it as the refusal above does.
+    if (!pre_grow_slots()) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }

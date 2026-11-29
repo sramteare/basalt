@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "kv_park_policy.hpp"
 #include "qfn_state.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -270,12 +271,19 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
 // `may_park` false (card 0's round worker, 6d8): nothing is parked here, parking is the command thread's; a park
 // that would have let the grow through asks it (park_want) and refuses the grow with `e` empty and kv_short false,
 // so round_prologue waits the slot instead of stopping it
+// `no_park` true (make_room's pre-grow ahead of a prompt read): neither - no conversation is parked here and none is
+// asked for.  Where a park would have been tried it goes on as if the park had given nothing: to the `min_cells`
+// partial fit and then to the floor refusal (kv_short), which for that caller is a headroom it did not get.  The
+// cells it buys are an estimate of a read that has not started, and parking is the one refusal that costs an idle
+// conversation its K/V.  `no_park` wins over `may_park` (kv_park_policy.hpp); every caller that does not pass it
+// behaves exactly as before it existed
 bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells,
-                        bool may_park, int slot) {
+                        bool may_park, int slot, bool no_park) {
     kv_short = false;
     park_asked = 0;
     park_futile = false;
     loan_short_b = 0;
+    const KvPark park_at = kv_park_policy(may_park, no_park);
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
     int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
@@ -335,8 +343,12 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             park_want.compare_exchange_weak(had, short_b, std::memory_order_release);
         return true;
     };
-    if (!may_park) { if (ask_park(false)) return false; }   // whose time is up, like the old park(false) before the shrink
-    else if (!park(false)) return false;
+    // the park before the shrink: `Ask` is the round worker's, `Here` the command thread's old park(false), and
+    // `None` (a `no_park` fit) skips both and goes on as if the park had given nothing
+    if (kv_parks(park_at)) {
+        if (park_at == KvPark::Ask) { if (ask_park(false)) return false; }   // whose time is up, like the old park(false)
+        else if (!park(false)) return false;
+    }
     if (add > room && xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
@@ -347,8 +359,8 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
             const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
             return a <= room || xcache.slots_after_shrink(keep_for(a)) >= floor;
         };
-        if (!leaves_floor(cells)) {
-            if (!may_park) { if (ask_park(true)) return false; }   // any idle one, like the old park(true) at the floor
+        if (!leaves_floor(cells) && kv_parks(park_at)) {   // the same two at the floor; `None` goes on to the partial fit
+            if (park_at == KvPark::Ask) { if (ask_park(true)) return false; }   // any idle one, like the old park(true)
             else if (!park(true)) return false;
         }
         if (!leaves_floor(cells)) {
@@ -398,7 +410,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     }
     basalt::core::KvMapTimes tmap;
     if (!basalt::core::session_kv_map(s, cells, e, &tmap)) { e = "elastic KV: " + e; return false; }
-    if (parked > 0 && !cache_regrow(e)) return false;   // the rest of what they held is the cache's again
+    if (parked > 0 && !cache_regrow(e)) return false;   // the rest of what they held is the cache's again (a `no_park` fit never reaches it: it parked nothing)
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
                          "slots, in %.1f ms (map %.1f ms, zero/fill %.1f ms)",

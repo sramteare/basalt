@@ -192,6 +192,27 @@ Flow QfnRequest::prompt_end() {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    // K8b: the read's end, its loans back (the refill above) and F2's shrink block lifted with them: what make_room
+    // backed ahead of it (kv_pregrow.hpp) has settled.  The tokens and the K/V cells the slot reached while the read
+    // ran (one cell per token) are what its headroom was sizing for, and `kv_wait_started` says whether
+    // round_prologue had to wait it for K/V while the loan held the shrink off.  Under card 0's hold: between its
+    // worker's rounds, exactly as the wait marks and the slots' own counts are its worker's.  A slot that finished
+    // its request in between counts from its next admission (request_finish), so its delta can come out negative:
+    // read 0.
+    if (!pre_grown.empty()) {
+        const basalt::program::serve::CardHold hold(runtime_, 0, "pregrow end");
+        for (const PreGrow& pg : pre_grown) {
+            const auto& sl = runtime_.bs[(size_t) pg.slot];
+            basalt::log::info("basalt serve", "elastic KV: slot %d made %lld tokens and %lld cells during the "
+                                 "%lld-token read (headroom was %lld cells, %s)", pg.slot,
+                              (long long) std::max<int64_t>(0, sl.produced - pg.produced),
+                              (long long) std::max<int64_t>(0, sl.p - pg.pos), (long long) pg.read,
+                              (long long) pg.headroom,
+                              runtime_.kv_wait_started[(size_t) pg.slot] > pg.waits ? "it waited for K/V"
+                                                                                     : "no K/V wait");
+        }
+        pre_grown.clear();
+    }
     if (il_parts > 0)
         basalt::log::info("basalt batch", "the prompt was read in %lld parts, the slots decoding %.0f ms between "
                              "them", (long long) il_parts + 1, il_ms);

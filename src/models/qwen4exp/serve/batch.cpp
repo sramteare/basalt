@@ -40,7 +40,9 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             const KvWaitStat::Reason r = park_asked > 0   ? KvWaitStat::Park
                                         : loan_short_b > 0 ? KvWaitStat::Loan
                                                            : KvWaitStat::Other;
-            switch (st.visit(wnow, waiting, r, ends)) {
+            const KvWaitStat::Verdict v = st.visit(wnow, waiting, r, ends);
+            if (v == KvWaitStat::Start) ++kv_wait_started[(size_t) b];   // K8b: a wait begun, counted for good
+            switch (v) {                                                 // (make_room's pre-grow log reads the growth)
                 case KvWaitStat::Start:
                 case KvWaitStat::Turn:
                     if (r == KvWaitStat::Other)
@@ -408,6 +410,7 @@ int QfnRuntime::init_batch() {
     kv_wait.assign(bs.size(), 0);
     park_ask_served.assign(bs.size(), -1);
     kv_wait_log.assign(bs.size(), KvWaitStat{});
+    kv_wait_started.assign(bs.size(), 0);
     commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
     batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;

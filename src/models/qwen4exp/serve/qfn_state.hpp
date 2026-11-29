@@ -561,6 +561,11 @@ private:
     /// when card 0 has no worker, its worker (card_loop) when it has one, the activation under the card's hold:
     /// the same thread and lock that own kv_wait and park_ask_served, so no lock guards these
     std::vector<KvWaitStat> kv_wait_log{};
+    /// per slot, how many K/V waits it has begun (round_prologue's `wait_log` counts a new one at its Start): never
+    /// reset, so the difference between the count at make_room's pre-grow and the count at the read's end is the
+    /// number of K/V waits this slot began during the read (the pre-grow's end line).  Written only by
+    /// round_prologue, like kv_wait_log, under the same lock.
+    std::vector<uint64_t> kv_wait_started{};
     bool slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
     bool commit_settle(std::string& e);
     bool commit_settle(SlotCard& c, std::string& e);
@@ -640,10 +645,14 @@ private:
     bool peer_due_apply(std::string& e);
     /// `may_park` false (card 0's round worker, 6d8): no idle conversation is parked here, parking is the command
     /// thread's; a park that would have let the grow through asks the command thread (park_want) and returns false
-    /// with `e` empty and kv_short false, so round_prologue waits the slot instead of stopping it.  `slot`: the
+    /// with `e` empty and kv_short false, so round_prologue waits the slot instead of stopping it.  `no_park` true
+    /// (make_room's pre-grow ahead of a prompt read): neither - where a park would have been tried the fit goes on as
+    /// if it had given nothing, to the `min_cells` partial fit and the floor refusal (`kv_short`), so a headroom it
+    /// cannot buy without dropping an idle conversation's K/V is the headroom it does not get.  `no_park` wins over
+    /// `may_park` (kv_park_policy.hpp); every caller that leaves it out behaves as before.  `slot`: the
     /// batch slot this fit is for (round_prologue, -1 elsewhere): what keeps its wait's park_served-at-ask mark
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1,
-                bool may_park = true, int slot = -1);
+                bool may_park = true, int slot = -1, bool no_park = false);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e);
     uint64_t row_hash(int t);
     bool kv_give_back(int64_t ss_keep, const basalt::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);

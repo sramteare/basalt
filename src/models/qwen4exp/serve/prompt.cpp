@@ -129,6 +129,8 @@ bool QfnRequest::refill(std::string& e) {
     }
     const bool loan_was_out = runtime_.card0_loan_out.load();
     runtime_.card0_loan_out = runtime_.any_loan_out();   // F2: what this refill gave back lifts the round prologue's shrink block
+    // K8b: what make_room's headroom bought is logged once the whole read is done (prompt_end): a part's loan coming
+    // back here is not the read's end (read_to refills between the parts), and a read that never lent has nothing.
     if (loan_was_out && !runtime_.card0_loan_out.load())
         runtime_.workers[0].cv.notify_one();   // 6g: the shrink is open again: a slot waiting on card 0's worker retries now
     ov_copied = false;
