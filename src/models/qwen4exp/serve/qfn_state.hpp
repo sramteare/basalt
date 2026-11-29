@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "kv_wait_stat.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -303,6 +304,7 @@ public:
     void slot_activating(int b) override {
         if (b >= 0 && b < (int) kv_wait.size()) kv_wait[(size_t) b] = 0;
         if (b >= 0 && b < (int) park_ask_served.size()) park_ask_served[(size_t) b] = -1;
+        if (b >= 0 && b < (int) kv_wait_log.size()) kv_wait_log[(size_t) b].reset();   // its reason log too
     }
     bool worker_failed() const override { for (const CardWorker& w : workers) if (w.failed.load()) return true; return false; }
     bool worker_running() const override {
@@ -504,6 +506,10 @@ private:
     /// the last kv_fit on this thread refused a grow that only a park could fit (may_park false): the bytes it was
     /// short by, 0 none - round_prologue logs the slot's wait with it, once per wait
     int64_t park_asked{};
+    /// the last kv_fit on this thread refused a grow in the no-shrink path (a prompt read beside the slots blocks
+    /// the shrink: its loan out, or an overlapped read): the bytes it was short of free VRAM, 0 none -
+    /// round_prologue logs the wait's (L) line with it
+    int64_t loan_short_b{};
     /// the last kv_fit on this thread ended a wait on a service that gave nothing back (above): round_prologue logs it
     bool park_futile{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
@@ -549,6 +555,11 @@ private:
     /// gpu-mode pool (6d8): per slot, park_served at its wait's first ask (-1: no ask of the current wait yet):
     /// a service past that mark that gave <= 0 ends the wait as the old park() returning 0 did (kv.cpp, batch.cpp)
     std::vector<int64_t> park_ask_served{};
+    /// per slot, the K/V wait's reason log (kv_wait_stat.hpp): its current reason and segment, the loan/park ms
+    /// split and which reason lines went.  Written only by round_prologue and slot_activating - the command thread (next_batch_window)
+    /// when card 0 has no worker, its worker (card_loop) when it has one, the activation under the card's hold:
+    /// the same thread and lock that own kv_wait and park_ask_served, so no lock guards these
+    std::vector<KvWaitStat> kv_wait_log{};
     bool slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
     bool commit_settle(std::string& e);
     bool commit_settle(SlotCard& c, std::string& e);

@@ -25,7 +25,32 @@ uint64_t QfnRuntime::row_hash(int t) {
 bool QfnRuntime::round_prologue(int card, std::string& e) {
     if (card != 0) return true;
     constexpr int MR = basalt::kernels::kVerifyMaxT;
-    if (kv_floor > 0)
+    if (kv_floor > 0) {
+        const int64_t wnow = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 Clock::now().time_since_epoch()).count();   // the prologue's timestamp
+        // one prologue visit of slot b's wait log (kv_wait_stat.hpp): attribute the time since its previous visit to
+        // the reason seen there, and log what the verdict asks: the reason line when the wait starts or turns, the
+        // loan/park split when it ends.  park_asked/loan_short_b are QfnRuntime members under card 0's lock (the
+        // worker's w.mu, the activation/round CardHold on the command thread), read right after kv_fit under it.
+        auto wait_log = [this, wnow](int b, bool waiting, bool ends) {
+            KvWaitStat& st = kv_wait_log[(size_t) b];
+            const KvWaitStat::Reason r = park_asked > 0 ? KvWaitStat::Park : KvWaitStat::Loan;
+            switch (st.visit(wnow, waiting, r, ends)) {
+                case KvWaitStat::Start:
+                case KvWaitStat::Turn:
+                    basalt::log::info("basalt batch", "slot %d waits for K/V: %s (%lld MiB short)", b,
+                                      r == KvWaitStat::Park ? "the command thread is asked to park"
+                                                            : "a prompt read beside the slot blocks the shrink",
+                                      (long long) ((r == KvWaitStat::Park ? park_asked : loan_short_b) >> 20));
+                    break;
+                case KvWaitStat::End:
+                    basalt::log::info("basalt batch", "slot %d waited %.1f ms for K/V (loan %.1f + park %.1f)", b,
+                                      st.loan_ms + st.park_ms, st.loan_ms, st.park_ms);
+                    st.reset();
+                    break;
+                default: break;
+            }
+        };
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (!bs[(size_t) b].active) continue;
             if (slot_card(b) != card) continue;
@@ -34,7 +59,8 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             if (!was_waiting) park_ask_served[(size_t) b] = -1;   // a fresh wait asks fresh (kv.cpp)
             basalt::core::SessionState& u = *bslot_ss[0][(size_t) b];
             const int64_t backed = basalt::core::session_kv_cells(u), at = bs[(size_t) b].p;
-            if (at + 2 * MR + 64 <= backed) continue;
+            if (at + 2 * MR + 64 <= backed) { wait_log(b, false, true); continue; }   // enough cells: no wait (an
+                                                                                      // old one ended without a visit)
             std::string ke;
             if (!ov_active && ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
             // on a card's round worker (6d8) nothing parks: the fit asks the command thread instead (park_want)
@@ -43,7 +69,7 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             if (park_futile && park_asked == 0)   // once per wait: its park was asked, the service gave nothing, going on
                 basalt::log::info("basalt batch", "slot %d: the command thread's park gave nothing back; going on without it",
                                   b);
-            if (fit_ok) continue;
+            if (fit_ok) { wait_log(b, false, true); continue; }   // the wait ended: the grow went through
             if (!ke.empty() && kv_short) {   // the expert cache's floor: this slot's reply ends here
                 BSlot& sl = bs[(size_t) b];
                 basalt::log::warn("basalt batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
@@ -61,16 +87,21 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
                 sl.guard.reset();
                 kv_wait[(size_t) b] = 1;
                 park_ask_served[(size_t) b] = -1;   // its wait ended here: the next conversation's asks fresh
+                wait_log(b, false, true);   // its wait ends at the floor: log the split line
                 continue;
             }
             if (!ke.empty()) { e = ke; return false; }   // the caller prints its ERR line, as today
             if (at + 2 * MR > backed) {
                 kv_wait[(size_t) b] = 1;
-                if (park_asked > 0 && !was_waiting)   // once per wait, not every round
-                    basalt::log::info("basalt batch", "slot %d waits for the command thread to park (%lld MiB short)",
-                                      b, (long long) (park_asked >> 20));
+                wait_log(b, true, false);   // (L) or (P), once per reason per wait (kv_wait_stat.hpp)
+            } else {
+                // the 2 windows are backed although the last grow failed.  A waiting slot decodes nothing, so its
+                // `at` stays put and `backed` only grows when a fit succeeds: this branch sees only slots that are
+                // not waiting, and the visit can only return Stay.  The call stays so every prologue round visits.
+                wait_log(b, false, true);
             }
         }
+    }
     return true;
 }
 
@@ -367,6 +398,7 @@ int QfnRuntime::init_batch() {
     }
     kv_wait.assign(bs.size(), 0);
     park_ask_served.assign(bs.size(), -1);
+    kv_wait_log.assign(bs.size(), KvWaitStat{});
     commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot); the scripted test drive keeps its own
     batch_spec = mtp_on && mtp.main_store() > 0 && o.batch > 0;

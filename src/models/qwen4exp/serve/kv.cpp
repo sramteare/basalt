@@ -275,6 +275,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     kv_short = false;
     park_asked = 0;
     park_futile = false;
+    loan_short_b = 0;
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
     int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
@@ -288,7 +289,7 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     // a grow free VRAM already covers maps without a drain, as the no-shrink path beside a prompt read does; the
     // drain is only for when it does not, and its frees show in the free-VRAM reading only once it has run
     if (add > room) {
-        if (!shrink) { e.clear(); return false; }
+        if (!shrink) { e.clear(); loan_short_b = add - room; return false; }   // the (L) wait: its MiB short
         if (!kv_drain(e)) return false;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
