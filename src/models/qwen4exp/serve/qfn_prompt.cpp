@@ -192,13 +192,17 @@ Flow QfnRequest::prompt_end() {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    // K8b: the read's end, its loans back (the refill above) and F2's shrink block lifted with them: what make_room
+    // K8b: the read is over, its loans back (the refill above) and F2's shrink block lifted with them: what make_room
     // backed ahead of it (kv_pregrow.hpp) has settled.  The tokens and the K/V cells the slot reached while the read
     // ran (one cell per token) are what its headroom was sizing for, and `kv_wait_started` says whether
     // round_prologue had to wait it for K/V while the loan held the shrink off.  Under card 0's hold: between its
-    // worker's rounds, exactly as the wait marks and the slots' own counts are its worker's.  A slot that finished
-    // its request in between counts from its next admission (request_finish), so its delta can come out negative:
-    // read 0.
+    // worker's rounds, exactly as the wait marks and the slots' own counts are its worker's.  A BYIELD or a cancel
+    // reaches here too: read_to returns Flow::quit (above) and request_prefill.cpp:82 breaks into prompt_end below
+    // it, so the line covers the part of the read that happened while `read` prints the length it was planned with,
+    // and a request the server sends again pre-grows again.  No card 0 slot is admitted in between: admission is
+    // the command thread's and runs after the read (src/program/serve/request_finish.cpp:143-168, and it aborts if a
+    // card 0 slot is activated during a windows read), and a slot whose request ends mid-read keeps its `p` and
+    // `produced` until its next admission, so the max(0, ...) below is a guard, not a case that happens.
     if (!pre_grown.empty()) {
         const basalt::program::serve::CardHold hold(runtime_, 0, "pregrow end");
         for (const PreGrow& pg : pre_grown) {

@@ -126,8 +126,10 @@ void QfnRequest::validate_incoming() {
 // of what the slot's next rounds need, sized and capped by kv_pregrow.hpp.  Under make_room's card 0 hold - the lock
 // card 0's worker holds over its round prologue, so the two never resize one slot's K/V at once.  A fit the expert
 // cache's floor refuses leaves that slot to wait for the read, as it does without the pre-grow (the request's
-// admission was the fit above's); a fit that fails for any other reason is the room running out on the request, the
-// way that fit's failure does: false with `runtime_.err`, and make_room answers it the same way.
+// admission was the fit above's); a fit that fails for any other reason is the room gone, and make_room answers it
+// the way it answers that fit's own failure: false with `runtime_.err`, which it returns as Flow::error after the ERR
+// line - this request ends and the engine with it, every slot it runs, and the server restarts it on the next request
+// (serve/service.py:393).  Only the soft one lets the request go on: it is a slot's headroom this fit could not back.
 bool QfnRequest::pre_grow_slots() {
     pre_grown.clear();   // a request that died before its read's end left its records here
     // what this request reads: its prompt past what the session holds when the read starts.  make_room runs before
@@ -177,7 +179,7 @@ bool QfnRequest::pre_grow_slots() {
                 basalt::log::warn("basalt serve", "elastic KV: slot %d got no headroom for the %lld-token read: %s",
                              (int) b, (long long) read, pe.c_str());
                 break;
-            case KvFitVerdict::Hard:   // the room is gone for the request, not just for the headroom
+            case KvFitVerdict::Hard:   // the room is gone, not just the headroom's: make_room ends the engine with this
                 runtime_.err = pe.empty() ? "elastic KV: the headroom of a prompt read was refused" : pe;
                 runtime_.kv_short = saved_short;
                 return false;
@@ -263,8 +265,11 @@ Flow QfnRequest::make_room() {
     }
     // K8b: the read that follows lends the cache's tail, and F2 keeps the shrink off while a loan is out: give the
     // slots that will decode beside it the K/V it will make them need, while this fit's room is already here.  It
-    // knows which reads that is (pre_grow_slots); a hard refusal there is this room running out on the request, so
-    // it ends it as the refusal above does.
+    // knows which reads that is (pre_grow_slots).  A hard refusal there is the room gone, and it goes the way the fit
+    // above's failure goes: the ERR line, then Flow::error, run_requests' exit 1 (src/program/serve/runtime.cpp:119) -
+    // this request ends and the engine with it, every slot it runs, and the server restarts it on the next request
+    // (serve/service.py:393).  A soft one never reaches here: pre_grow_slots logs a warning for that slot and the read
+    // goes on - unlike the soft answer above, which refuses this prompt, this one costs only that slot's headroom.
     if (!pre_grow_slots()) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;

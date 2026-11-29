@@ -117,8 +117,9 @@ private:
     bool kv_ok{};
     // K8b: the card 0 slots make_room backed ahead of this request's read (see kv_pregrow.hpp): the read's length,
     // the headroom it asked for, and what the slot had produced and reached then (`produced`, `pos`, one K/V cell
-    // per token), with the K/V waits it had begun (`waits`, kv_wait_started).  prompt_end() logs what they made
-    // during the whole read, once its loans are back.
+    // per token), with the K/V waits it had begun (`waits`, kv_wait_started).  prompt_end() logs what they made once
+    // its loans are back - on a cancelled read too, where the line covers the part that was read while it prints the
+    // length the read was planned with.
     struct PreGrow { int slot{}; int64_t read{}; int64_t produced{}; int64_t headroom{}; int64_t pos{}; uint64_t waits{}; };
     std::vector<PreGrow> pre_grown{};
     // `copied`: the copies already ran (and were waited for) on the overlapped read's thread, so only the table is left
@@ -237,8 +238,11 @@ private:
     Flow make_room() override;
     /// K8b: the card 0 slots' elastic K/V ahead of a prompt read beside the decoding slots (kv_pregrow.hpp), under
     /// make_room's card 0 hold; it does nothing when the read will not lend.  False with `runtime_.err` set on a
-    /// hard fit refusal (kv_pregrow_verdict): make_room fails the request then, as it does on its own fit's.
-    /// A soft one (the expert cache's floor) only leaves that slot to wait for the read.
+    /// hard fit refusal (kv_pregrow_verdict), which make_room answers exactly as its own fit's failure: the ERR line,
+    /// then Flow::error, so this request ends there and the engine with it (run_requests,
+    /// src/program/serve/runtime.cpp:119) - every slot the engine runs - and the server restarts it on the next
+    /// request (serve/service.py:393).
+    /// A soft one (the expert cache's floor) only leaves that slot to wait for the read: the request goes on with it.
     bool pre_grow_slots();
     Flow restore_image() override;
     void adopt_checkpoints() override;
