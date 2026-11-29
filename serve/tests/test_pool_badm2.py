@@ -12,7 +12,6 @@ import time
 import unittest
 import urllib.request
 
-import pytest
 
 from serve.tests import test_parallel
 
@@ -222,11 +221,6 @@ class PoolBadm2(unittest.TestCase):
     # On BADM 1 the same cancel holds size(), the prompt's whole count: its admission fed the T token already. A twin
     # pinning that cannot run on this fake: it ends a BSTOPped BADM 1 slot with one fed token extra the server counts
     # (measured size() + 1: .k2-logs/k10a3-badm1-held.txt), so only the BADM 2 pair below pins what it claims.
-    @pytest.mark.xfail(strict=True, raises=AssertionError)    # the expected failure is ONLY the held-count assert:
-    # every precondition of these two tests raises RuntimeError (require/admitted_checked), which this mark does not
-    # accept, so a broken setup fails the test instead of xfailing it; strict=True turns a server fix into "unexpected
-    # success". Today the BDONE path holds 0: process.py ~1645 guards the hold with `if len(out) > gen0 else 0`. The
-    # slot really keeps the prompt's n-1 cells (its last prompt token is not fed), so the right value is size() - 1.
     def test_a_cancel_before_the_first_bt_line_holds_the_prompt_less_one(self):
         """Cancelled between `BADM 2` and the first BT line, its consumer riding the run to its BDONE: the slot holds
         the prompt's token count minus one (its last prompt token is not fed yet)."""
@@ -256,10 +250,6 @@ class PoolBadm2(unittest.TestCase):
         self.assertEqual(self.engine.slot_held[slot], len(prompt) - 1,
                          f"observed held={self.engine.slot_held[slot]}, expected {len(prompt) - 1}")
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError)    # same guarantee as the test above, and today it holds
-    # 0 too, but for the other reason: its consumer never sees the BDONE - closing the generator leaves through the
-    # finally path (process.py ~1694), which passes free() (~1164) a stream=None in this no-token case. Fixing only
-    # that path flips this test; the ~1645 guard still holds the test above at 0 (shown on copies: .answersK10a4 notes).
     def test_a_cancel_before_the_first_bt_line_on_generator_close_holds_the_prompt_less_one(self):
         """The finally-path twin: the same BADM 2 cancel before any token, but arriving as a disconnect does
         (serve/handler.py ~868-869: cancel set, then the generator closed): after the slot's BDONE it holds
