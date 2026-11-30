@@ -58,7 +58,7 @@ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
 // request.cpp runs before it must not touch rc_ - the rule is stated on the rc_ member in qfn_request.hpp
 void QfnRequest::pick_read_card() {
     const int slot_cd = runtime_.admit_slot >= 0 ? runtime_.slot_card(runtime_.admit_slot) : -1;
-    const bool enabled = basalt::core::exp_flag("card1_reads", 0) == 1;
+    const bool enabled = runtime_.kCard1ReadsBuilt && basalt::core::exp_flag("card1_reads", 0) == 1;
     const bool card_ready = slot_cd >= 0 && slot_cd < (int) runtime_.read_cards.size();
     const bool active_slot = enabled && card_ready && slot_cd >= 1 && runtime_.card_slot_active(slot_cd);
     rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot)];

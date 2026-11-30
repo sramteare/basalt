@@ -226,8 +226,8 @@ struct PfPart {
 };
 
 /// The read side of one card: the objects a prompt read uses there. Card 0's entry points at the runtime's own
-/// objects; a gpu-mode pool replica gets one in a later step. References only, no ownership. Fields are added by
-/// the steps that route more of the request path through it.
+/// objects; a gpu-mode pool replica gets one from init_read_card (pool_cards.cpp) when its prompt path could be
+/// built. References only, no ownership. Fields are added by the steps that route more of the request path through it.
 struct ReadCard {
     int card = 0;                                   ///< its index in gpu (0: the main card); the CardHold index
     int dev = 0;                                    ///< its CUDA device
@@ -255,6 +255,17 @@ struct ReadCard {
                                               ///< `ov_active`)
     basalt::core::CheckpointDeferral* ckd = nullptr;   ///< its deferred checkpoint save, null: it saves at once
                                                        ///< (card 0: the runtime's `ckd`)
+};
+
+/// What a replica card's ReadCard points into that the Replica itself does not hold (card 0's are runtime
+/// members).  Held by pointer in `read_states`, so its address never moves.
+struct ReadCardState {
+    std::vector<PfPart> parts{};                  ///< its one loan participant: its own cache, session, prompt path
+    std::atomic<bool> loan_out{false};            ///< a loan of its cache tail is out
+    std::atomic<bool> ov_active{false};           ///< an overlapped read runs on it
+    basalt::core::SessionState* rsp = nullptr;    ///< the session its read writes (its replica's `st.ss`)
+    void* cs = nullptr;                           ///< its compute stream as the session helpers take it
+    const basalt::core::QsaState* mtp_kv = nullptr;   ///< its drafter's K/V state, null without a drafter
 };
 
 // A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
@@ -577,10 +588,17 @@ private:
     // commit while it runs beside the drafts, and the slots whose next cells wait for a prompt read beside them
     std::vector<std::unique_ptr<QfnSlotSession>> slot_ss{};
     std::vector<SlotCard> cards{};              ///< the cards holding batch slots (today: card 0, the runtime's own objects)
-    std::vector<ReadCard> read_cards{};         ///< the cards a prompt can be read on (today: card 0 only)
+    /// the cards a prompt can be read on: card 0's entry (init_read_cards) plus one per replica card whose prompt
+    /// path init_read_card could build (pool_cards.cpp)
+    std::vector<ReadCard> read_cards{};
     /// fills read_cards (qfn_commands.cpp), in EVERY mode: each request reads through its entry (rc_), so the
-    /// table is never empty once init_before_input started; today it holds card 0's entry only
+    /// table is never empty once init_before_input started; it holds card 0's entry, and init_read_card adds a
+    /// replica card's entry when that card's prompt path could be built
     void init_read_cards();
+    std::vector<std::unique_ptr<ReadCardState>> read_states{};   ///< gpu-mode pool: the replica cards' read state
+    static constexpr bool kCard1ReadsBuilt = false;   ///< the slot copies a card-1 read needs exist (later step)
+    /// gpu-mode pool: replica ci's read side, built once at start (pool_cards.cpp); 0 built/skipped, else stop code
+    int init_read_card(size_t ci);
     /// installs the prompt path's progress and chunk hooks on rc->sp; they reach the card's objects through rc
     void install_read_hooks(ReadCard* rc);
     /// the conversation bookkeeping (live, live_imgs, live_ok, cvec_cached, checks) of each read card while another

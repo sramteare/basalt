@@ -275,8 +275,9 @@ int QfnRuntime::init_after_input() {
     return 0;
 }
 
-// The table of cards a prompt can be read on (read_card.hpp): today only card 0, whose entry points at the
-// runtime's own read objects (as SlotCard's card 0 entry does, batch.cpp:349-368).
+// The table of cards a prompt can be read on (read_card.hpp): this adds card 0's entry, whose fields point at the
+// runtime's own read objects (as SlotCard's card 0 entry does, batch.cpp:349-368); a replica card's entry is added
+// by init_read_card (pool_cards.cpp) when its prompt path could be built.
 // It runs first in init_before_input (see there) and only takes ADDRESSES: of members that get their values
 // later in init (`win_pool_fn`, `win_pool_user`, `d_hist`, `pf_parts`, `card0_loan_out`), of `host_res`, which
 // the load filled, and `this` in the uploader.
@@ -326,13 +327,16 @@ void QfnRuntime::load_read_book(int card) {
 
 void QfnRuntime::at_exit() {
     for (int ci = 1; ci >= 0; --ci) card_stop(ci);   // gpu-mode pool: the rounds end before the engine's last reports
-    for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
-        if (p.own == nullptr) continue;
-        const basalt::core::OnDevice on(p.dev);
-        (void) cudaDeviceSynchronize();
-        cudaFree(p.own);
-        p.own = nullptr;
-        p.own_bytes = 0;
+    // card 0's `parts` IS `pf_parts` (set in init_read_cards above), so card 0's buffers free exactly as before
+    for (ReadCard& rc : read_cards) {
+        for (PfPart& p : *rc.parts) {   // a read beside the decoding slots that ended with its own memory still held
+            if (p.own == nullptr) continue;
+            const basalt::core::OnDevice on(p.dev);
+            (void) cudaDeviceSynchronize();
+            cudaFree(p.own);
+            p.own = nullptr;
+            p.own_bytes = 0;
+        }
     }
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());

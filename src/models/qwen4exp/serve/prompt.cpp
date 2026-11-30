@@ -351,8 +351,8 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
             if (!rc_->loan_fallback) {   // this card's read lends nothing: the chunk already shrank for its buffers,
                                          // and a card that cannot hold them ends the read instead of lending
-                // no card sets `loan_fallback` false in this tree: this path is checked by reading and by the
-                // `no_room_verdict` test only
+                // no read runs on a card that sets `loan_fallback` false yet (card 1's entry in `init_read_card`,
+                // pool_cards.cpp, does set it): this path is checked by reading and by the `no_room_verdict` test only
                 // the helper only names the two endings: nothing about the engine is pinned by its test until a
                 // card sets `loan_fallback` false
                 if (no_room_verdict(rc_->loan_fallback) == NoRoom::end_request) own_no_room = true;

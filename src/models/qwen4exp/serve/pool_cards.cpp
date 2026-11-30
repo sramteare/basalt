@@ -77,12 +77,161 @@ int QfnRuntime::init_pool_cards() {
             basalt::log::error("basalt serve", "pool, CUDA%d: the penalty-history allocation failed", r.st.dev);
             return 1;
         }
+        if (const int code = init_read_card(ci)) return code;
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         basalt::log::info("basalt serve", "pool: CUDA%d serves slots %d-%d (verifier, drafter and %d slot sessions "
                              "ready); %.2f GiB free",
                           r.st.dev, c * o.batch, c * o.batch + n - 1, n, (double) free_b / 1073741824.0);
     }
+    return 0;
+}
+
+// gpu-mode pool: card 1's (replica ci's) read side: its prompt path over the tail of ITS own expert cache, with the
+// chunk card 0 chose, and the ReadCard entry a later step will read a card-1 slot's prompt through.  No request uses
+// the entry yet (the pick ignores --exp card1_reads until the slot copies a card-1 read needs exist).  Returns 0 on
+// every path except the table guard, which stops the start; a card that cannot build a read side only logs a warning
+// and runs on with its slots' prompts read on card 0, exactly as today.  Never stops the start otherwise.
+int QfnRuntime::init_read_card(size_t ci) {
+    engine_local::Replica& r = *replicas[ci];
+    const int c = (int) ci + 1;
+    PoolCardState& ps = *pool_cards[ci];
+    const basalt::core::OnDevice on(r.st.dev);
+    // one local Skip so no path can forget the warning and the INFO line; `code` is the one word the server reads
+    auto skip = [&](const char* code, const std::string& reason) {
+        basalt::log::warn("basalt serve", "pool: CUDA%d has no prompt path of its own (%s): its slots' prompts are "
+                             "read on CUDA0", r.st.dev, reason.c_str());
+        std::printf("INFO read_card%d=absent:%s\n", c, code);
+        return 0;
+    };
+    // (b) a layer split is not gpu-mode pool; and with no loan on card 0 there is nothing to mirror here
+    if (!stages.empty()) return skip("layer_split", "a layer split is on");
+    if (pf_parts.empty() || pf_parts[0].first < 0)
+        return skip("card0_no_loan", "CUDA0's prompt path has its own buffers");
+    // (f) the table guard: the hooks keep pointers to entries (never realloc) and the pick indexes by card number
+    if (read_cards.size() >= read_cards.capacity() || (size_t) c != read_cards.size()) {
+        basalt::log::error("basalt serve", "pool: read card table: card %d does not fit (size %zu, capacity %zu)",
+                           c, read_cards.size(), read_cards.capacity());
+        return 1;
+    }
+    // (c) the plan, from card 1's OWN cache and its own field order (compare prompt.cpp:489): its cache holds every
+    // layer, so lb 0 .. g.n_layers; first/first_now stay -1 until a loan is planned
+    PfPart p{&r.st.cache, &r.st.ss, &r.st.sp, r.st.dev, 0, g.n_layers, -1, -1, 0, {}};
+    const int64_t need = part_slots(p, o.prefill_chunk);
+    const int32_t first = read_loan_first(r.st.cache.slots(), need);
+    if (first < 0) {
+        char b[160];
+        std::snprintf(b, sizeof b, "its cache of %lld slots cannot lend the %lld a %lld-token chunk needs",
+                      (long long) r.st.cache.slots(), (long long) need, (long long) o.prefill_chunk);
+        return skip("cache_too_small", b);
+    }
+    p.first = first;
+    p.first_now = first;
+    // (d) its own memory before and after the layout, so the log says what the path took
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const size_t free_before = free_b;
+    // its OWN residency table (r.host_res.data(), not card 0's host_res), its OWN session and cache, its OWN stream;
+    // the borrowed region is the cache tail from `first` (compare the stage form prompt.cpp:41-42)
+    if (!r.st.sp.init(r.st.wt, g, r.st.ss, srcp, &r.st.cache, r.host_res.data(), o.prefill_chunk,
+                      (void*) r.st.stream, err, r.st.cache.device_slot(first), part_bytes(p, first))) {
+        const std::string why = err;
+        r.st.sp.reset();
+        (void) cudaGetLastError();
+        err.clear();
+        return skip("init_failed", why);
+    }
+    size_t free_after = 0;
+    basalt::core::gpu_mem_info(&free_after, &total_b);
+    // (e) the state its ReadCard points into (heap: the entry holds these addresses for the process's life)
+    read_states.push_back(std::make_unique<ReadCardState>());
+    ReadCardState& rs = *read_states.back();
+    rs.parts.push_back(p);
+    rs.rsp = &r.st.ss;
+    rs.cs = (void*) r.st.stream;
+    rs.mtp_kv = mtp_on ? &r.mtp.kv_state() : nullptr;   // as load/sessions.cpp:639 does for card 0
+    // (g) every field of the entry; the fields pointing AT a pointer variable take the address of a variable that
+    // outlives the start (rs.*, ps.*, r.st.*), never a local
+    ReadCard r1{};
+    r1.card = c;
+    r1.dev = r.st.dev;
+    r1.sp = &r.st.sp;
+    r1.ver = &r.st.ver;
+    r1.mtp = &r.mtp;
+    r1.drive = &r.drive;
+    r1.pool_fn = &ps.pool_fn;
+    r1.pool_user = &ps.pool_user;
+    r1.d_hist = &ps.d_hist;
+    r1.parts = &rs.parts;
+    r1.loan_out = &rs.loan_out;
+    r1.ov_active = &rs.ov_active;
+    r1.host_res = &r.host_res;
+    // puts its residency table on its device: the same two calls res_put makes (token_path.cpp:278-281).  `r` is
+    // held by unique_ptr in `replicas`, so it stays valid for as long as the entry (the runtime) lives
+    r1.upload_res = [&r] {
+        const basalt::core::OnDevice rd(r.st.dev);
+        (void) basalt::core::device_copy(r.st.d_res, r.host_res.data(),
+                                         r.host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        (void) cudaStreamSynchronize(cudaStreamLegacy);
+    };
+    r1.loan_fallback = false;   // its read beside a decode never lends
+    r1.rsp = &rs.rsp;
+    r1.cs = &rs.cs;
+    r1.stream = &r.st.stream;
+    r1.mtp_kv = &rs.mtp_kv;
+    r1.ckd = nullptr;   // card 1 never defers a checkpoint save (defers_checkpoint, read_card.hpp): ckd_finish()
+                        // knows only card 0's
+    // (h) add it and put its progress/chunk hooks on it; after_input_start (which sets should_stop for card 0) ran
+    // in init_protocol, before init_after_input reached init_pool_cards -> this, so set it here too
+    read_cards.push_back(r1);
+    install_read_hooks(&read_cards.back());
+    read_cards.back().sp->should_stop = [this] { return halted(); };
+    // (i) the start lines
+    basalt::log::info("basalt serve", "pool: CUDA%d prompt path ready: %lld-token chunk, borrows %lld of its %lld "
+                         "cache slots from slot %d (%.2f GiB); CUDA0 borrows %lld of %lld from slot %d (%.2f GiB)",
+                      r.st.dev, (long long) o.prefill_chunk, (long long) (r.st.cache.slots() - first),
+                      (long long) r.st.cache.slots(), first, (double) part_bytes(p, first) / 1073741824.0,
+                      (long long) (xcache.slots() - pf_parts[0].first), (long long) xcache.slots(),
+                      pf_parts[0].first, (double) part_bytes(pf_parts[0], pf_parts[0].first) / 1073741824.0);
+    basalt::log::info("basalt serve", "pool: CUDA%d prompt path took %.0f MiB of its own memory; %.2f GiB free",
+                      r.st.dev, (double) ((int64_t) free_before - (int64_t) free_after) / 1048576.0,
+                      (double) free_after / 1073741824.0);
+    // the two loans' experts: do a card-1 read and a card-0 read take the same experts out of VRAM?
+    const auto t0 = tail_experts(host_res, pf_parts[0].first);
+    const auto t1 = tail_experts(r.host_res, first);
+    const TailOverlap ov = tail_overlap(t0, t1);
+    if (ov.a == ov.b && ov.b == ov.both)
+        basalt::log::info("basalt serve", "pool: a read's loan takes %lld experts out of CUDA0's cache and %lld out "
+                             "of CUDA%d's; %lld are the same (the two cards lend the same experts)",
+                           (long long) ov.a, (long long) ov.b, r.st.dev, (long long) ov.both);
+    else
+        basalt::log::warn("basalt serve", "pool: a read's loan takes %lld experts out of CUDA0's cache and %lld out "
+                             "of CUDA%d's; %lld are the same (DIFFERENT sets: a prompt read on CUDA%d streams other "
+                             "experts than one read on CUDA0)",
+                           (long long) ov.a, (long long) ov.b, r.st.dev, (long long) ov.both, r.st.dev);
+    // the prompt buffers each card needs per chunk: card 0 / card 1, GiB
+    std::string bys;
+    for (const int ch : {1024, 4096, 8192, 16384, 32768}) {
+        if ((int64_t) ch > o.prefill_chunk) continue;
+        char cb[80];
+        std::snprintf(cb, sizeof cb, "%s%d: %.2f/%.2f", bys.empty() ? "" : ", ", ch,
+                      (double) basalt::prefill::Prefill::bytes_needed(g, ss, ch) / 1073741824.0,
+                      (double) basalt::prefill::Prefill::bytes_needed(g, r.st.ss, ch) / 1073741824.0);
+        bys += cb;
+    }
+    if (o.prefill_chunk != 1024 && o.prefill_chunk != 4096 && o.prefill_chunk != 8192 &&
+        o.prefill_chunk != 16384 && o.prefill_chunk != 32768) {
+        char cb[96];
+        std::snprintf(cb, sizeof cb, "%s%lld: %.2f/%.2f", bys.empty() ? "" : ", ", (long long) o.prefill_chunk,
+                      (double) basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk) / 1073741824.0,
+                      (double) basalt::prefill::Prefill::bytes_needed(g, r.st.ss, o.prefill_chunk) / 1073741824.0);
+        bys += cb;
+    }
+    basalt::log::info("basalt serve", "pool: prompt buffers by chunk, CUDA0 / CUDA%d GiB: %s", r.st.dev, bys.c_str());
+    std::printf("INFO read_card%d=ready\n", c);
+    if (basalt::core::exp_flag("card1_reads", 0) == 1 && !kCard1ReadsBuilt)
+        basalt::log::warn("basalt serve", "--exp card1_reads=1 is IGNORED: this build has card 1's prompt path but "
+                             "not yet the slot copies a read there needs; every prompt is read on CUDA0");
     return 0;
 }
 

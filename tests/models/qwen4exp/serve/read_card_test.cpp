@@ -152,6 +152,11 @@ int main() {
         te(13, {});             // nothing held that late
         te(-1, {});             // no loan at all: NOT every expert
         te(0, {0, 2, 3, 4, 5}); // every held expert, the -1 entry never listed
+        // an entry that holds slot 0 is taken by a loan from slot 0 (a residency value of 0 is held, not "absent")
+        const std::vector<int32_t> res0 = {0, -1, 3};
+        char m0[160];
+        std::snprintf(m0, sizeof m0, "tail_experts({0, -1, 3}, 0) -> 2 experts (slot 0 is held)");
+        check(tail_experts(res0, 0) == std::vector<int32_t>({0, 2}), m0);
     }
     // ---- tail_overlap: how two ascending taken-out lists overlap (the two cards' loans at the start of a read)
     {
@@ -167,13 +172,15 @@ int main() {
         ov({}, {1}, 0, 1, 0);                      // one empty list
         ov({2, 4, 6}, {2, 4, 6}, 3, 3, 3);         // identical lists of 3
         ov({1, 2}, {3, 4}, 2, 2, 0);               // disjoint
+        ov({1}, {}, 1, 0, 0);                      // the other side empty
+        ov({1, 2, 3, 9}, {2, 9}, 4, 2, 2);         // unequal lengths: a leftover tail on the longer list
     }
     // ---- defers_checkpoint: all eight combinations; true only for (asked, no split, has buffer)
     for (int bits = 0; bits < 8; ++bits) {
         const bool asked = (bits & 1) != 0;
         const bool no_stages = (bits & 2) != 0;
         const bool has_deferral = (bits & 4) != 0;
-        const bool want = asked && no_stages && has_deferral;
+        const bool want = bits == 7;   // independent oracle: true only for (asked, no split, has buffer)
         char msg[160];
         std::snprintf(msg, sizeof(msg), "defers_checkpoint(%d, %d, %d) -> %d", asked ? 1 : 0, no_stages ? 1 : 0,
                       has_deferral ? 1 : 0, want ? 1 : 0);

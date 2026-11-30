@@ -14,8 +14,9 @@ namespace basalt::models::qwen4exp::serve {
 /// Card 0 unless ALL of: the per-card reads are enabled, the slot is on another card (slot_card >= 1), that card's
 /// read side is built (`card_ready`), and no slot of that card is decoding (`card_has_active_slot` false).
 /// Why each condition:
-/// - `enabled` is the `card1_reads` experiment flag: with it off the engine reads every prompt on card 0 exactly as
-///   it does today, so the feature stays switchable without a rebuild.
+/// - `enabled` is the `card1_reads` experiment flag AND the build having the slot copies a card-1 read needs
+///   (`QfnRuntime::kCard1ReadsBuilt`): with it off the engine reads every prompt on card 0 exactly as it does today,
+///   so the feature stays switchable without a rebuild.
 /// - `slot_card >= 1`: a plain GEN has no slot (-1, no card at all) and a slot already on card 0 belongs there; a
 ///   negative `slot_card` must never be returned.
 /// - `card_ready`: a read can only run on a card whose read side (its `ReadCard` entry) exists; until a replica
