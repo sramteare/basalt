@@ -217,6 +217,11 @@ struct PfPart {
     int32_t first_now = -1;        // where its buffers are laid out now
     int64_t lent_chunk = 0;
     std::vector<std::pair<int32_t, int32_t>> lent;
+    // A read beside the decoding slots lays its buffers in memory of its own when the card has room for them:
+    // then no cache slot is lent, no table entry changes, and every window computes the experts where they lie.
+    void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room
+    uint64_t own_bytes = 0;          // the bytes `own` holds
+    bool own_now = false;            // the prompt path's layout sits in `own` now
 };
 
 /// The read side of one card: the objects a prompt read uses there. Card 0's entry points at the runtime's own
@@ -236,6 +241,8 @@ struct ReadCard {
     std::atomic<bool>* loan_out = nullptr;          ///< set while a loan of its cache tail is out (card 0: `card0_loan_out`)
     std::vector<int32_t>* host_res = nullptr;       ///< its residency table (layer * n_expert + expert -> its cache slot)
     std::function<void()> upload_res;               ///< puts `host_res` on its device(s) (card 0: `res_upload()`)
+    /// (false: its read never lends; the chunk shrinks until its buffers fit)
+    bool loan_fallback = true;   ///< its read may lend cache slots when its own memory does not fit
 };
 
 // A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
@@ -387,14 +394,22 @@ private:
     uint64_t borrow_bytes{};
     int32_t lend_first{};
     std::vector<PfPart> pf_parts{};
-    /// gpu-mode pool (F2): does any prompt or encoder loan still hold card 0's cache tail?  The command thread's,
-    /// read and written under its card 0 holds; card 0's round prologue reads `card0_loan_out` (batch.cpp)
-    static bool any_loan_out(const std::vector<PfPart>& parts) { for (const PfPart& p : parts) if (!p.lent.empty()) return true; return false; }
+    /// gpu-mode pool (F2): does a prompt or encoder loan still hold card 0's cache tail, or does a read's layout sit
+    /// on memory of its own (the shrink must stay off while either keeps experts out of the cache)?  The command
+    /// thread's, read and written under its card 0 holds; card 0's round prologue reads `card0_loan_out` (batch.cpp)
+    static bool any_loan_out(const std::vector<PfPart>& parts) {
+        for (const PfPart& p : parts) if (!p.lent.empty() || p.own_now) return true;
+        return false;
+    }
     bool any_loan_out() const { return any_loan_out(pf_parts); }
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
     static constexpr int kRingDecoding = 64;
+    // The free VRAM a read beside the decoding slots leaves above the reserve when it takes memory of its own: the
+    // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory; 1 GiB is tens
+    // of thousands of cells, more than two slots decode during the longest read) and whatever else allocates meanwhile.
+    static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).

@@ -119,6 +119,17 @@ Flow QfnRequest::read_to(int64_t to) {
     const SplitPlan split = split_plan(at, to, win ? "a windowed read" : resumed_chunk > 0 ? "a resumed chunked read" : nullptr);
     const int64_t split_c = split.chunk;
     if (!win && !lend(to - at, runtime_.err, split_c, split.head)) {
+        // A card whose reads never lend and has no room for the buffers (own_no_room, prompt.cpp): nothing
+        // was taken and no CUDA state moved, so - as for a failed BYIELD park below, with its pending-CUDA-error
+        // check - only this request ends: prompt_end frees what the read holds, `complete()` prints this ERR and
+        // no DONE, and the engine and the decoding slots go on
+        if (own_no_room && cudaPeekAtLastError() == cudaSuccess) {
+            basalt::log::warn("basalt serve", "%s", runtime_.err.c_str());
+            kv_stop = runtime_.err;
+            runtime_.err.clear();
+            cancelled = true;   // prompt_end refills the lent slots and frees any own region, as a stopped read
+            return Flow::quit;
+        }
         std::printf("ERR lending the prompt path its slots failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -142,13 +153,15 @@ Flow QfnRequest::read_to(int64_t to) {
             if (!runtime_.checkpoint_at(to, nullptr, false, src)) return false;
         }
         // the lent slots get their experts back here, beside the windows; the table follows on the main thread
+        bool copied = false;   // a read that lent nothing must not tell a later refill to skip copying the rows back
         for (PfPart& p : (*rc_->parts)) {
             if (p.lent.empty()) continue;
             std::string re;
             const basalt::core::OnDevice on(p.dev);
             if (!refill_issue(p, re, false) || !p.cache->sync_queued(re)) { runtime_.ckpt_why = ": " + re; return false; }
+            copied = true;
         }
-        ov_copied = true;
+        if (copied) ov_copied = true;
         return true;
     };
     runtime_.pp_part_ckpt = part_checkpoint(to) ? to : -1;
@@ -210,6 +223,22 @@ Flow QfnRequest::prompt_end() {
     if (!refill(runtime_.err)) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
+    }
+    {
+        bool any_own = false;
+        for (const PfPart& p : (*rc_->parts))
+            if (p.own != nullptr) any_own = true;
+        // card 0's worker thread runs windows and captures graphs here: the device-wide wait below is only safe
+        // between its rounds, which is what the hold gives
+        if (any_own) {
+            const basalt::program::serve::CardHold hold(runtime_, rc_->card, "own free");
+            // A read beside the decoding slots gives its own memory back here: the elastic KV prices its
+            // ceiling on the free VRAM (`kv_ceiling`), so between requests the region must not hold any.  The
+            // prompt path uses its buffers up to here and no more (its route history is an allocation of its own).
+            for (PfPart& p : (*rc_->parts)) free_own(p);
+            // F2: the layouts left their own regions: the shrink block lifts with them and the worker wakes
+            loan_out_recompute();
+        }
     }
     // K8b: the read is over, its loans back (the refill above) and F2's shrink block lifted with them: what make_room
     // backed ahead of it (kv_pregrow.hpp) has settled.  The tokens and the K/V cells the slot reached while the read

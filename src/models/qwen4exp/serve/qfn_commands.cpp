@@ -303,6 +303,14 @@ void QfnRuntime::init_read_cards() {
 
 void QfnRuntime::at_exit() {
     for (int ci = 1; ci >= 0; --ci) card_stop(ci);   // gpu-mode pool: the rounds end before the engine's last reports
+    for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
+        if (p.own == nullptr) continue;
+        const basalt::core::OnDevice on(p.dev);
+        (void) cudaDeviceSynchronize();
+        cudaFree(p.own);
+        p.own = nullptr;
+        p.own_bytes = 0;
+    }
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin

@@ -165,7 +165,21 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 e = "BYIELD: refilling the prompt path's loan before parking failed: " + ye;
                 return false;
             }
-            if (!park_read(yield_q, yield_slot, ye, runtime_.sp.chunk())) {
+            // the park backs the slot's cells out of free VRAM, so the read's own buffers go back first: the side
+            // thread has been joined above, and `free_own` leaves the chunk alone (taken here all the same)
+            const int64_t park_chunk = runtime_.sp.chunk();
+            bool any_own = false;
+            for (const PfPart& p : (*rc_->parts))
+                if (p.own != nullptr) any_own = true;
+            if (any_own) {
+                // card 0's worker thread runs windows and captures graphs here: the device-wide wait of the free
+                // below is only safe between its rounds, which is what the hold gives; `park_read` and the copy
+                // into the slot take their own holds after this scope
+                const basalt::program::serve::CardHold hold(runtime_, rc_->card, "own free");
+                for (PfPart& p : (*rc_->parts)) free_own(p);
+                loan_out_recompute();   // F2: the layouts left their regions: the shrink block lifts before the park
+            }
+            if (!park_read(yield_q, yield_slot, ye, park_chunk)) {
                 e = "BYIELD: parking the prompt read failed: " + ye;
                 return false;
             }

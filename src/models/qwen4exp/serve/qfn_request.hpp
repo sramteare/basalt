@@ -132,6 +132,7 @@ private:
     // run on the CPU), never a prompt buffer.
     static constexpr double decode_share = 0.5;
     bool beside_{};   ///< this part is read beside the decoding slots: lend() found a chunk worth sharing the card
+    bool own_no_room{};   ///< a never-lends read's card had no room: the failure ends this request, not the engine
     bool batch_fatal{};
     // a BYIELD this read tried to take and could not park (serve/prompt.cpp, park_read; serve/prompt_split.cpp and
     // serve/prompt_read.cpp through it).  Such a failure is the request's own, not the engine's (park_fatal.hpp):
@@ -203,6 +204,8 @@ private:
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
+    void free_own(PfPart& p);   // the memory a read beside the decoding slots holds its buffers in, given back
+    void loan_out_recompute();   // F2: `*rc_->loan_out` set to what `any_loan_out` says, the worker woken when it lifts
     bool refill(std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);
