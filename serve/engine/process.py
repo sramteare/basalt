@@ -3,7 +3,7 @@
 Protocol (one line each):
   * start: stdout `INFO k=v ...` lines, then `READY <ctx> [stop]` (stop: STOP is honoured mid-request).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
-    `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
+    `RESUME <n>`, then `DONE ...` (its last two fields: the run's decode windows and the card that ran the prompt read); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
   * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X]`, the conversation cache's
@@ -56,6 +56,7 @@ from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
+from serve.engine.placement import Candidate, CardLoad, place
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY, PromptText, room_error
 from serve.util import vram
@@ -524,6 +525,10 @@ class ProcessEngine:
                         pass
             self.log = None
             raise EngineStartError(str(e), log)
+        # the physical GPU of each slot, and the per-GPU load the placement rules read (placement.py): the engine's
+        # own CUDA_VISIBLE_DEVICES, read exactly as `_read_card_records` reads it
+        self.slot_gpu = card_gpus(self.slot_card, (self.spawn[4] or os.environ).get("CUDA_VISIBLE_DEVICES", ""))
+        self.card_load = CardLoad(busy={g: 0 for g in sorted(set(self.slot_gpu))})
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
@@ -1909,42 +1914,45 @@ class ProcessEngine:
 
     def pick_slot(self, meet: list[int], size: int, session: str | None = None) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
-        conversation covers, as the engine matched them): one of this session's own slots whose conversation this
-        prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
-        slot (the longest held prefix, else an empty one, then the less busy GPU card and the least recently used),
-        then the session's other own slot, and only then another session's: that owner lost its conversation.  None
-        when none is free.  Read-only: `claim_slot` records the choice."""
-        free = [b for b in self.slot_order if not self.slot_busy[b]]
-        if not free:
-            return None
+        conversation covers, as the engine matched them): the slot `place` chooses under the `OWNERSHIP` mode (the
+        default today is "load_first", `serve.engine.placement`): a conversation held in a slot stays on that slot
+        while its GPU is free and MOVES to a free GPU when its GPU is busy, any owner's slot there may be taken;
+        a fresh prompt goes to the GPU with the fewest busy slots, ties round robin.  None when none is free.  Not
+        read-only: it recomputes `self.card_load.busy` from the currently busy slots (creating `card_load` when a
+        hand-built engine has none) and records the chosen `Placement` on `self._placed`, which `claim_slot` reads
+        (a fresh pick advances the round-robin cursor there) and clears."""
         cards = getattr(self, "slot_card", None) or [0] * len(self.slot_order)   # one card when the engine says none
-
-        def held_prefix(b):
-            return meet[b] if 0 < meet[b] < size else 0
-
-        def card_busy(b):
-            card = cards[b]
-            return sum(1 for x in self.slot_order if cards[x] == card and self.slot_busy[x])
-
-        def best(pool: list[int]) -> int:
-            top = max(pool, key=held_prefix)
-            if held_prefix(top) > 0:
-                return top
-            return min(pool, key=lambda b: (card_busy(b), self.slot_held[b] > 0, self.slot_used[b]))
-
-        mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
-        if mine:
-            top = best(mine)
-            if held_prefix(top) > 0:
-                return top
-        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
-        if unowned:
-            return best(unowned)
-        return best(mine or free)
+        # an engine built by hand (a test's `__new__`) may carry neither the GPUs nor the load: derive them on the
+        # spot, the card standing in for the GPU as `card_gpus` does without a visible list
+        gpus = getattr(self, "slot_gpu", None) or cards
+        load = getattr(self, "card_load", None)
+        if load is None:
+            load = self.card_load = CardLoad(busy={})
+        load.busy = {g: 0 for g in gpus}
+        for b in self.slot_order:
+            if self.slot_busy[b]:
+                load.busy[gpus[b]] += 1
+        cands = []
+        for b in self.slot_order:
+            if self.slot_busy[b]:
+                continue
+            owner = self.slot_owner.get(b)
+            cands.append(Candidate(slot=b, gpu=gpus[b], held=meet[b] if 0 < meet[b] < size else 0,
+                                   occupied=self.slot_held[b] > 0, used=self.slot_used[b],
+                                   owner="mine" if session is not None and owner == session
+                                   else "none" if owner is None else "other"))
+        self._placed = place(cands, load)
+        return None if self._placed is None else self._placed.slot
 
     def claim_slot(self, slot: int, session: str | None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
-        keeps every slot it took: its agents' conversations may run in several at once."""
+        keeps every slot it took: its agents' conversations may run in several at once.  The claim right after a
+        pick it accepted: a fresh pick advances the round-robin cursor to its GPU; any claim clears the pick."""
+        placed = getattr(self, "_placed", None)
+        if placed is not None:
+            if placed.fresh and placed.slot == slot:
+                self.card_load.cursor = placed.gpu
+            self._placed = None
         self.slot_thread[slot] = threading.get_ident()
         if session is None:
             return
