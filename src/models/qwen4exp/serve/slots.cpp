@@ -114,23 +114,24 @@ void zero_draft_tail(basalt::core::ConversationKv& img, basalt::core::Conversati
 
 // Everything that wrote the solo session (rsp) before a copy reads it, waited for.  Replaces the copy paths' leading
 // cudaDeviceSynchronize, which stopped card 0's round streams too: each producer's own stream or event is enough.
-bool QfnRuntime::rsp_settled(std::string& e) {
+bool QfnRuntime::rsp_settled(const ReadCard& rc, std::string& e) {
     // The first token's verifier window and its commit: the commit graph waits for the window's compute stream
     // (ev_commit_go_ on it, verify/commit.cpp), writes the state on its own stream and the lazy GDN layers on it
     // too (apply_lazy re-records the event), so the commit's event covers the window's writes to rsp as well as the
     // commit's - no separate sync of the verifier's compute stream. The pipelined chain's same commit.
-    // gpu-mode pool: under card 0's lock: the commit being waited for may be one card 0's worker round queued, so
-    // these waits may wait for that round to end (the round holds the lock; the wait is on its commit event).
+    // gpu-mode pool: under its card's lock: the commit being waited for may be one of that card's worker rounds
+    // still queued, so these waits may wait for that round to end (the round holds the lock; the wait is on its
+    // commit event).
     {
-        const basalt::program::serve::CardHold hold(*this, 0, "rsp_settled");
-        if (!ver.wait_commit(e)) return false;
+        const basalt::program::serve::CardHold hold(*this, rc.card, "rsp_settled");
+        if (!rc.ver->wait_commit(e)) return false;
         if (pipe_on && !ver_b.wait_commit(e)) return false;
     }
     // The drafter: the prompt's draft-K/V rows (the prompt path syncs its stream, prefill/draft_kv.cpp) and
     // admit_draft's prefill (prefill.cpp syncs the drafter's stream at its end, with the last window's draft chain
     // queued behind it).  None of it writes rsp, but the draft store's save and copy_store read the state it wrote,
     // so wait for its stream here too (a no-op when it is empty).
-    if (batch_spec && !mtp.idle(e)) return false;
+    if (batch_spec && !rc.mtp->idle(e)) return false;
     // The prompt read's prefill streams: nothing to wait for - Prefill::run's finish synchronizes its compute
     // stream and its expert copy stream (prefill/run.cpp), so every write to rsp has landed when the read returns.
     // The checkpoint copies: nothing to wait for either - checkpoint_at device-syncs before it snapshots

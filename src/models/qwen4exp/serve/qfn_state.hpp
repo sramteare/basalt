@@ -243,6 +243,13 @@ struct ReadCard {
     std::function<void()> upload_res;               ///< puts `host_res` on its device(s) (card 0: `res_upload()`)
     /// (false: its read never lends; the chunk shrinks until its buffers fit)
     bool loan_fallback = true;   ///< its read may lend cache slots when its own memory does not fit
+    basalt::core::SessionState** rsp = nullptr;     ///< the session its read writes, through the pointer the request
+                                                    ///< path moves (card 0: the runtime's `rsp`)
+    void* const* cs = nullptr;                      ///< its compute stream as the session helpers take it
+                                                    ///< (card 0: `main_cs`)
+    cudaStream_t* stream = nullptr;                 ///< the same stream as CUDA takes it (card 0: `main_stream`)
+    const basalt::core::QsaState* const* mtp_kv = nullptr;   ///< its drafter's K/V state, null pointer inside when
+                                                             ///< there is no drafter (card 0: `mtp_kv`)
 };
 
 // A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
@@ -713,7 +720,8 @@ private:
                       std::optional<basalt::program::serve::CardHold>* keep = nullptr) override;
     /// Everything that wrote the solo session (`rsp`) waited for - the verifier's commit event, the drafter's
     /// stream - in place of the admission copy's device sync, which would stop card 0's round streams too (slots.cpp)
-    bool rsp_settled(std::string& e);
+    bool rsp_settled(const ReadCard& rc, std::string& e);
+    bool rsp_settled(std::string& e) { return rsp_settled(read_cards[0], e); }
     bool hold_slot(int b, const ConvCheckpoint* at, std::string& e);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     void solo_draft_back(bool keep) override;

@@ -12,12 +12,6 @@ void QfnRequest::select_view() {
     // rviews holds card 0's solo views: a pool card's slot has none (the view is only used on the solo path)
     const int v = slot_b >= 0 && runtime_.slot_card(slot_b) == 0 ? slot_b : 0;
     rview = &(runtime_.rviews[(size_t) v]);
-    // the card this request's prompt is read on (read_card.hpp): with one entry in read_cards the pick is always 0
-    const int slot_cd = runtime_.admit_slot >= 0 ? runtime_.slot_card(runtime_.admit_slot) : -1;
-    const bool enabled = basalt::core::exp_flag("card1_reads", 0) == 1;
-    const bool card_ready = slot_cd >= 0 && slot_cd < (int) runtime_.read_cards.size();
-    const bool active_slot = enabled && card_ready && slot_cd >= 1 && runtime_.card_slot_active(slot_cd);
-    rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot)];
 }
 bool QfnRequest::slot_draft_in(int slot) {
     if (runtime_.batch_spec) {
@@ -29,20 +23,21 @@ bool QfnRequest::slot_draft_in(int slot) {
     }
     return true;
 }
-void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(runtime_.rsp); }
+void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(*rc_->rsp); }
 bool QfnRequest::release_room() {
     const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's elastic K/V: the cells go back to its expert cache
     return runtime_.kv_release(*runtime_.rsp, n + runtime_.kKvGrowCells, runtime_.err);
 }
 bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
     {
-        // rsp is the command thread's own session, so no card 0 lock: the one wait for everything that wrote it,
-        // then the restore on this thread's own copy stream of device 0, which stops no round (a device sync would).
-        const basalt::core::OnDevice on0(0);
-        if (!runtime_.rsp_settled(runtime_.err)) return false;
+        // rsp is the command thread's own session, so no lock of the reading card: the one wait for everything
+        // that wrote it, then the restore on this thread's own copy stream on that card, which stops no round (a
+        // device sync would).
+        const basalt::core::OnDevice on0(rc_->dev);
+        if (!runtime_.rsp_settled(*rc_, runtime_.err)) return false;
         const cudaStream_t cs = basalt::core::thread_copy_stream();
         const basalt::core::ConversationCopyStream cscope(cs);
-        if (!checkpoint_restore(c, *runtime_.rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size())
+        if (!checkpoint_restore(c, **rc_->rsp, runtime_.g) || c.stage_parts.size() != runtime_.stages.size())
             return false;
         if (cs != nullptr) {   // the restored state has landed
             if (const cudaError_t ce = cudaStreamSynchronize(cs); ce != cudaSuccess) {
@@ -59,15 +54,27 @@ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
     return true;
 }
 
+// the card this request's prompt is read on (read_card.hpp): it runs first in restore_begin because the hooks
+// request.cpp runs before it must not touch rc_ - the rule is stated on the rc_ member in qfn_request.hpp
+void QfnRequest::pick_read_card() {
+    const int slot_cd = runtime_.admit_slot >= 0 ? runtime_.slot_card(runtime_.admit_slot) : -1;
+    const bool enabled = basalt::core::exp_flag("card1_reads", 0) == 1;
+    const bool card_ready = slot_cd >= 0 && slot_cd < (int) runtime_.read_cards.size();
+    const bool active_slot = enabled && card_ready && slot_cd >= 1 && runtime_.card_slot_active(slot_cd);
+    rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot)];
+}
+
 bool QfnRequest::restore_begin() {
+    pick_read_card();
     // gpu-mode pool: under card 0's lock: ver's commit being waited for may be one card 0's worker round queued, so
     // the wait may wait for that round to end (the round holds the lock; the wait is on its commit event)
-    const basalt::program::serve::CardHold hold(runtime_, 0, "restore_begin");
-    if (!runtime_.drive.d.usage.empty()) runtime_.sp.route_hist_reset();   // counts this request's prompt rows for the usage seed
+    const basalt::program::serve::CardHold hold(runtime_, rc_->card, "restore_begin");
+    // counts this request's prompt rows for the usage seed
+    if (!runtime_.drive.d.usage.empty()) rc_->sp->route_hist_reset();
     // the last request's final commit may still be running on the verifier's stream (set_commit_async):
     // everything below reads, restores or zeroes the session from other streams and the host (the end of the
     // last request waited already; this covers a request that ended on an error path)
-    if (!runtime_.ver.wait_commit(runtime_.err)) {
+    if (!rc_->ver->wait_commit(runtime_.err)) {
         return false;
     }
     return true;
@@ -118,8 +125,8 @@ void QfnRequest::validate_incoming() {
             break;
         }
     }
-    if (incoming && !basalt::core::conversation_snapshot_validate(*incoming, *runtime_.rsp, runtime_.g,
-            runtime_.mtp_kv, runtime_.err)) {
+    if (incoming && !basalt::core::conversation_snapshot_validate(*incoming, **rc_->rsp, runtime_.g,
+            *rc_->mtp_kv, runtime_.err)) {
         basalt::log::warn("basalt serve", "conversation cache: discard invalid snapshot (%s)", runtime_.err.c_str());
         incoming.reset();
         runtime_.err.clear();
@@ -287,27 +294,28 @@ Flow QfnRequest::restore_image() {
         bool restored;
         const int64_t draft_cells = (int64_t) incoming->live.ids.size();
         {
-            // (R1) card 0's drafter (runtime_.mtp): the main store, and the snapshot's draft K/V rows into it.  No
-            // copy-stream scope is open: with the hold keeping card 0's round off, the legacy copy path is right.
-            const basalt::program::serve::CardHold hold(runtime_, 0, "restore_r1");
+            // (R1) the reading card's drafter (runtime_.mtp): the main store, and the snapshot's draft K/V rows
+            // into it.  No copy-stream scope is open: with the hold keeping its card's round off, the legacy copy
+            // path is right.
+            const basalt::program::serve::CardHold hold(runtime_, rc_->card, "restore_r1");
             // the draft layer's K/V goes to the main sequence, which then holds it as written
-            if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) {
+            if (runtime_.mtp_on && !rc_->mtp->use_main(runtime_.err)) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
                 return Flow::error;
             }
             // a snapshot that cannot be restored is dropped and the prompt read from the start: the validation
             // conversation_snapshot_restore ran here, on the same inputs, before its first CUDA call
-            restored = basalt::core::conversation_snapshot_validate(*incoming, *runtime_.rsp, runtime_.g,
-                    runtime_.mtp_kv, runtime_.err);
+            restored = basalt::core::conversation_snapshot_validate(*incoming, **rc_->rsp, runtime_.g,
+                    *rc_->mtp_kv, runtime_.err);
             // use_main's store -> ring copies run on the drafter's own (non-blocking) stream, which the legacy stream
             // the rows below are copied on is not ordered after: this wait is what the device sync at the top of
             // conversation_snapshot_restore used to be, that the image's rows are the ones that land last.
-            if (restored && runtime_.mtp_kv && !runtime_.mtp.idle(runtime_.err)) restored = false;
+            if (restored && *rc_->mtp_kv && !rc_->mtp->idle(runtime_.err)) restored = false;
             // the draft rows, with exactly the arguments conversation_snapshot_restore used for them
-            if (restored && runtime_.mtp_kv && !basalt::core::conversation_kv_restore(incoming->kv.back(),
-                    *runtime_.mtp_kv, runtime_.g, draft_cells, false, runtime_.err))
+            if (restored && *rc_->mtp_kv && !basalt::core::conversation_kv_restore(incoming->kv.back(),
+                    **rc_->mtp_kv, runtime_.g, draft_cells, false, runtime_.err))
                 restored = false;
-            if (restored && runtime_.mtp_kv) {   // the draft rows have landed before the hold ends: a pageable H2D
+            if (restored && *rc_->mtp_kv) {   // the draft rows have landed before the hold ends: a pageable H2D
                                                  // cudaMemcpy can return before its bytes do
                 if (const cudaError_t le = cudaStreamSynchronize(cudaStreamLegacy); le != cudaSuccess) {
                     runtime_.err = std::string("conversation restore: the legacy stream failed: ") +
@@ -317,20 +325,20 @@ Flow QfnRequest::restore_image() {
             }
             // safe if R2 later fails: the fallback reads the prompt from the start and rewrites the drafter's main
             // sequence anyway; and it must be under this hold, so no round can swap the restored rows out unmarked.
-            if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, draft_cells);
+            if (restored && runtime_.mtp_on) rc_->mtp->wrote(0, draft_cells);
         }   // the hold ends here: a round may run before R2 - it writes its slot's session and its own draft store
         if (restored) {   // an invalid image writes nothing at all, exactly as conversation_snapshot_restore's did
             // (R2) rsp, unlocked: the command thread's own session, and nothing advanced it since R1 (it owns rsp),
             // so the draft rows above are of this conversation at the same position as the K/V restored here.  The
-            // copies issue on this thread's own stream of device 0 and sync only it: the restore's device sync would
-            // wait for card 0's round streams too, with or without a lock.
-            const basalt::core::OnDevice on0(0);
-            if (!runtime_.rsp_settled(runtime_.err)) {
+            // copies issue on this thread's own stream on the reading card and sync only it: the restore's device
+            // sync would wait for its card's round streams too, with or without a lock.
+            const basalt::core::OnDevice on0(rc_->dev);
+            if (!runtime_.rsp_settled(*rc_, runtime_.err)) {
                 restored = false;
             } else {
                 const cudaStream_t cs = basalt::core::thread_copy_stream();
                 const basalt::core::ConversationCopyStream cscope(cs);
-                restored = basalt::core::conversation_snapshot_restore_main(*incoming, *runtime_.rsp, runtime_.g,
+                restored = basalt::core::conversation_snapshot_restore_main(*incoming, **rc_->rsp, runtime_.g,
                         runtime_.err) == basalt::core::ConversationRestore::restored;
                 if (restored && cs != nullptr) {   // the image's bytes are in the session
                     if (const cudaError_t ce = cudaStreamSynchronize(cs); ce != cudaSuccess) {
@@ -391,12 +399,13 @@ void QfnRequest::adopt_checkpoints() {
 void QfnRequest::retain_image() {
         std::vector<std::vector<basalt::core::ConversationKv>> stage_kv;   // every stage's, for its next park
         for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
-        runtime_.conversations->retain(std::move(incoming->kv), int64_t(runtime_.live.size()), std::move(stage_kv), runtime_.rsp);
+        runtime_.conversations->retain(std::move(incoming->kv), int64_t(runtime_.live.size()),
+                                       std::move(stage_kv), *rc_->rsp);
 }
 
 bool QfnRequest::session_reset() {
-        basalt::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs);
-        cudaStreamSynchronize(runtime_.main_stream);
+        basalt::core::session_zero(**rc_->rsp, runtime_.g, nullptr, *rc_->cs);
+        cudaStreamSynchronize(*rc_->stream);
         for (auto& st : runtime_.stages) {
             const basalt::core::OnDevice on(st->dev);
             basalt::core::session_zero(st->ss, runtime_.g, nullptr, (void*) st->stream);
@@ -409,15 +418,16 @@ void QfnRequest::draft_begin() {
     // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
     // host copies and slots are always current (every writer writes both), so they need nothing
     if (runtime_.mtp_on) {
-        const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's drafter (runtime_.mtp): its main store's ring and request state
-        if (resume > 0) runtime_.mtp.kv_restore(resume);
+        // the card's drafter (rc_->mtp): its main store's ring and request state
+        const basalt::program::serve::CardHold hold(runtime_, rc_->card);
+        if (resume > 0) rc_->mtp->kv_restore(resume);
         // the main store's end follows this request: `resume` cells are valid (a restore wrote them, or the prompt
         // starts from 0), whatever the request before it left behind.  Only after `kv_restore`: it decides what the
         // ring physically holds from the old end, and a longer previous request's blocks past `resume` took older
         // blocks' ring slots (slot `b % n_slots`) - only the old end's `bh` makes it fetch those from the host copy
-        runtime_.mtp.reset_store_end(runtime_.mtp.main_store(), resume);
-        runtime_.mtp.set_prompt_len(n);
-        runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
+        rc_->mtp->reset_store_end(rc_->mtp->main_store(), resume);
+        rc_->mtp->set_prompt_len(n);
+        rc_->mtp->begin_request(ids.data(), (int64_t) ids.size());
     }
 }
 

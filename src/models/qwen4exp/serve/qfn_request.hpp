@@ -11,7 +11,10 @@ namespace basalt::models::qwen4exp::serve {
 
 class QfnRequest final : public Request {
 public:
-    explicit QfnRequest(QfnRuntime& runtime) : Request(runtime), runtime_(runtime) {}
+    // rc_ starts at card 0's entry so it is never null: read_cards is filled by init_read_cards, the first line of
+    // init_before_input, and requests are built later (run_request).  Initializer order = declaration order
+    // (runtime_, then rc_), so no -Wreorder.
+    explicit QfnRequest(QfnRuntime& runtime) : Request(runtime), runtime_(runtime), rc_(&runtime.read_cards[0]) {}
 
     static constexpr bool kSpeculates = true;
     // ---- the window loop's calls; defined in the one file that instantiates it
@@ -94,7 +97,13 @@ public:
 
 private:
     QfnRuntime& runtime_;
-    ReadCard* rc_{};   ///< the card this request's prompt is read on
+    ReadCard* rc_{};   ///< the ReadCard of the card this request's prompt is read on.  Card 0's entry from
+                       ///< construction, the request's own from pick_read_card(), the first statement of
+                       ///< restore_begin().
+                       ///< THE RULE: a hook Request::execute() runs before restore_begin() (parse, prepare_prompt,
+                       ///< prepare_image, cvec_wanted) must not use rc_, because it would act on card 0 for a
+                       ///< request that reads on another card; and a function converted to use rc_ must be checked
+                       ///< against the call order in src/program/serve/request.cpp and request_restore.cpp.
     bool try_pair{};
     bool do_adapt{};
     bool adapt_ok{true};
@@ -237,6 +246,7 @@ private:
     bool cvec_wanted() const override;
     void set_cvec() override;
     void select_view() override;
+    void pick_read_card();   // the read-card pick, the first thing restore_begin runs (qfn_restore.cpp)
     bool slot_draft_in(int slot) override;
     void drop_stale_reuse() override;
     bool release_room() override;

@@ -298,6 +298,10 @@ void QfnRuntime::init_read_cards() {
     r0.loan_out = &card0_loan_out;
     r0.host_res = &host_res;
     r0.upload_res = [this] { res_upload(); };
+    r0.rsp = &rsp;
+    r0.cs = &main_cs;
+    r0.stream = &main_stream;
+    r0.mtp_kv = &mtp_kv;
     read_cards.push_back(r0);
 }
 

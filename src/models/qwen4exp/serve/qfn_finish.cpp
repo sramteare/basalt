@@ -6,12 +6,12 @@ namespace basalt::models::qwen4exp::serve {
 
 Flow QfnRequest::complete_begin() {
     // F3: one hold's scope over the waits, the log line and the timing block: the waits read ver's plain
-    // commit_pending_/lz_pending_, which card 0's worker writes in its windows.  Under the hold the worker sits
-    // between its rounds and its own commits are settled inside the locked round, so these waits find only this
+    // commit_pending_/lz_pending_, which the reading card's worker writes in its windows.  Under the hold the worker
+    // sits between its rounds and its own commits are settled inside the locked round, so these waits find only this
     // request's commit - the one decode() already settled
-    const basalt::program::serve::CardHold hold(runtime_, 0, "complete");
+    const basalt::program::serve::CardHold hold(runtime_, rc_->card, "complete");
     // the last commit (set_commit_async): the session is complete before anything reads or copies it
-    if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
+    if (!rc_->ver->wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -31,24 +31,24 @@ Flow QfnRequest::complete_begin() {
                      (d1.actq - ds0.actq) / w, (d1.jobs - ds0.jobs) / w, (d1.run - ds0.run) / w,
                      (d1.host - ds0.host) / w, dt_commit / w, dt_draft / w, (d1.misses - ds0.misses) / (w * L),
                      (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
-                     runtime_.drive.d.peer == nullptr ? "" : (", peer GPU " + fmt2((d1.peer - ds0.peer) / (w * L)) +
+                     rc_->drive->d.peer == nullptr ? "" : (", peer GPU " + fmt2((d1.peer - ds0.peer) / (w * L)) +
                                                      " (the pool waits " + fmt2((d1.peer_wait - ds0.peer_wait) / w) +
                                                      " ms/window for it)").c_str());
         const std::string evr = basalt::core::decode_events().report();
         if (!evr.empty()) basalt::log::raw("%s\n", evr.c_str());
-        const std::string pr = runtime_.ver.profile_report();
+        const std::string pr = rc_->ver->profile_report();
         if (!pr.empty()) basalt::log::raw("basalt decode GPU stages (ms/window):%s\n", pr.c_str());
     }
     return Flow::proceed;
 }
 
 Request::DoneCounts QfnRequest::done_counts() {
-    // F3: card 0's dispatch counters move with the card's windows on its worker: the snapshot is under its lock.
+    // F3: the reading card's dispatch counters move with its windows on its worker: the snapshot is under its lock.
     // The file/RAM counters are atomics (expert_source.hpp), so they read fine here and outside the hold
-    const basalt::program::serve::CardHold hold(runtime_, 0, "complete");
-    req_hits = runtime_.drive.d.cache_hits - decode_hits0;
-    req_look = (runtime_.drive.d.cache_hits + runtime_.drive.d.cache_admitted + runtime_.drive.d.cache_refused) - decode_look0;
-    req_offload = runtime_.drive.d.offload_entries - offload0;
+    const basalt::program::serve::CardHold hold(runtime_, rc_->card, "complete");
+    req_hits = rc_->drive->d.cache_hits - decode_hits0;
+    req_look = (rc_->drive->d.cache_hits + rc_->drive->d.cache_admitted + rc_->drive->d.cache_refused) - decode_look0;
+    req_offload = rc_->drive->d.offload_entries - offload0;
     DoneCounts dc;
     dc.hits = req_hits;
     dc.lookups = req_look;
@@ -69,8 +69,9 @@ bool QfnRequest::tiers_settle() {
 // the draft layer's cell for the prompt's last token (it pairs with the first generated one)
 bool QfnRequest::admit_draft() {
     if (!runtime_.batch_spec) return true;
-    const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's drafter (runtime_.mtp): its main store takes the prompt's last cell
-    return runtime_.mtp.prefill(runtime_.ver.final_R_all(), &x, 1, p - 1, runtime_.err);
+    // the card's drafter (rc_->mtp): its main store takes the prompt's last cell
+    const basalt::program::serve::CardHold hold(runtime_, rc_->card);
+    return rc_->mtp->prefill(rc_->ver->final_R_all(), &x, 1, p - 1, runtime_.err);
 }
 
 void QfnRequest::slot_state_back(int slot) {
