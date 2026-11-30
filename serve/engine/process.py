@@ -126,6 +126,14 @@ def slot_cards_of(value, batch: int) -> list[int]:
     return cards
 
 
+def card_gpus(cards: list[int], visible: str) -> list[int]:
+    """The physical GPU of each card (numbered as nvidia-smi does): the server starts the engine with only the chosen
+    cards visible, so card c runs on the c-th entry of its `CUDA_VISIBLE_DEVICES`; without a plain-number entry for
+    it the card index itself stands in."""
+    parts = visible.split(",")
+    return [int(parts[c]) if c < len(parts) and parts[c].isascii() and parts[c].isdigit() else c for c in cards]
+
+
 AUTO_FLAGS = "auto flags: "
 # the console's names: short ones, and `resident` is only the experts held in RAM, not the model
 AUTO_NAMES = {"peer-exclusive": "peer-excl", "pool-workers": "pool", "resident": "ram-experts"}
@@ -338,6 +346,9 @@ class ProcessEngine:
             self.info["version"] = json.loads((Path(engine_bin).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        self.read_cards_lock = threading.Lock()     # the per-card prompt-read counters, from construction on
+        self.read_cards = []                        # zeroed records, built when an engine process first starts
+        self._read_card_warned = False              # the unknown-card warning prints once per engine process
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY
@@ -498,6 +509,8 @@ class ProcessEngine:
             self.admission = AdmissionQueue()           # requests waiting for a free slot
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
             self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
+        # the per-card prompt-read counters (/metrics' read_cards): rebuilt here, so they count since this engine process
+        self._rebuild_read_cards()
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
@@ -766,8 +779,62 @@ class ProcessEngine:
             self.last.update(offloaded=int(f[15]))
         if len(f) >= 17:                                  # decode windows of this run
             self.last.update(windows=int(f[16]))
+        if len(f) >= 18:                                  # the card that ran this prompt read
+            self.last.update(read_card=int(f[17]))
+        note = getattr(self, "_note_read_card", None)     # foreign mocks reuse this parser without the method
+        if note is not None:
+            note(f)
         if REQUEST_LINES:
             self._echo_request()
+
+    def _read_card_records(self) -> list[dict]:
+        """One zeroed record per card the engine has: the distinct values of `slot_card` in ascending order, and an
+        engine without batch slots has one card, 0.  "gpu" is the physical GPU of the card, from the engine's
+        `CUDA_VISIBLE_DEVICES` (the environment it is started with; None means the server's own)."""
+        cards = sorted(set(self.slot_card)) or [0]
+        visible = (self.spawn[4] or os.environ).get("CUDA_VISIBLE_DEVICES", "")
+        return [{"card": c, "gpu": g, "reads": 0, "tokens": 0, "ms": 0.0}
+                for c, g in zip(cards, card_gpus(cards, visible))]
+
+    def _rebuild_read_cards(self) -> None:
+        """Zero the per-card counters: called when an engine process starts, so they count from its start."""
+        with self.read_cards_lock:
+            self.read_cards = self._read_card_records()
+
+    def _note_read_card(self, f) -> None:
+        """Sum one DONE's prompt read into its card's record: the card is the 18th word, absent (an older engine) card
+        0; -1 read nothing on any card, -2 ran on more than one, and neither is counted; a card this engine does not
+        have, or -2, is named once per engine process on the console."""
+        if not hasattr(self, "read_cards_lock"):            # a foreign object reusing this parser (a test mock)
+            return
+        card = int(f[17]) if len(f) >= 18 else 0
+        tokens = int(f[14]) if len(f) >= 15 else 0
+        warn = None
+        with self.read_cards_lock:
+            if not self.read_cards:                            # no engine process started: nothing to count against
+                return
+            rec = next((r for r in self.read_cards if r["card"] == card), None)
+            if rec is not None:
+                if tokens > 0:
+                    rec["reads"] += 1
+                    rec["tokens"] += tokens
+                    rec["ms"] += float(f[3])
+            elif card != -1 and not self._read_card_warned:
+                self._read_card_warned = True
+                warn = card
+        if warn is not None:                                   # outside the lock, as any console line
+            print(f"[server] warning: a prompt read named card {warn}, which this engine does not have: not counted",
+                  flush=True)
+
+    def read_card_stats(self) -> list[dict]:
+        """The per-card prompt-read totals since this engine process started, copies for /metrics' read_cards. `reads`
+        counts DONE lines that read at least one token, so a read that gave way and was sent again counts once per
+        run. They start at zero with every engine process (a restart, a reload after an idle unload, a model swap),
+        unlike the service's `totals`, which are kept."""
+        if not hasattr(self, "read_cards_lock"):            # a mock made without the constructor: nothing has been read
+            return []
+        with self.read_cards_lock:
+            return [{**r, "ms": round(r["ms"], 1)} for r in self.read_cards]
 
     def _echo_request(self) -> None:
         """--request-lines: one stdout line for the request the last DONE ended."""

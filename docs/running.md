@@ -88,6 +88,7 @@ Under it, four tabs (keys `1` to `4`, `L` for the logs, or `#tab=req|slots|hw|lo
 
 - Requests: the queue, the recent requests, tokens per request, the last request, the best since the server started, the
   conversation cache (`conversation`: `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`).
+  The prompt reads per GPU card of the engine (`read_cards`: `card`, `gpu` the physical GPU number, `reads`, `tokens`, `ms`), since the engine process started.
 - Slots: a card per slot with its current request, or for an idle slot its last one, its context and its drafting; past four
   slots, compact rows. With no model loaded the cards stay, empty.
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and

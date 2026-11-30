@@ -1019,6 +1019,7 @@ class Service:
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                "read_cards": self.engine.read_card_stats() if self.loaded() and hasattr(self.engine, "read_card_stats") else [],
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
