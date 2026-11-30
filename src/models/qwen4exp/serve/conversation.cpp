@@ -280,7 +280,7 @@ bool QfnRuntime::checkpoint_at(const ReadCard& rc, int64_t L, std::vector<ConvCh
     } else {
         if (!gpu_sync_ok()) return false;
         std::string ce;
-        if (defer && stages.empty() && rc.ckd != nullptr) {
+        if (defers_checkpoint(defer, stages.empty(), rc.ckd != nullptr)) {
             if (!basalt::core::conversation_checkpoint_save_deferred(*rc.ckd, c, **rc.rsp, g, ce)) {
                 basalt::log::error("basalt serve", "checkpoint save: %s", ce.c_str());
                 return false;

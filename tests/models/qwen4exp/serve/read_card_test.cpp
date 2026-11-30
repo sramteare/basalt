@@ -9,9 +9,13 @@
 #include <initializer_list>
 #include <vector>
 
+using basalt::models::qwen4exp::serve::defers_checkpoint;
 using basalt::models::qwen4exp::serve::load_book;
 using basalt::models::qwen4exp::serve::read_beside_for;
 using basalt::models::qwen4exp::serve::read_card_for;
+using basalt::models::qwen4exp::serve::read_loan_first;
+using basalt::models::qwen4exp::serve::tail_experts;
+using basalt::models::qwen4exp::serve::tail_overlap;
 
 namespace {
 int failures = 0;
@@ -108,6 +112,72 @@ int main() {
         check(is_book(sh[2], {9}, true), "t4 card 2's book back on its place");
         load_book(sh, ld, 1, cur);
         check(is_book(cur, {7, 8}, false), "t4 card 1's book keeps the change when loaded again");
+    }
+    // ---- read_loan_first: the slot a read's loan of `need` starts at in a cache of `slots` (the cache's tail),
+    // -1 when it cannot lend; the floor left in the cache is the default 128 unless the call names one
+    {
+        const auto loan = [](int64_t slots, int64_t need, int32_t want) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "read_loan_first(%lld, %lld) -> %d", (long long) slots, (long long) need,
+                          want);
+            check(read_loan_first(slots, need) == want, msg);
+        };
+        loan(4000, 1000, 3000);   // the loan is the tail of the 4000-slot cache
+        loan(4000, 0, -1);        // nothing needed: no loan
+        loan(4000, -5, -1);       // a negative need is nothing needed too
+        loan(1128, 1000, 128);    // exactly at the floor: 128 slots stay behind
+        loan(1127, 1000, -1);     // one slot under the floor: no loan
+        loan(5000, 1000, 4000);   // the same need out of a bigger cache starts at a different slot
+        loan(1100, 1000, -1);     // the default floor: only 100 would be left
+        const auto loan_fl = [](int64_t slots, int64_t need, int64_t floor_slots, int32_t want) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "read_loan_first(%lld, %lld, %lld) -> %d", (long long) slots,
+                          (long long) need, (long long) floor_slots, want);
+            check(read_loan_first(slots, need, floor_slots) == want, msg);
+        };
+        loan_fl(1100, 1000, 100, 100);   // the floor as an argument
+        loan_fl(1099, 1000, 100, -1);
+    }
+    // ---- tail_experts: the experts a loan from slot `first` takes out of a cache: the residency indices (slot
+    // `first` or later, negatives: not held) ascending
+    {
+        const std::vector<int32_t> res = {5, -1, 9, 10, 2, 12};
+        const auto te = [&](int32_t first, std::initializer_list<int32_t> want) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "tail_experts(res, %d) -> %zu experts", first, want.size());
+            check(tail_experts(res, first) == std::vector<int32_t>(want), msg);
+        };
+        te(9, {2, 3, 5});       // slots 9 and 10 and 12 wait at indices 2, 3 and 5
+        te(10, {3, 5});
+        te(13, {});             // nothing held that late
+        te(-1, {});             // no loan at all: NOT every expert
+        te(0, {0, 2, 3, 4, 5}); // every held expert, the -1 entry never listed
+    }
+    // ---- tail_overlap: how two ascending taken-out lists overlap (the two cards' loans at the start of a read)
+    {
+        const auto ov = [](std::initializer_list<int32_t> a, std::initializer_list<int32_t> b, int64_t ea, int64_t eb,
+                           int64_t eboth) {
+            const auto o = tail_overlap(std::vector<int32_t>(a), std::vector<int32_t>(b));
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "tail_overlap(%zu, %zu) -> a %lld, b %lld, both %lld", a.size(), b.size(),
+                          (long long) ea, (long long) eb, (long long) eboth);
+            check(o.a == ea && o.b == eb && o.both == eboth, msg);
+        };
+        ov({1, 3, 5, 7}, {3, 4, 7, 9}, 4, 4, 2);   // 3 and 7 are in both
+        ov({}, {1}, 0, 1, 0);                      // one empty list
+        ov({2, 4, 6}, {2, 4, 6}, 3, 3, 3);         // identical lists of 3
+        ov({1, 2}, {3, 4}, 2, 2, 0);               // disjoint
+    }
+    // ---- defers_checkpoint: all eight combinations; true only for (asked, no split, has buffer)
+    for (int bits = 0; bits < 8; ++bits) {
+        const bool asked = (bits & 1) != 0;
+        const bool no_stages = (bits & 2) != 0;
+        const bool has_deferral = (bits & 4) != 0;
+        const bool want = asked && no_stages && has_deferral;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "defers_checkpoint(%d, %d, %d) -> %d", asked ? 1 : 0, no_stages ? 1 : 0,
+                      has_deferral ? 1 : 0, want ? 1 : 0);
+        check(defers_checkpoint(asked, no_stages, has_deferral) == want, msg);
     }
     return failures == 0 ? 0 : 1;
 }

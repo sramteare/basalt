@@ -4,6 +4,7 @@
 // prompt be read on card 1, and this is the single place that decides.
 #pragma once
 
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -45,6 +46,42 @@ void load_book(std::vector<Book>& shelf, int& loaded, int want, Book& current) {
     current = std::move(shelf[(size_t) want]);
     shelf[(size_t) want] = Book{};
     loaded = want;
+}
+
+/// The first cache slot a card lends to a prompt read whose buffers need `need` slots, out of ITS cache of `slots`
+/// slots: the loan is the cache's tail.  -1: it cannot lend (nothing needed, or fewer than `floor_slots` would be
+/// left).  The same test the start makes for card 0 (prompt.cpp, `fits_one` without the percentage cap).
+inline int32_t read_loan_first(int64_t slots, int64_t need, int64_t floor_slots = 128) {
+    if (need <= 0 || need + floor_slots > slots) return -1;
+    return (int32_t) (slots - need);
+}
+
+/// The experts a loan from slot `first` takes out of a cache: the indices of `res` (layer * n_expert + expert ->
+/// cache slot, negative: not held) whose slot is `first` or later, ascending.  Empty when `first < 0`.
+inline std::vector<int32_t> tail_experts(const std::vector<int32_t>& res, int32_t first) {
+    std::vector<int32_t> out;
+    if (first < 0) return out;
+    for (size_t i = 0; i < res.size(); ++i)
+        if (res[i] >= first) out.push_back((int32_t) i);
+    return out;
+}
+
+/// How two ascending expert lists overlap: the size of each and how many indices are in both
+struct TailOverlap { int64_t a = 0, b = 0, both = 0; };
+inline TailOverlap tail_overlap(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    TailOverlap o{(int64_t) a.size(), (int64_t) b.size(), 0};
+    for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+        if (a[i] == b[j]) { ++o.both; ++i; ++j; }
+        else if (a[i] < b[j]) ++i;
+        else ++j;
+    }
+    return o;
+}
+
+/// May this checkpoint save be deferred (copied on the device now, written to RAM later)?  Only when the caller
+/// asked, no layer split is on, and the reading card has a deferral buffer: a card without one saves at once.
+inline bool defers_checkpoint(bool asked, bool no_stages, bool has_deferral) {
+    return asked && no_stages && has_deferral;
 }
 
 }  // namespace basalt::models::qwen4exp::serve
