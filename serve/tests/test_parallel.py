@@ -44,6 +44,7 @@ STEP = 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
 pool = "--slotcards" in args         # pool mode: INFO slot_cards=<list>; a lone request never goes solo
 slotcards = args[args.index("--slotcards") + 1] if pool else None
+readcard = args[args.index("--readcard") + 1] if "--readcard" in args else None   # a BGEN's DONE names the card its prompt read ran on
 badm2 = "--badm2" in args            # a pool admission with no token yet: BADM <slot> 2, and the slot's windows make them all
 hold_first = args[args.index("--hold-first") + 1] if "--hold-first" in args else None     # wait for this file before one first BT
 hold_second = args[args.index("--hold-second") + 1] if "--hold-second" in args else None  # ... once, before a second one
@@ -308,6 +309,10 @@ while True:
         pm = (0.4 if any(mine_ids[:len(h)] == h for h in seen) else 500.0) if pms else 5.0
         seen.append(mine_ids)
         win = f" 0 0 0 0 0.0 {len(ids) - reused} 0 {-(-out // MULTI)}" if "--windows" in args else ""   # a solo window keeps MULTI
+        if readcard and bslot is not None:     # --readcard: the DONE has 18 words, the 18th the card that ran the read
+            rcard = ("-1" if readcard == "none" else "-2" if readcard == "multi" else "0" if readcard == "zero"
+                     else "7" if readcard == "far" else slotcards.split(",")[slot])
+            win = f" 0 0 0 0 0.0 {0 if readcard == 'none' else len(ids) - reused} 0 {-(-out // MULTI)} {rcard}"
         print(f"DONE {out} {len(ids)} {pm} {out * STEP * 1000:.1f} {fin} {dc} {reused}{win}", flush=True)
         if slot is not None and bslot is None:         # a solo run in a slot keeps its conversation there
             held_slot[slot] = [int(x) for x in ids] + toks[:out][:-1]
@@ -382,7 +387,7 @@ class ParallelService(unittest.TestCase):
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, slotcards=None,
-              badm2=False, hold_first=False, hold_second=False, rx=False):
+              badm2=False, hold_first=False, hold_second=False, rx=False, readcard=None):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -402,6 +407,7 @@ class ParallelService(unittest.TestCase):
         extra += ["--pms"] if pms else []
         extra += ["--windows"] if windows else []
         extra += ["--slotcards", str(slotcards)] if slotcards else []
+        extra += ["--readcard", str(readcard)] if readcard else []
         extra += ["--badm2"] if badm2 else []
         self.gate_first = self.gate_second = self.rx = None
         if hold_first:                      # the fake waits for this file before the first slot's first BT line
