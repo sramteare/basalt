@@ -229,9 +229,10 @@ int QfnRuntime::init_read_card(size_t ci) {
     }
     basalt::log::info("basalt serve", "pool: prompt buffers by chunk, CUDA0 / CUDA%d GiB: %s", r.st.dev, bys.c_str());
     std::printf("INFO read_card%d=ready\n", c);
-    if (basalt::core::exp_flag("card1_reads", 0) == 1 && !kCard1ReadsBuilt)
-        basalt::log::warn("basalt serve", "--exp card1_reads=1 is IGNORED: this build has card 1's prompt path but "
-                             "not yet the slot copies a read there needs; every prompt is read on CUDA0");
+    if (basalt::core::exp_flag("card1_reads", 0) == 1)
+        basalt::log::info("basalt serve", "pool: --exp card1_reads=1: a card %d slot's prompt is read on CUDA%d while "
+                             "none of that card's slots decodes; prompts with images, 1-token requests and peer-split "
+                             "reads stay on CUDA0", c, r.st.dev);
     return 0;
 }
 

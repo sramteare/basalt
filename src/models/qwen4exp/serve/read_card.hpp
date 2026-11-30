@@ -1,7 +1,8 @@
 // src/models/qwen4exp/serve/read_card.hpp - which card a request's prompt is read on.  Pure: serve/qfn_restore.cpp
 // hands it what the request knows (the card its slot is on) and what the runtime knows about that card, and the
-// request takes its read side from the answer.  Card 0 does every read today; a later step lets a card-1 slot's
-// prompt be read on card 1, and this is the single place that decides.
+// request takes its read side from the answer.  With `--exp card1_reads=1` a card-1 slot's prompt is read on card 1
+// under the conditions of `read_card_for`; every other read, and every read without the flag, runs on card 0.  This
+// is the single place that decides.
 #pragma once
 
 #include <cstdint>
@@ -17,9 +18,9 @@ namespace basalt::models::qwen4exp::serve {
 /// the command thread (`slots_on_command_thread` false) and its read is not split over peer stages (`split_read`
 /// false).
 /// Why each condition:
-/// - `enabled` is the `card1_reads` experiment flag AND the build having the slot copies a card-1 read needs
-///   (`QfnRuntime::kCard1ReadsBuilt`): with it off the engine reads every prompt on card 0 exactly as it does today,
-///   so the feature stays switchable without a rebuild.
+/// - `enabled` is the `card1_reads` experiment flag AND the build having the slot copies and gates a card-1 read
+///   needs (`QfnRuntime::kCard1ReadsBuilt`, true since A7b): with the flag off the engine reads every prompt on
+///   card 0 exactly as it did before the feature, so it stays switchable without a rebuild.
 /// - `slot_card >= 1`: a plain GEN has no slot (-1, no card at all) and a slot already on card 0 belongs there; a
 ///   negative `slot_card` must never be returned.
 /// - `card_ready`: a read can only run on a card whose read side (its `ReadCard` entry) exists; until a replica

@@ -596,7 +596,8 @@ private:
     /// replica card's entry when that card's prompt path could be built
     void init_read_cards();
     std::vector<std::unique_ptr<ReadCardState>> read_states{};   ///< gpu-mode pool: the replica cards' read state
-    static constexpr bool kCard1ReadsBuilt = false;   ///< the slot copies a card-1 read needs exist (later step)
+    static constexpr bool kCard1ReadsBuilt = true;   ///< the slot copies and gates a card-1 read needs exist (A6a,
+    /// A6b, A7a); --exp card1_reads=1 turns the reads on
     /// gpu-mode pool: replica ci's read side, built once at start (pool_cards.cpp); 0 built/skipped, else stop code
     int init_read_card(size_t ci);
     /// installs the prompt path's progress and chunk hooks on rc->sp; they reach the card's objects through rc
