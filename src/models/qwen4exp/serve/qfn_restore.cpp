@@ -62,6 +62,7 @@ void QfnRequest::pick_read_card() {
     const bool card_ready = slot_cd >= 0 && slot_cd < (int) runtime_.read_cards.size();
     const bool active_slot = enabled && card_ready && slot_cd >= 1 && runtime_.card_slot_active(slot_cd);
     rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot)];
+    runtime_.load_read_book(rc_->card);   // its card's conversation bookkeeping is the loaded one from here
 }
 
 bool QfnRequest::restore_begin() {

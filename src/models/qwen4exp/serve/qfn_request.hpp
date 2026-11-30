@@ -15,6 +15,7 @@ public:
     // init_before_input, and requests are built later (run_request).  Initializer order = declaration order
     // (runtime_, then rc_), so no -Wreorder.
     explicit QfnRequest(QfnRuntime& runtime) : Request(runtime), runtime_(runtime), rc_(&runtime.read_cards[0]) {}
+    ~QfnRequest() override { runtime_.load_read_book(0); }   // between requests the members are card 0's again
 
     static constexpr bool kSpeculates = true;
     // ---- the window loop's calls; defined in the one file that instantiates it

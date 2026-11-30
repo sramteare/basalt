@@ -581,6 +581,14 @@ private:
     void init_read_cards();
     /// installs the prompt path's progress and chunk hooks on rc->sp; they reach the card's objects through rc
     void install_read_hooks(ReadCard* rc);
+    /// the conversation bookkeeping (live, live_imgs, live_ok, cvec_cached, checks) of each read card while another
+    /// card's is loaded in the runtime's members; the members hold `book_card`'s.  Between requests that is always
+    /// card 0's: the idle parking and the disk spill read the members as card 0's solo conversation
+    std::vector<SoloBook> read_books{};
+    int book_card = 0;
+    /// makes `card`'s bookkeeping the loaded one (read_card.hpp); while another card than 0 is loaded, `solo_out`
+    /// points at card 0's book on the shelf, as it does while a request works in a slot
+    void load_read_book(int card);
     std::vector<int> slot_card_of{};            ///< engine slot -> index in cards
     // gpu-mode pool: one worker per card.  A card whose worker is `on` runs its slots' rounds on its own thread.
     struct CardWorker {

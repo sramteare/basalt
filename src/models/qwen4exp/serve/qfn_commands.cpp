@@ -304,6 +304,23 @@ void QfnRuntime::init_read_cards() {
     r0.mtp_kv = &mtp_kv;
     r0.ov_active = &ov_active;
     read_cards.push_back(r0);
+    read_books.assign(workers.size(), SoloBook{});
+    book_card = 0;
+}
+
+// the swap of the conversation books (load_book, read_card.hpp): the runtime's five members always hold the loaded
+// card's book, every other read card's waits on `read_books` at its index.  Built and put back with the same field
+// order as the slot swap (request_restore.cpp:99, request_finish.cpp:33-37)
+void QfnRuntime::load_read_book(int card) {
+    if (card == book_card) return;
+    SoloBook current{std::move(live), std::move(live_imgs), live_ok, cvec_cached, std::move(checks)};
+    load_book(read_books, book_card, card, current);
+    live = std::move(current.live);
+    live_imgs = std::move(current.live_imgs);
+    live_ok = current.live_ok;
+    cvec_cached = current.cvec;
+    checks = std::move(current.checks);
+    solo_out = book_card == 0 ? nullptr : &read_books[0];
 }
 
 void QfnRuntime::at_exit() {

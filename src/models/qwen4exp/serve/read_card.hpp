@@ -4,6 +4,9 @@
 // prompt be read on card 1, and this is the single place that decides.
 #pragma once
 
+#include <utility>
+#include <vector>
+
 namespace basalt::models::qwen4exp::serve {
 
 /// Which card reads the prompt of a request admitted to a slot on card `slot_card` (-1: no slot, a plain GEN).
@@ -29,6 +32,19 @@ inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card
 /// decode on another card.
 inline bool read_beside_for(int card, bool card0_rule, bool card_active) {
     return card == 0 ? card0_rule : card_active;
+}
+
+/// The books of the read cards: `current` holds the book of card `loaded`; every other card's book waits on
+/// `shelf` at its index.  Makes `want` the loaded card: the loaded card's book goes to its shelf place, `want`'s
+/// comes off the shelf into `current` and its place is left empty (a default Book).  Nothing happens when `want`
+/// is loaded already.  `want` and `loaded` must be valid shelf indices.
+template <class Book>
+void load_book(std::vector<Book>& shelf, int& loaded, int want, Book& current) {
+    if (want == loaded) return;
+    shelf[(size_t) loaded] = std::move(current);
+    current = std::move(shelf[(size_t) want]);
+    shelf[(size_t) want] = Book{};
+    loaded = want;
 }
 
 }  // namespace basalt::models::qwen4exp::serve
