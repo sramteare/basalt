@@ -132,8 +132,8 @@ void QfnRequest::loan_out_recompute() {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool QfnRequest::refill(std::string& e) {
-    // card 0's cache and residency: beside its worker the refills and the restored rows must not land while a
-    // round reads them.  The hold is re-entrant, so the `res_upload` hold below just nests.
+    // the reading card's cache and residency: beside its worker the refills and the restored rows must not
+    // land while a round reads them.  The hold is re-entrant, so the `res_upload` hold below just nests.
     const basalt::program::serve::CardHold hold(runtime_, rc_->card, "refill");
     int64_t n_lent = 0, n_parts = 0;
     for (PfPart& p : (*rc_->parts))
@@ -148,7 +148,8 @@ bool QfnRequest::refill(std::string& e) {
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
     if (n_parts > 0) {
-        const basalt::program::serve::CardHold hold(runtime_, rc_->card);   // card 0's residency table: the refilled slots turn resident again
+        // the reading card's residency table: the refilled slots turn resident again
+        const basalt::program::serve::CardHold hold(runtime_, rc_->card);
         rc_->upload_res();
     }
     const bool loan_was_out = rc_->loan_out->load();
@@ -158,7 +159,8 @@ bool QfnRequest::refill(std::string& e) {
     // same line is reached on a read that was cut short - read_to's Flow::quit takes request_prefill.cpp:82 to
     // prompt_end - where it covers the part that was read.
     if (loan_was_out && !rc_->loan_out->load())
-        runtime_.workers[(size_t) rc_->card].cv.notify_one();   // 6g: the shrink is open again: a slot waiting on card 0's worker retries now
+        // 6g: the shrink is open again: a slot waiting on the reading card's worker retries now
+        runtime_.workers[(size_t) rc_->card].cv.notify_one();
     ov_copied = false;
     return true;
 }
@@ -171,13 +173,14 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
-    // card 0's worker runs rounds beside this thread and a plain read assumes none does: beside it every part
-    // shares the card (the overlapped read), however short; without a card 0 worker the length rule stands.
-    beside_ = runtime_.reads_beside_decoding() && runtime_.stages.empty() &&
+    // the reading card's worker runs rounds beside this thread and a plain read assumes none does: beside it
+    // every part shares the card (the overlapped read), however short; without a worker on the reading card
+    // the length rule stands.
+    beside_ = runtime_.read_beside(*rc_) && runtime_.stages.empty() &&
               (reads_as_worker0() || tokens > runtime_.kReadAlone || resumed_chunk > 0);
     if (rc_->parts->empty()) return true;                     // its own buffers: nothing to lend
-    // card 0's cache and residency: the loan's layout, its give-back, the slots marked away and the table upload
-    // move the cache while a worker's round is lending it experts
+    // the reading card's cache and residency: the loan's layout, its give-back, the slots marked away and the
+    // table upload move the cache while a worker's round is lending it experts
     const basalt::program::serve::CardHold hold(runtime_, rc_->card, "lend");
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
@@ -422,12 +425,14 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
 // way afterwards (more than a chunk and a short read left; beside decoding slots, `beside`, more than a short
 // read: the rest is read beside them in the same chunk), text only, and the slot is not decoding
 bool QfnRequest::can_yield(int64_t q, int64_t b0, int ys, bool beside) {
-    return ys >= 0 && ys < (int) runtime_.bs.size() && runtime_.slot_card(ys) == 0 &&   // a park is a card 0 state move
+    return ys >= 0 && ys < (int) runtime_.bs.size() && runtime_.slot_card(ys) == rc_->card &&   // a park is a
+           // state move on the reading card
            !runtime_.bs[(size_t) ys].active &&
            n + (runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new) + 8 <= runtime_.slot_context(ys) &&
            (runtime_.admit_slot < 0 || ys == runtime_.admit_slot) && runtime_.req_imgs.empty() && runtime_.o.prompt_cache > 0 &&
            (!in_slot || ys == slot_b) &&
-           b0 - q > (beside ? runtime_.o.short_read : std::max<int64_t>(std::max<int64_t>(runtime_.sp.chunk(), 1), runtime_.o.short_read));
+           b0 - q > (beside ? runtime_.o.short_read
+                            : std::max<int64_t>(std::max<int64_t>(rc_->sp->chunk(), 1), runtime_.o.short_read));
 }
 
 // the first `q` tokens of this read go to slot `ys`, which holds them until the request is sent again

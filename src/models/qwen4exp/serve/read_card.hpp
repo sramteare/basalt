@@ -23,4 +23,12 @@ inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card
     return 0;
 }
 
+/// Does a slot decode on the card a prompt is read on (so the read shares that card)?  Card 0 keeps its own rule
+/// (`card0_rule`: Runtime::reads_beside_decoding(), which also counts slots this thread runs windows for); any
+/// other card: one of ITS slots is active (`card_active`).  A card 1 read never counts card 0's slots: they
+/// decode on another card.
+inline bool read_beside_for(int card, bool card0_rule, bool card_active) {
+    return card == 0 ? card0_rule : card_active;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

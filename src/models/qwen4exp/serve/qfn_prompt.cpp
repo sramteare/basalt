@@ -65,7 +65,8 @@ void QfnRequest::limit_parts() {
     // side-thread costs again, and a checkpoint stalls the windows.  One that runs alone stops at its root,
     // and at its turn boundary only past --prompt-cache-root tokens since the root: a short history is
     // cheaper to read again than the extra part costs.  The rest of a read that gave way keeps its parts.
-    if (in_slot && runtime_.reads_beside_decoding() && resumed_chunk <= 0 && n - 1 - read_from <= std::max<int64_t>(rc_->sp->chunk(), 1)) {
+    if (in_slot && runtime_.read_beside(*rc_) && resumed_chunk <= 0 &&
+        n - 1 - read_from <= std::max<int64_t>(rc_->sp->chunk(), 1)) {
         if (n - 1 - read_from > runtime_.kReadAlone) {
             turn_at = -1;
             root_at = -1;
@@ -212,7 +213,7 @@ Flow QfnRequest::read_to(int64_t to) {
     // the windows are done and no hold spans here: checkpoint_at names only command-thread state a round never
     // touches, so it needs no card lock (as `ov_post`).
     if (part_checkpoint(to) && !runtime_.ov_post_done &&
-        !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.reads_beside_decoding(), source_at(to))) {
+        !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.read_beside(*rc_), source_at(to))) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;
     }

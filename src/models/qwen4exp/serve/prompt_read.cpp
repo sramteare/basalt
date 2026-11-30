@@ -12,12 +12,12 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
     if (runtime_.o.batch <= 0 || !runtime_.stages.empty() || !beside_) {
         // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
         const bool lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
-        if (lend_pool) { runtime_.sp.set_cpu_pool(&runtime_.pool); runtime_.sp.set_cpu_share(runtime_.o.prefill_cpu_share); }
-        const bool ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, e);
-        if (lend_pool) runtime_.sp.set_cpu_pool(nullptr);
+        if (lend_pool) { rc_->sp->set_cpu_pool(&runtime_.pool); rc_->sp->set_cpu_share(runtime_.o.prefill_cpu_share); }
+        const bool ok = rc_->sp->run(ids.data() + a0, b0 - a0, a0, e);
+        if (lend_pool) rc_->sp->set_cpu_pool(nullptr);
         return ok;
     }
-    if (runtime_.reads_beside_decoding() && runtime_.stages.empty()) {
+    if (runtime_.read_beside(*rc_) && runtime_.stages.empty()) {
         // the whole range is read on a side thread, in the prompt path's own chunks, while this thread keeps
         // running the slots' windows; the work that touches the draft layer or the output runs here, between
         // two windows, when the prompt path asks for it
@@ -40,15 +40,15 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         int yield_req = -1;                 // a BYIELD <slot> not acted on yet
         int64_t yield_q = -1;               // the chunk boundary the read stopped at, to give way
         int yield_slot = -1;
-        auto orig_chunk = runtime_.sp.on_chunk;
-        auto orig_stop = runtime_.sp.should_stop;
+        auto orig_chunk = rc_->sp->on_chunk;
+        auto orig_stop = rc_->sp->should_stop;
         static const bool round_trace = basalt::core::exp_flag("round_trace", 0) == 1;   // the round trace (off by default)
         static const bool round_trace_all = basalt::core::exp_flag("round_trace_all", 0) == 1;   // the line for every round (on by itself)
         static const bool rt_on = round_trace || round_trace_all;   // rtrace: the read's place goes to card 0's rounds with either flag on
-        runtime_.sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+        rc_->sp->on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
             if (rt_on) {   // this thread runs sp.run: tell card 0's rounds where the read has got to
                 runtime_.ov_read_pos.store(p0 + T, std::memory_order_relaxed);
-                runtime_.ov_read_chunk.store(runtime_.sp.chunk(), std::memory_order_relaxed);
+                runtime_.ov_read_chunk.store(rc_->sp->chunk(), std::memory_order_relaxed);
             }
             bool r = false;
             std::unique_lock<std::mutex> lk(mail.mu);
@@ -72,16 +72,16 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             mail.cv.wait(lk, [&] { return mail.job_done; });
             return r;
         };
-        runtime_.sp.should_stop = [&] { return abort_read.load() || (orig_stop && orig_stop()); };
+        rc_->sp->should_stop = [&] { return abort_read.load() || (orig_stop && orig_stop()); };
         if (rt_on) {   // rtrace: fresh place for this read (off: nothing written)
             runtime_.ov_read_pos.store(-1, std::memory_order_relaxed);
             runtime_.ov_read_chunk.store(0, std::memory_order_relaxed);
         }
-        runtime_.ov_active = true;
+        *rc_->ov_active = true;
         runtime_.ov_ckpts_skipped = 0;   // this read counts its own skips (the on_chunk lambda, conversation.cpp)
         std::thread th([&] {
-            const basalt::core::OnDevice on(0);
-            ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, terr);
+            const basalt::core::OnDevice on(rc_->dev);
+            ok = rc_->sp->run(ids.data() + a0, b0 - a0, a0, terr);
             if (ok && runtime_.ov_post) {   // (the checkpoint's copy to the host beside the windows)
                 ok = runtime_.ov_post();
                 runtime_.ov_post_done = ok;
@@ -140,8 +140,9 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             }
         }
         th.join();
-        runtime_.ov_active = false;
-        runtime_.workers[0].cv.notify_one();   // 6g: the read is over: a slot waiting on card 0's worker shrinks now
+        *rc_->ov_active = false;
+        // 6g: the read is over: a slot waiting on the reading card's worker shrinks now
+        runtime_.workers[(size_t) rc_->card].cv.notify_one();
         basalt::log::info("basalt batch", "overlapped prompt read: %lld windows (%.1f ms avg, %.0f ms max) beside "
                              "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",
                      (long long) ov_wins, ov_wins ? ov_win_ms / (double) ov_wins : 0.0, ov_win_max,
@@ -150,14 +151,14 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             basalt::log::info("basalt batch", "prompt read beside decoding slots: %d mid-read checkpoints skipped%s "
                                  "(--exp beside_checkpoints=1 keeps them)", runtime_.ov_ckpts_skipped,
                              runtime_.ov_post_done && !part_checkpoint(b0) ? ", one taken at the read's end" : "");
-        runtime_.sp.on_chunk = std::move(orig_chunk);
-        runtime_.sp.should_stop = std::move(orig_stop);
+        rc_->sp->on_chunk = std::move(orig_chunk);
+        rc_->sp->should_stop = std::move(orig_stop);
         if (yield_q >= 0 && !fatal) {   // the read stopped at a chunk boundary to give way (BYIELD)
             std::string ye;
             const auto ty = Clock::now();
             if (yield_q >= 2) {   // a run that ends early leaves the token window of the PLE hash where it began
-                runtime_.rsp->ple_prev[0] = (int32_t) ids[(size_t) yield_q - 2];
-                runtime_.rsp->ple_prev[1] = (int32_t) ids[(size_t) yield_q - 1];
+                (*rc_->rsp)->ple_prev[0] = (int32_t) ids[(size_t) yield_q - 2];
+                (*rc_->rsp)->ple_prev[1] = (int32_t) ids[(size_t) yield_q - 1];
             }
             // parking shrinks card 0's K/V, and kv_drain (kv.cpp) refuses while the read's loan is out: the
             // loan goes back first, its slots refilled from the RAM copies (lend() lent only RAM-backed ones)
@@ -167,7 +168,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             }
             // the park backs the slot's cells out of free VRAM, so the read's own buffers go back first: the side
             // thread has been joined above, and `free_own` leaves the chunk alone (taken here all the same)
-            const int64_t park_chunk = runtime_.sp.chunk();
+            const int64_t park_chunk = rc_->sp->chunk();
             bool any_own = false;
             for (const PfPart& p : (*rc_->parts))
                 if (p.own != nullptr) any_own = true;
@@ -193,17 +194,17 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         if (!ok) e = terr;
         return ok;
     }
-    const int64_t C = std::max<int64_t>(runtime_.sp.chunk(), 1);
+    const int64_t C = std::max<int64_t>(rc_->sp->chunk(), 1);
     // while slots are decoding the prompt goes in chunks of a fixed small size, so a long prompt holds the
     // slots' windows back for one short chunk at a time
     constexpr int64_t live_chunk = 1024;
     for (int64_t q = a0; q < b0;) {
-        const int64_t r = std::min(b0, q + (runtime_.reads_beside_decoding() ? std::min(C, live_chunk) : C));
+        const int64_t r = std::min(b0, q + (runtime_.read_beside(*rc_) ? std::min(C, live_chunk) : C));
         const auto tq = Clock::now();
         // each chunk runs as a prefill of its own here, so the next chunk's n-gram rows would wait for it: once
         // this chunk has its rows, the rows that follow it are read into the row cache beside it
-        runtime_.sp.set_ple_warm(ids.data(), q, r, n - 1);
-        if (!runtime_.sp.run(ids.data() + q, r - q, q, e)) return false;
+        rc_->sp->set_ple_warm(ids.data(), q, r, n - 1);
+        if (!rc_->sp->run(ids.data() + q, r - q, q, e)) return false;
         q = r;
         if (q >= b0) continue;
         int ys = -1;
@@ -236,7 +237,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             // write VRAM that is gone or handed back to the cache
             const bool in_cache = take && !rc_->parts->empty() && (*rc_->parts)[0].first_now >= 0;
             // the same order as the overlapped read: the park's kv_drain refuses while a loan is out, so
-            // it goes back first - and only when one really is out: refill() recomputes card0_loan_out
+            // it goes back first - and only when one really is out: refill() recomputes the card's loan flag
             // from the (now empty) lent lists, and running it with nothing lent would clear the flag a
             // moved-but-unmarked part set and open the round prologue's shrink to this tail mid-read
             if (take && QfnRuntime::any_loan_out(*rc_->parts) && !refill(ye)) {

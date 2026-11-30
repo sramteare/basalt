@@ -646,7 +646,7 @@ void QfnRuntime::install_read_hooks(ReadCard* rc) {
                 // checkpoint_at reads and writes only command-thread conversation state and `rsp`, which no round
                 // touches, so it needs no card lock (as `ov_post`).
                 saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
-            } else if (!beside_ckpts && ov_active.load(std::memory_order_relaxed) && reads_beside_decoding()) {
+            } else if (!beside_ckpts && rc->ov_active->load(std::memory_order_relaxed) && read_beside(*rc)) {
                 saved = true;   // skipped, not failed: the schedule below moves on as if it had been saved
                 ++ov_ckpts_skipped;   // the command thread counts them; the read's end logs them (prompt_read.cpp)
             } else {

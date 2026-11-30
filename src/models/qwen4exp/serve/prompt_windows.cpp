@@ -5,7 +5,7 @@
 namespace basalt::models::qwen4exp::serve {
 
 bool QfnRequest::reads_as_worker0() const {
-    return runtime_.slot_on_worker(0) || basalt::core::exp_flag("read_as_worker0", 0) == 1;
+    return runtime_.card_on_worker(rc_->card) || basalt::core::exp_flag("read_as_worker0", 0) == 1;
 }
 
 // A short part of the prompt - the new message of a chat that continues from a checkpoint, the assistant

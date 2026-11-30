@@ -66,8 +66,9 @@ void QfnRequest::pick_read_card() {
 
 bool QfnRequest::restore_begin() {
     pick_read_card();
-    // gpu-mode pool: under card 0's lock: ver's commit being waited for may be one card 0's worker round queued, so
-    // the wait may wait for that round to end (the round holds the lock; the wait is on its commit event)
+    // gpu-mode pool: under the reading card's lock: ver's commit being waited for may be one of the reading
+    // card's worker rounds queued, so the wait may wait for that round to end (the round holds the lock; the
+    // wait is on its commit event)
     const basalt::program::serve::CardHold hold(runtime_, rc_->card, "restore_begin");
     // counts this request's prompt rows for the usage seed
     if (!runtime_.drive.d.usage.empty()) rc_->sp->route_hist_reset();
@@ -294,7 +295,7 @@ Flow QfnRequest::restore_image() {
         bool restored;
         const int64_t draft_cells = (int64_t) incoming->live.ids.size();
         {
-            // (R1) the reading card's drafter (runtime_.mtp): the main store, and the snapshot's draft K/V rows
+            // (R1) the reading card's drafter (rc_->mtp): the main store, and the snapshot's draft K/V rows
             // into it.  No copy-stream scope is open: with the hold keeping its card's round off, the legacy copy
             // path is right.
             const basalt::program::serve::CardHold hold(runtime_, rc_->card, "restore_r1");

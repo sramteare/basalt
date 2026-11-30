@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "read_card.hpp"
 #include "kv_wait_stat.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -250,6 +251,8 @@ struct ReadCard {
     cudaStream_t* stream = nullptr;                 ///< the same stream as CUDA takes it (card 0: `main_stream`)
     const basalt::core::QsaState* const* mtp_kv = nullptr;   ///< its drafter's K/V state, null pointer inside when
                                                              ///< there is no drafter (card 0: `mtp_kv`)
+    std::atomic<bool>* ov_active = nullptr;   ///< set while an overlapped read runs on it (card 0: the runtime's
+                                              ///< `ov_active`)
 };
 
 // A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
@@ -596,6 +599,10 @@ private:
     std::array<CardWorker, 2> workers{};      ///< indexed by card (cards[ci].card); gpu-mode pool supports 2 cards
     /// gpu-mode pool: does card `ci` have a worker running its rounds?  False for a card with no worker record
     bool card_on_worker(int ci) const { return ci >= 0 && ci < (int) workers.size() && workers[(size_t) ci].on; }
+    /// does a slot decode on the card `rc` reads on? (read_card.hpp)
+    bool read_beside(const ReadCard& rc) {
+        return read_beside_for(rc.card, reads_beside_decoding(), card_slot_active(rc.card));
+    }
     std::vector<std::unique_ptr<PoolCardState>> pool_cards{};   ///< gpu-mode pool: each replica card's window state (unique_ptr: the SlotCards keep pointers into it)
     SlotCard& card_of(int b) { return cards[(size_t) slot_card_of[(size_t) b]]; }
     basalt::model::BatchShared slot_shared{};

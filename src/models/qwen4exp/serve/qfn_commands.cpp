@@ -302,6 +302,7 @@ void QfnRuntime::init_read_cards() {
     r0.cs = &main_cs;
     r0.stream = &main_stream;
     r0.mtp_kv = &mtp_kv;
+    r0.ov_active = &ov_active;
     read_cards.push_back(r0);
 }
 
