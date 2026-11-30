@@ -5,6 +5,7 @@
 // is the single place that decides.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -120,6 +121,29 @@ inline TailOverlap tail_overlap(const std::vector<int32_t>& a, const std::vector
 /// asked, no layer split is on, and the reading card has a deferral buffer: a card without one saves at once.
 inline bool defers_checkpoint(bool asked, bool no_stages, bool has_deferral) {
     return asked && no_stages && has_deferral;
+}
+
+/// Consecutive chunks grouped into Prefill runs, each the fewest whole chunks whose sum reaches `step` (at least one
+/// chunk), the last run whatever is left.  The Prefill restarts its chunk grid at each run, so a run must be whole
+/// chunks of the grid: cutting a chunk would change its rounding and re-apply the head in the middle of the read.
+inline std::vector<int64_t> group_runs(const std::vector<int64_t>& chunks, int64_t step) {
+    std::vector<int64_t> runs;
+    int64_t sum = 0;
+    for (const int64_t c : chunks) {
+        sum += c;
+        if (sum >= step) {
+            runs.push_back(sum);
+            sum = 0;
+        }
+    }
+    if (sum > 0) runs.push_back(sum);
+    return runs;
+}
+
+/// May this prompt read take the CPU expert pool?  Its base condition must hold, and a read on a card other than
+/// card 0 gives the pool to card 0 whenever a card 0 slot is active.
+inline bool lend_cpu_pool(bool base_ok, int read_card, bool card0_slot_active) {
+    return base_ok && (read_card == 0 || !card0_slot_active);
 }
 
 }  // namespace basalt::models::qwen4exp::serve

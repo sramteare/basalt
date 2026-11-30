@@ -8,11 +8,14 @@
 // refused pairs, both directions.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <initializer_list>
 #include <vector>
 
 using basalt::models::qwen4exp::serve::defers_checkpoint;
+using basalt::models::qwen4exp::serve::group_runs;
+using basalt::models::qwen4exp::serve::lend_cpu_pool;
 using basalt::models::qwen4exp::serve::load_book;
 using basalt::models::qwen4exp::serve::read_beside_for;
 using basalt::models::qwen4exp::serve::read_card_for;
@@ -261,6 +264,69 @@ int main() {
             std::snprintf(msg, sizeof(msg), "slot_copy_plan(%d, %d, to_slot %d) -> %s", t.read_card, t.slot_card,
                           t.to_slot ? 1 : 0, name(t.want));
             check(slot_copy_plan(t.read_card, t.slot_card, t.to_slot) == t.want, msg);
+        }
+    }
+    // ---- group_runs: the card-1 read steps are whole chunks of the Prefill's own chunk grid
+    {
+        const struct { std::vector<int64_t> chunks; int64_t step; std::vector<int64_t> want; } rows[] = {
+            {{7168, 7168, 7168, 7168, 7168, 7168, 848}, 8192, {14336, 14336, 14336, 848}},
+            {{16384, 16896, 16720}, 8192, {16384, 16896, 16720}},
+            {{16384, 16896, 16720}, 32768, {33280, 16720}},
+            {{16384, 16896, 16720}, 1, {16384, 16896, 16720}},
+            {{}, 8192, {}},
+        };
+        for (const auto& t : rows) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "group_runs(%zu chunks, step %lld) -> %zu runs", t.chunks.size(),
+                          (long long) t.step, t.want.size());
+            check(group_runs(t.chunks, t.step) == t.want, msg);
+        }
+        const auto boundaries = [](const std::vector<int64_t>& runs, const std::vector<int64_t>& chunks) {
+            int64_t chunk_sum = 0;
+            for (const int64_t c : chunks) chunk_sum += c;
+            std::vector<int64_t> valid;
+            int64_t at = 0;
+            for (const int64_t c : chunks) valid.push_back(at += c);
+            int64_t run_sum = 0;
+            for (const int64_t r : runs) {
+                run_sum += r;
+                if (std::find(valid.begin(), valid.end(), run_sum) == valid.end()) return false;
+            }
+            return run_sum == chunk_sum;
+        };
+        for (const auto& t : rows) {
+            const auto runs = group_runs(t.chunks, t.step);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "group_runs(%zu chunks, step %lld) preserves chunk boundaries",
+                          t.chunks.size(), (long long) t.step);
+            check(boundaries(runs, t.chunks), msg);
+        }
+        const std::vector<int64_t> odd = {700, 700, 3, 4000, 1};
+        for (const int64_t step : {1, 500, 1000, 4000, 9999}) {
+            const auto runs = group_runs(odd, step);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "group_runs(odd, step %lld) preserves chunk boundaries",
+                          (long long) step);
+            check(boundaries(runs, odd), msg);
+        }
+    }
+    // ---- lend_cpu_pool: all eight combinations; a card-1 read lends only while card 0 has no active slot
+    {
+        const struct { bool base_ok; int read_card; bool card0_slot_active; bool want; } rows[] = {
+            {false, 0, false, false},
+            {false, 0, true, false},
+            {false, 1, false, false},
+            {false, 1, true, false},
+            {true, 0, false, true},
+            {true, 0, true, true},
+            {true, 1, false, true},
+            {true, 1, true, false},
+        };
+        for (const auto& t : rows) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "lend_cpu_pool(%d, %d, %d) -> %d", t.base_ok ? 1 : 0, t.read_card,
+                          t.card0_slot_active ? 1 : 0, t.want ? 1 : 0);
+            check(lend_cpu_pool(t.base_ok, t.read_card, t.card0_slot_active) == t.want, msg);
         }
     }
     return failures == 0 ? 0 : 1;

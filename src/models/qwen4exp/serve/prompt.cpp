@@ -271,6 +271,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         head_tok = chunk > 0 ? head : 0;
     }
     rc_->sp->set_head_chunk(head_tok);
+    read_head_ = head_tok;
     const int64_t want = want_full;
     if (want <= 0) {
         e = "prefill: cannot lend buffers for an empty request segment";

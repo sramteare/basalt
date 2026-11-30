@@ -1,10 +1,80 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - request prompt_read operations.
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/prefill/chunk_plan.hpp"
 #include "qfn_request.hpp"
+#include "read_card.hpp"
+
+#include <algorithm>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
+int QfnRequest::drain_stops_and_yield() {
+    int ys = -1;
+    std::lock_guard<std::mutex> lk(runtime_.in_mu);
+    for (auto it = runtime_.in_lines.begin(); it != runtime_.in_lines.end();) {
+        if (it->rfind("BSTOP ", 0) == 0) {
+            const int b = std::atoi(it->c_str() + 6);
+            if (b >= 0 && b < (int) runtime_.bs.size()) runtime_.bs[(size_t) b].stop = true;
+            it = runtime_.in_lines.erase(it);
+        } else if (it->rfind("BYIELD ", 0) == 0) {
+            ys = std::atoi(it->c_str() + 7);
+            it = runtime_.in_lines.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return ys;
+}
+
 bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
+    // A7c: card 0 decodes on its worker while this thread reads another card, so this branch serves card 0's queued
+    // BSTOP and BYIELD lines and its park asks at whole-chunk boundaries.  It is taken for every read on another
+    // card; when card 0 is idle the rest is read in one run.  The pool is lent per run only while no card-0 slot
+    // decodes.  A reader thread per card (a later phase) is the real fix; this is the interim.
+    if (rc_->card != 0 && runtime_.o.batch > 0 && runtime_.stages.empty() && !beside_) {
+        static const int64_t step = (int64_t) basalt::core::exp_flag("card1_read_chunk", 8192);
+        const bool base_lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
+        const int64_t grid_chunk = std::max<int64_t>(rc_->sp->chunk(), 1);
+        const std::vector<int64_t> chunks = basalt::prefill::chunk_list(b0 - a0, grid_chunk, read_head_);
+        const std::vector<int64_t> runs = group_runs(chunks, step);
+        // The Prefill restarts its chunk grid at every run: the first run keeps the head lend() set; every later run
+        // starts on a boundary of the original grid and must not re-apply it.
+        struct HeadRestore {
+            basalt::prefill::Prefill* sp;
+            int64_t head;
+            HeadRestore(basalt::prefill::Prefill* s, int64_t h) : sp(s), head(h) {}
+            ~HeadRestore() { sp->set_head_chunk(head); }
+        } head_restore(rc_->sp, read_head_);
+        size_t run_i = 0;
+        bool first_run = true;
+        for (int64_t q = a0; q < b0;) {
+            // Card 0 slots cannot become active during the read: only this thread admits them, at BADM
+            // (request_finish.cpp:166 sets bs[b].active; slots.cpp:307 and :549 say a false active stays false).
+            const bool card0_active = runtime_.card_slot_active(0);
+            const int64_t r = run_i >= runs.size() || !card0_active ? b0 : q + runs[run_i++];
+            if (!first_run) rc_->sp->set_head_chunk(0);
+            first_run = false;
+            const bool lend_pool = lend_cpu_pool(base_lend_pool, rc_->card, card0_active);
+            if (lend_pool) {
+                rc_->sp->set_cpu_pool(&runtime_.pool);
+                rc_->sp->set_cpu_share(runtime_.o.prefill_cpu_share);
+            }
+            rc_->sp->set_ple_warm(ids.data(), q, r, n - 1);
+            const bool ok = rc_->sp->run(ids.data() + q, r - q, q, e);
+            if (lend_pool) rc_->sp->set_cpu_pool(nullptr);
+            if (!ok) return false;
+            q = r;
+            if (q >= b0) break;
+            const int ys = drain_stops_and_yield();
+            if (ys >= 0) {
+                basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld (a read on CUDA%d does not "
+                                  "give way)", ys, (long long) q, (long long) n, rc_->card);
+            }
+            runtime_.card0_park_service();
+        }
+        return true;
+    }
     // (a layer split reads its stages as a pipeline over one run's chunks, and always exclusively: a read beside
     // decoding slots evicts experts at every boundary, so on a split a read owns the cards and the windows wait)
     // lend() decides whether the part is read beside the decoding slots; one it does not share the card with reads
@@ -207,22 +277,8 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         if (!rc_->sp->run(ids.data() + q, r - q, q, e)) return false;
         q = r;
         if (q >= b0) continue;
-        int ys = -1;
-        {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read
-            std::lock_guard<std::mutex> lk(runtime_.in_mu);
-            for (auto it = runtime_.in_lines.begin(); it != runtime_.in_lines.end();) {
-                if (it->rfind("BSTOP ", 0) == 0) {
-                    const int b = std::atoi(it->c_str() + 6);
-                    if (b >= 0 && b < (int) runtime_.bs.size()) runtime_.bs[(size_t) b].stop = true;
-                    it = runtime_.in_lines.erase(it);
-                } else if (it->rfind("BYIELD ", 0) == 0) {
-                    ys = std::atoi(it->c_str() + 7);
-                    it = runtime_.in_lines.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
+        // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read
+        const int ys = drain_stops_and_yield();
         if (ys >= 0) {
             std::string ye;
             const auto ty = Clock::now();
