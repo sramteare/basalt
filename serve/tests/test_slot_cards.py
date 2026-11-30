@@ -128,7 +128,7 @@ class Cards(unittest.TestCase):
         self.assertEqual(cards, [0, 1, 0, 1])           # the cards alternate, not one card then the other
         self.assertNotEqual(cards, [0, 0, 1, 1])
 
-    def test_a_returning_session_stays_on_its_own_card(self):
+    def test_a_returning_session_moves_off_its_busy_card(self):
         e = pick_engine(4, [0, 0, 1, 1])
         e.slot_busy = [False, True, False, False]       # slot 0 free (its own), slot 1 (card 0) busy, card 1 empty
         e.slot_owner = {0: "A"}
@@ -136,7 +136,47 @@ class Cards(unittest.TestCase):
         e.slot_used = [1.0, 2.0, 0.0, 0.0]
         prompt = list(range(10))
         meet = [4, 0, 0, 0]                             # slot 0 covers 4 of 10 tokens: a prefix, not the whole prompt
-        self.assertEqual(e.pick_slot(meet, len(prompt), "A"), 0)   # the K/V wins over the empty card 1
+        self.assertEqual(e.pick_slot(meet, len(prompt), "A"), 2)   # card 0 busy, card 1 free: the conversation moves
+        self.assertTrue(e._placed.move)
+
+    def test_a_busy_card_sends_the_next_request_to_the_other_card(self):
+        e = pick_engine(4, [0, 0, 1, 1])
+        e.slot_busy = [False, True, False, False]       # one slot of card 0 is busy, card 1 free
+        e.slot_owner = {2: "X", 3: "Y"}                 # card 1's two slots are owned by other sessions
+        e.slot_held = [0, 0, 3, 2]                      # and both hold a conversation
+        e.slot_used = [0.0, 0.0, 5.0, 1.0]
+        slot = e.pick_slot([0, 0, 0, 0], 8, "new")      # a fresh prompt from a new session
+        self.assertEqual(slot, 3)                       # card 0 busy: it goes to card 1, the least recently used
+        self.assertEqual(e.slot_card[slot], 1)
+        self.assertTrue(e._placed.fresh)
+
+    def test_a_returning_session_stays_on_its_own_card_while_it_is_free(self):
+        e = pick_engine(4, [0, 0, 1, 1])
+        e.slot_busy = [False, False, False, False]      # its card free: nothing moves, as the K/V sits there
+        e.slot_owner = {0: "A"}
+        e.slot_held = [4, 0, 0, 0]
+        e.slot_used = [1.0, 2.0, 0.0, 0.0]
+        prompt = list(range(10))
+        meet = [4, 0, 0, 0]
+        self.assertEqual(e.pick_slot(meet, len(prompt), "A"), 0)
+        self.assertFalse(e._placed.move)
+
+    def test_the_round_robin_advances_at_the_claim_not_at_the_pick(self):
+        e = pick_engine(4, [0, 0, 1, 1])
+        first = e.pick_slot([0, 0, 0, 0], 8, "s0")
+        self.assertEqual(first, 0)
+        self.assertEqual(e.pick_slot([0, 0, 0, 0], 8, "s0"), first)    # nothing claimed: the same slot
+        e.claim_slot(first, "s0")                                       # the claim gives card 0 to the round robin...
+        self.assertEqual(e.pick_slot([0, 0, 0, 0], 8, "s1"), 2)        # ... so this fresh prompt goes to card 1
+
+    def test_fresh_prompts_follow_the_gpu_number_not_the_card_order(self):
+        e = pick_engine(4, [0, 0, 1, 1])
+        e.slot_gpu = [3, 3, 2, 2]                       # the card order and the GPU order differ
+        slot = e.pick_slot([0, 0, 0, 0], 8, "s0")
+        self.assertEqual(slot, 2)                       # GPU 2 is the lower GPU: fresh prompts start on card 1
+        e.claim_slot(slot, "s0")
+        e.slot_busy[slot] = True
+        self.assertEqual(e.pick_slot([0, 0, 0, 0], 8, "s1"), 0)        # GPU 2 busy now: the next goes to GPU 3
 
     def start_engine(self, info):
         tmp = tempfile.TemporaryDirectory()
