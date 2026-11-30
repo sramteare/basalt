@@ -134,6 +134,30 @@ def card_gpus(cards: list[int], visible: str) -> list[int]:
     return [int(parts[c]) if c < len(parts) and parts[c].isascii() and parts[c].isdigit() else c for c in cards]
 
 
+def read_card_path(card: int, info: dict) -> tuple[str, str | None]:
+    """Whether the engine can read prompts on `card`, from its `INFO read_card<card>=...` fact: ("ready", None),
+    ("absent", "<code>") or ("unknown", None).  Card 0 always reads prompts and prints no fact: "ready".  Another
+    card with no fact (an older engine, or one that has not started) is "unknown", and so is a value this server
+    does not know."""
+    if card == 0:
+        return "ready", None
+    value = info.get(f"read_card{card}")
+    if value == "ready":
+        return "ready", None
+    if isinstance(value, str) and value.startswith("absent:"):
+        return "absent", value[len("absent:"):] or "unspecified"
+    return "unknown", None
+
+
+def drop_read_card_facts(info: dict) -> None:
+    """Drop a dying engine process's per-card prompt-path facts (`read_card<digits>`) from `info`: restart merges the
+    saved old facts under the new process's, and an older binary prints no such line that would overwrite a stale
+    `ready`."""
+    for key in [k for k in info if k.startswith("read_card")
+                and k[len("read_card"):].isascii() and k[len("read_card"):].isdigit()]:
+        del info[key]
+
+
 AUTO_FLAGS = "auto flags: "
 # the console's names: short ones, and `resident` is only the experts held in RAM, not the model
 AUTO_NAMES = {"peer-exclusive": "peer-excl", "pool-workers": "pool", "resident": "ram-experts"}
@@ -733,6 +757,7 @@ class ProcessEngine:
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
         info = dict(self.info)
+        drop_read_card_facts(info)   # a per-card prompt path of the dying process must not merge back
         self.starting = True                     # prepare() answers 503 meanwhile
         self.loading, self.load_status = True, {}
         try:
@@ -830,11 +855,17 @@ class ProcessEngine:
         """The per-card prompt-read totals since this engine process started, copies for /metrics' read_cards. `reads`
         counts DONE lines that read at least one token, so a read that gave way and was sent again counts once per
         run. They start at zero with every engine process (a restart, a reload after an idle unload, a model swap),
-        unlike the service's `totals`, which are kept."""
+        unlike the service's `totals`, which are kept.  `prompt_path` and `absent_code` say whether the engine can
+        read prompts on that card at all, from its `INFO read_card<card>` fact: added to the copies, never stored."""
         if not hasattr(self, "read_cards_lock"):            # a mock made without the constructor: nothing has been read
             return []
         with self.read_cards_lock:
-            return [{**r, "ms": round(r["ms"], 1)} for r in self.read_cards]
+            info = self.info                     # all records of one answer read their facts from one dict
+            out = []
+            for r in self.read_cards:
+                path, code = read_card_path(r["card"], info)
+                out.append({**r, "ms": round(r["ms"], 1), "prompt_path": path, "absent_code": code})
+            return out
 
     def _echo_request(self) -> None:
         """--request-lines: one stdout line for the request the last DONE ended."""

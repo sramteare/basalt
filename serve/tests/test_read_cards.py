@@ -5,16 +5,22 @@ field), "none" names -1 (a request that read nothing), "multi" names -2 (a read 
 "far" names card 7 (a card this engine does not have)."""
 import io
 import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from serve.engine.process import ProcessEngine, card_gpus
+from serve.engine.process import ProcessEngine, card_gpus, drop_read_card_facts, info_facts, read_card_path
 from serve.tests import test_parallel
 
-Zeros = [{"card": 0, "gpu": 0, "reads": 0, "tokens": 0, "ms": 0.0},
-         {"card": 1, "gpu": 1, "reads": 0, "tokens": 0, "ms": 0.0}]
+REAL_POPEN = subprocess.Popen          # the real one, captured before any test patches it (as test_restart_waiters)
+
+# the fake engine prints no `read_card<card>` INFO fact, so card 1's prompt path is "unknown" (card 0 always reads)
+Zeros = [{"card": 0, "gpu": 0, "reads": 0, "tokens": 0, "ms": 0.0, "prompt_path": "ready", "absent_code": None},
+         {"card": 1, "gpu": 1, "reads": 0, "tokens": 0, "ms": 0.0, "prompt_path": "unknown", "absent_code": None}]
 Warn2 = "[server] warning: a prompt read named card -2, which this engine does not have: not counted"
 Warn7 = "[server] warning: a prompt read named card 7, which this engine does not have: not counted"
 
@@ -86,7 +92,8 @@ class ReadCards(unittest.TestCase):
         rows, slots = self.two_races("question A LONGREPLY", "question B LONGREPLY")
         self.assertEqual(sorted(self.engine.slot_card[s] for s in slots), [0, 1], slots)   # one slot was on card 1,
         stats = self.engine.read_card_stats()                       # yet its DONE named card 0 for its read
-        self.assertEqual(stats[1], {"card": 1, "gpu": 1, "reads": 0, "tokens": 0, "ms": 0.0})
+        self.assertEqual(stats[1], {"card": 1, "gpu": 1, "reads": 0, "tokens": 0, "ms": 0.0,
+                                    "prompt_path": "unknown", "absent_code": None})
         self.assertEqual(stats[0]["reads"], 2)
         self.assertEqual(stats[0]["tokens"], sum(r["prompt_tokens"] - (r["reused"] or 0) for r in rows))
 
@@ -117,7 +124,8 @@ class ReadCards(unittest.TestCase):
         stats = self.engine.read_card_stats()
         self.assertEqual(stats[0]["reads"], 1)
         self.assertEqual(stats[0]["tokens"], row["prompt_tokens"] - (row["reused"] or 0))
-        self.assertEqual(stats[1], {"card": 1, "gpu": 1, "reads": 0, "tokens": 0, "ms": 0.0})
+        self.assertEqual(stats[1], {"card": 1, "gpu": 1, "reads": 0, "tokens": 0, "ms": 0.0,
+                                    "prompt_path": "unknown", "absent_code": None})
 
     def test_a_short_done_with_no_tokens_read_word_counts_nothing(self):
         # a fake started without --readcard and without --windows sends the older short DONE line: the server must
@@ -148,7 +156,8 @@ class ReadCards(unittest.TestCase):
             e._parse_done("DONE 5 40 7.5 100.0 stop 0 0 0 0 0 0 0 0.0 40 0 2")   # 17 words, 40 tokens read
             text = out.getvalue()
         self.assertNotIn("[server] warning", text)
-        self.assertEqual(e.read_card_stats(), [{"card": 0, "gpu": 0, "reads": 1, "tokens": 40, "ms": 7.5}])
+        self.assertEqual(e.read_card_stats(), [{"card": 0, "gpu": 0, "reads": 1, "tokens": 40, "ms": 7.5,
+                                                "prompt_path": "ready", "absent_code": None}])
 
     def test_the_gpus_are_the_visible_devices_entries_by_card_number(self):
         self.assertEqual(card_gpus([0, 1], "2,3"), [2, 3])
@@ -178,7 +187,7 @@ class ReadCards(unittest.TestCase):
         self.start(4, slot_cache=True, slotcards="0,0,1,1", readcard="slot")
         self.chat("one read on some card")
         self.assertEqual(sum(r["reads"] for r in self.engine.read_card_stats()), 1)
-        # the harness cannot restart the fake (its Popen mock is gone once start() returned): call what a start does
+        # the borrowed start() leaves no Popen patch, so it cannot restart the fake as is: call what a start does
         self.engine._rebuild_read_cards()
         self.assertEqual(self.engine.read_card_stats(), Zeros)
 
@@ -193,6 +202,81 @@ class ReadCards(unittest.TestCase):
         self.assertEqual(sum(r["reads"] for r in self.engine.read_card_stats()), 2)
         self.assertEqual(sum(r["tokens"] for r in self.engine.read_card_stats()),
                          sum(r["prompt_tokens"] - (r["reused"] or 0) for r in rows))
+
+    # ---- the per-card prompt path: `INFO read_card<card>=ready` / `=absent:<code>` shown on the read_cards records
+
+    def two_card_engine(self):
+        """A ProcessEngine object without any process: two cards, zeroed records, near-empty info."""
+        e = ProcessEngine("missing-executable", [], env={"CUDA_VISIBLE_DEVICES": "0,1"}, lazy=True)
+        e.slot_card = [0, 1]
+        e._rebuild_read_cards()
+        return e
+
+    def test_read_card_path_answers_ready_absent_or_unknown(self):
+        self.assertEqual(read_card_path(0, {}), ("ready", None))                     # card 0 reads, no fact needed
+        self.assertEqual(read_card_path(0, {"read_card0": "absent:x"}), ("ready", None))   # card 0 is never absent
+        self.assertEqual(read_card_path(1, {"read_card1": "ready"}), ("ready", None))
+        self.assertEqual(read_card_path(1, {"read_card1": "absent:cache_too_small"}), ("absent", "cache_too_small"))
+        self.assertEqual(read_card_path(1, {"read_card1": "absent:"}), ("absent", "unspecified"))
+        self.assertEqual(read_card_path(1, {}), ("unknown", None))                    # an older engine prints no fact
+        self.assertEqual(read_card_path(1, {"read_card1": 7}), ("unknown", None))     # info_facts makes all-digits ints
+        self.assertEqual(read_card_path(1, {"read_card1": "maybe"}), ("unknown", None))
+        self.assertEqual(read_card_path(2, {"read_card1": "absent:layer_split", "read_card2": "ready"}),
+                         ("ready", None))                                             # card 2 reads read_card2
+        self.assertEqual(read_card_path(2, {"read_card1": "ready"}), ("unknown", None))
+
+    def test_info_facts_keeps_the_absent_colon(self):
+        self.assertEqual(info_facts("INFO read_card1=absent:init_failed"), {"read_card1": "absent:init_failed"})
+
+    def test_the_stats_say_whether_each_card_can_read_prompts(self):
+        e = self.two_card_engine()
+        e.info["read_card1"] = "ready"
+        self.assertEqual([(r["prompt_path"], r["absent_code"]) for r in e.read_card_stats()],
+                         [("ready", None), ("ready", None)])
+        e.info["read_card1"] = "absent:card0_no_loan"
+        stats = e.read_card_stats()
+        self.assertEqual((stats[0]["prompt_path"], stats[0]["absent_code"]), ("ready", None))   # card 0 always reads
+        self.assertEqual((stats[1]["prompt_path"], stats[1]["absent_code"]), ("absent", "card0_no_loan"))
+        del e.info["read_card1"]
+        stats = e.read_card_stats()                                                   # no fact: card 1 is unknown
+        self.assertEqual([(r["prompt_path"], r["absent_code"]) for r in stats], [("ready", None), ("unknown", None)])
+
+    def test_the_prompt_path_fields_are_on_the_copies_and_move_no_counter(self):
+        e = self.two_card_engine()
+        e._parse_done("DONE 5 40 7.5 100.0 stop 0 0 0 0 0 0 0 0.0 40 0 2 1")      # 18 words: card 1 read 40 tokens
+        e.info["read_card1"] = "ready"
+        stats = e.read_card_stats()
+        for rec in e.read_cards:                                    # the STORED records stay as they were: the two
+            self.assertNotIn("prompt_path", rec)                    # fields are added to the copies, never stored
+            self.assertNotIn("absent_code", rec)
+        self.assertEqual([r["reads"] for r in stats], [0, 1])
+        self.assertEqual([r["tokens"] for r in stats], [0, 40])
+        self.assertEqual([r["ms"] for r in stats], [0.0, 7.5])
+        self.assertEqual([(r["prompt_path"], r["absent_code"]) for r in stats], [("ready", None), ("ready", None)])
+
+    def test_drop_read_card_facts_removes_only_the_per_card_paths(self):
+        info = {"read_card1": "ready", "read_card12": "absent:x", "read_cards": 3, "read_card": 0,
+                "read_card1x": "y", "read_card²": "superscript", "slot_cache": 1, "version": None}
+        drop_read_card_facts(info)
+        self.assertEqual(info, {"read_cards": 3, "read_card": 0, "read_card1x": "y", "read_card²": "superscript",
+                                "slot_cache": 1, "version": None})
+
+    def test_a_restart_forgets_the_dying_process_prompt_path(self):
+        # an older binary prints no read_card fact: the fact the DYING process printed must not merge back. The fake
+        # stays the engine for the restart: Popen is patched for the rest of the test, as test_restart_waiters does.
+        self.start(4, slot_cache=True, slotcards="0,0,1,1", readcard="slot")
+        script = Path(self.tmp.name) / "fake_engine.py"
+        patch = mock.patch.object(subprocess, "Popen",
+                                  lambda cmd, **kw: REAL_POPEN([sys.executable, str(script), *cmd[1:]], **kw))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.engine.info["read_card1"] = "ready"                     # as an engine that printed the fact
+        self.assertEqual(self.engine.read_card_stats()[1]["prompt_path"], "ready")
+        self.engine.proc.kill()                                      # the process dies, as a crash ends it
+        self.engine.proc.wait(timeout=10)
+        self.engine.restart()                                        # the fake restarts and prints no read_card fact
+        self.assertNotIn("read_card1", self.engine.info)             # the dying process's fact did not merge back
+        self.assertEqual(self.engine.read_card_stats(), Zeros)       # card 1: unknown again, and the counts are zero
 
 
 if __name__ == "__main__":
