@@ -480,7 +480,7 @@ bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
 // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
 bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) {
     if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
-    const bool held = slot_held.b == b;
+    bool held = slot_held.b == b;
     const ReadCard& rc = read_cards[(size_t) book_card];   // the request's card: the read session it copies into
     const SlotCopy plan = slot_copy_plan(rc.card, slot_card(b), false);
     if (plan == SlotCopy::refuse) {
@@ -490,14 +490,16 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         return false;
     }
     if (plan == SlotCopy::staged) {
-        // gpu-mode pool: the slot is not card 0's (today: always another card than the read's; later also a read
-        // on the slot's own card): save from its session (a held slot's K/V is already a host image), restore into
-        // the request's session on the reading card; the checkpoints are host images and restore as is.
-        // The card-to-card path stays host-staged in this step: card 1 -> host images -> card 0; peer access is
-        // enabled on both ordered pairs, and cudaMemcpyPeerAsync is a later, measured change.
-        // Three phases in this order, never nested: (1) the slot's card - (1a) under its lock, short, then (1b) its
-        // session's saves unlocked while the slot is not active -, (2) rsp unlocked on this thread's copy stream,
-        // (3) the reading card's drafter under its lock - card 1 is free to round between them.
+        // gpu-mode pool: host-staged across cards.  Three pairs reach here: a card 0 read with another card's
+        // slot, a read and a slot on ONE card other than 0, and a card 0 slot taken into a read on another card.
+        // Save from the slot's session (a held slot's K/V is already a host image), restore into the request's
+        // session on the reading card; the checkpoints are host images and restore as is.
+        // The card-to-card path stays host-staged in this step: one card -> host images -> the other; peer access
+        // is enabled on both ordered pairs, and cudaMemcpyPeerAsync is a later, measured change.
+        // Phases in this order, never nested: (1) the slot's card - for a card 0 slot (1') its capture under card
+        // 0's hold, else (1a) under its lock, short, then (1b) its session's saves unlocked while the slot is not
+        // active -, (2) rsp unlocked on this thread's copy stream, (3) the reading card's drafter under its lock -
+        // the slot's card is free to round between them.
         SlotCard& c = card_of(b);
         const int j = b - c.first;
         basalt::core::ConversationCheckpoint ck;
@@ -506,7 +508,37 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         int64_t upto = 0;
         bool src_active = false;
         const Clock::time_point t_save0 = Clock::now();
-        {
+        const bool src0 = c.card == 0;   // a card 0 slot into a read on another card: its K/V is elastic and its
+                                         // worker parks idle card 0 slots, so its saves run under card 0's hold
+        if (src0) {
+            // (1') one hold of card 0 over the whole capture: `bs[b]` cannot move while `upto` reads its ids, the
+            // session is saved by hold_slot's own card 0 path (it takes card 0's hold again: the same thread may),
+            // and the drafter's slot store is saved as phase (1a) saves a card 1 slot's
+            const basalt::core::OnDevice on_c(c.dev);
+            const basalt::program::serve::CardHold hold(*this, c.card, "copy_from_slot_src0");
+            upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+            // the waits before any save: wait_commit queues the last commit's lazy GDN layers, which hold_slot's
+            // save must see
+            if (!c.ver->wait_commit(e)) return false;
+            if (batch_spec && !c.mtp->idle(e)) return false;
+            const cudaError_t le = cudaStreamSynchronize(cudaStreamLegacy);
+            if (le != cudaSuccess) {
+                e = std::string("batch slot restore: the legacy stream failed: ") + cudaGetErrorString(le);
+                return false;
+            }
+            if (!held) {
+                if (!hold_slot(b, at, e)) return false;
+                held = true;
+            }
+            if (batch_spec && !c.mtp->save_store(j, upto, img_draft, e)) return false;   // the draft layer's K/V
+            if (slot_held.kv.empty() || (int64_t) slot_held.kv[0].size() != (*rc.rsp)->qsa_alloc) {
+                e = "batch slot restore: slot " + std::to_string(b) + "'s held image has " +
+                    std::to_string(slot_held.kv.empty() ? 0 : slot_held.kv[0].size()) + " K/V layers, the read " +
+                    "session " + std::to_string((*rc.rsp)->qsa_alloc);
+                return false;
+            }
+        }
+        if (!src0) {
             // (1a) the slot's card under its lock, kept short: `bs[b]` cannot move while `upto` reads its ids, the
             // drafter - shared by every card 1 slot - is saved here, and the producer waits replace the device
             // sync that used to stop card 1's round streams too: the verifier's last window and commit (a batch
@@ -571,10 +603,10 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         double rest_ms = 0.0;
         {
             // (2) rsp, unlocked: the command thread's own session, and the host images of (1) (and of a held slot)
-            // are read here and nobody else's.  A round of card 1 in the gap above can only grow an active slot past
-            // `upto` - the K/V before it and these images never change.  The copies issue on this thread's own
-            // stream and sync only it: a device sync here would wait for the reading card's round streams too, with
-            // or without a lock.
+            // are read here and nobody else's.  A round of the slot's card in the gap above can only grow an active
+            // slot past `upto` - the K/V before it and these images never change.  The copies issue on this
+            // thread's own stream and sync only it: a device sync here would wait for the reading card's round
+            // streams too, with or without a lock.
             const basalt::core::OnDevice on0(rc.dev);
             if (!rsp_settled(rc, e)) return false;   // the one wait for everything that wrote rsp before the restores
             const cudaStream_t cs = basalt::core::thread_copy_stream();

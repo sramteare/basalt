@@ -45,14 +45,17 @@ enum class SlotCopy {
 
 /// The read session -> a slot (`to_slot` true) or a slot -> the read session (false).
 /// read 0, slot 0: card 0's own branch.  read 0, slot on another card: staged (as today).  Read and slot on the
-/// SAME card other than 0: staged, on that one card.  Everything else is refused: a read on a card other than 0
-/// never fills or takes from a slot of a third card, never fills a card 0 slot (the read runs on the slot's card),
-/// and taking a card 0 slot into a read on another card is a later step.
+/// SAME card other than 0: staged, on that one card.  Taking a card 0 slot INTO a read on another card
+/// (`to_slot` false): staged, the slot's side saved under card 0's hold.  Everything else is refused: a read on a
+/// card other than 0 never fills or takes from a slot of a third card, and never fills a card 0 slot (the read
+/// runs on the slot's card).
 inline SlotCopy slot_copy_plan(int read_card, int slot_card, bool to_slot) {
-    (void) to_slot;   // the two directions refuse the same pairs today; the argument stays for the later step
     if (read_card < 0 || slot_card < 0) return SlotCopy::refuse;
     if (read_card == 0) return slot_card == 0 ? SlotCopy::card0_direct : SlotCopy::staged;
-    return slot_card == read_card ? SlotCopy::staged : SlotCopy::refuse;
+    if (slot_card == read_card) return SlotCopy::staged;
+    // a card 0 slot into a read on another card (a conversation that moved off card 0): staged, the slot's side
+    // saved under card 0's hold.  The other way round stays refused: a read runs on its slot's card
+    return !to_slot && slot_card == 0 ? SlotCopy::staged : SlotCopy::refuse;
 }
 
 /// The books of the read cards: `current` holds the book of card `loaded`; every other card's book waits on
