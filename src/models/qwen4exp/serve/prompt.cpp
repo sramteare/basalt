@@ -80,7 +80,7 @@ bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
-        if (assign) runtime_.host_res[(size_t) i] = slot;
+        if (assign) (*rc_->host_res)[(size_t) i] = slot;
     }
     return true;
 }
@@ -96,7 +96,7 @@ bool QfnRequest::refill_wait(PfPart& p, std::string& e) {
 bool QfnRequest::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
     if (ov_copied) {
-        for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
+        for (const auto& [i, slot] : p.lent) (*rc_->host_res)[(size_t) i] = slot;
         p.lent.clear();
         p.lent_chunk = 0;
         ov_copied = false;
@@ -110,31 +110,31 @@ bool QfnRequest::refill_one(PfPart& p, std::string& e) {
 bool QfnRequest::refill(std::string& e) {
     // card 0's cache and residency: beside its worker the refills and the restored rows must not land while a
     // round reads them.  The hold is re-entrant, so the `res_upload` hold below just nests.
-    const basalt::program::serve::CardHold hold(runtime_, 0, "refill");
+    const basalt::program::serve::CardHold hold(runtime_, rc_->card, "refill");
     int64_t n_lent = 0, n_parts = 0;
-    for (PfPart& p : runtime_.pf_parts)
+    for (PfPart& p : (*rc_->parts))
         if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
     if (n_parts > 1) {
-        for (PfPart& p : runtime_.pf_parts)
+        for (PfPart& p : (*rc_->parts))
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
-        for (PfPart& p : runtime_.pf_parts)
+        for (PfPart& p : (*rc_->parts))
             if (!p.lent.empty() && !refill_wait(p, e)) return false;
     } else {
-        for (PfPart& p : runtime_.pf_parts)
+        for (PfPart& p : (*rc_->parts))
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
     if (n_parts > 0) {
-        const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's residency table: the refilled slots turn resident again
-        runtime_.res_upload();
+        const basalt::program::serve::CardHold hold(runtime_, rc_->card);   // card 0's residency table: the refilled slots turn resident again
+        rc_->upload_res();
     }
-    const bool loan_was_out = runtime_.card0_loan_out.load();
-    runtime_.card0_loan_out = runtime_.any_loan_out();   // F2: what this refill gave back lifts the round prologue's shrink block
+    const bool loan_was_out = rc_->loan_out->load();
+    *rc_->loan_out = QfnRuntime::any_loan_out(*rc_->parts);   // F2: what this refill gave back lifts the round prologue's shrink block
     // K8b: what make_room's headroom bought is logged when the read is over (prompt_end): a part's loan coming back
     // here is not the read's end (read_to refills between the parts), a read that never lent has nothing, and the
     // same line is reached on a read that was cut short - read_to's Flow::quit takes request_prefill.cpp:82 to
     // prompt_end - where it covers the part that was read.
-    if (loan_was_out && !runtime_.card0_loan_out.load())
-        runtime_.workers[0].cv.notify_one();   // 6g: the shrink is open again: a slot waiting on card 0's worker retries now
+    if (loan_was_out && !rc_->loan_out->load())
+        runtime_.workers[(size_t) rc_->card].cv.notify_one();   // 6g: the shrink is open again: a slot waiting on card 0's worker retries now
     ov_copied = false;
     return true;
 }
@@ -151,10 +151,10 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // shares the card (the overlapped read), however short; without a card 0 worker the length rule stands.
     beside_ = runtime_.reads_beside_decoding() && runtime_.stages.empty() &&
               (reads_as_worker0() || tokens > runtime_.kReadAlone || resumed_chunk > 0);
-    if (runtime_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+    if (rc_->parts->empty()) return true;                     // its own buffers: nothing to lend
     // card 0's cache and residency: the loan's layout, its give-back, the slots marked away and the table upload
     // move the cache while a worker's round is lending it experts
-    const basalt::program::serve::CardHold hold(runtime_, 0, "lend");
+    const basalt::program::serve::CardHold hold(runtime_, rc_->card, "lend");
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? runtime_.kRingDecoding : kFullRing);
@@ -182,16 +182,16 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, runtime_.src.resident_lent_slots() -
                                                                          (runtime_.xcache.full_slots() - runtime_.xcache.slots())));
     }
-    if (loan_lim != std::numeric_limits<int64_t>::max() && !runtime_.pf_parts.empty() && runtime_.pf_parts[0].first >= 0) {
+    if (loan_lim != std::numeric_limits<int64_t>::max() && !rc_->parts->empty() && (*rc_->parts)[0].first >= 0) {
         // the loan must hold a chunk worth sharing the card: one under the floor streams a chunk's experts again for
         // fewer tokens than the slots' windows cost, so the part reads alone then, in the full ring, and they wait.
         // Beside card 0's worker the floor cannot take that choice: a plain read beside its rounds is not safe, so
         // the part stays beside, in the largest chunk `loan_lim` takes below.
         beside_ = reads_as_worker0() ||
-                  runtime_.part_slots(runtime_.pf_parts[0], runtime_.kBesideChunkFloor) <= loan_lim;
+                  runtime_.part_slots((*rc_->parts)[0], runtime_.kBesideChunkFloor) <= loan_lim;
         if (beside_) {
             const int64_t lc = std::max<int64_t>(256, engine_local::biggest_chunk(cap, [&](int64_t t) {
-                return runtime_.part_slots(runtime_.pf_parts[0], t) <= loan_lim;
+                return runtime_.part_slots((*rc_->parts)[0], t) <= loan_lim;
             }));
             cap = std::min(cap, lc);
         } else {
@@ -219,7 +219,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         want_full = fixed_chunk;
         head_tok = chunk > 0 ? head : 0;
     }
-    runtime_.sp.set_head_chunk(head_tok);
+    rc_->sp->set_head_chunk(head_tok);
     const int64_t want = want_full;
     if (want <= 0) {
         e = "prefill: cannot lend buffers for an empty request segment";
@@ -227,7 +227,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     }
     bool any = false;
     const int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
-    for (PfPart& p : runtime_.pf_parts) {
+    for (PfPart& p : (*rc_->parts)) {
         if (p.first < 0) continue;
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - runtime_.part_slots(p, want)));
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
@@ -240,7 +240,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // lends them again; the new loan's refill brings their experts back after the prompt
             if (!ov_copied) {
                 serve_loans::LoanSplit split = serve_loans::split_loan(p.lent, first);
-                for (const auto& [i, slot] : split.again) runtime_.host_res[(size_t) i] = slot;
+                for (const auto& [i, slot] : split.again) (*rc_->host_res)[(size_t) i] = slot;
                 again = std::move(split.again);
                 p.lent = std::move(split.back);
             }
@@ -250,7 +250,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!refill_one(p, e)) return false;
         }
         const basalt::core::OnDevice on(p.dev);
-        if (beside_ && &p == &runtime_.pf_parts[0] && p.lent.empty()) {
+        if (beside_ && &p == &(*rc_->parts)[0] && p.lent.empty()) {
             if (runtime_.ba_job) { runtime_.ba_thr.join(); runtime_.ba_job = false; }   // no adaptive copy lands in a slot it moves
             if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
             if (!runtime_.move_routed_below(first, "prompt loan", e, &again)) return false;
@@ -263,17 +263,17 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
             for (int64_t ex = 0; ex < runtime_.g.n_expert; ++ex) {
                 const size_t i = (size_t) (l * runtime_.g.n_expert + ex);
-                if (runtime_.host_res[i] >= first) {
-                    p.lent.emplace_back((int32_t) i, runtime_.host_res[i]);
-                    runtime_.host_res[i] = basalt::core::kNotResident;
+                if ((*rc_->host_res)[i] >= first) {
+                    p.lent.emplace_back((int32_t) i, (*rc_->host_res)[i]);
+                    (*rc_->host_res)[i] = basalt::core::kNotResident;
                     any = true;
                 }
             }
         p.lent_chunk = want;
     }
     if (any) {
-        runtime_.res_upload();
-        runtime_.card0_loan_out = true;   // F2: a loan is out: card 0's round prologue keeps the elastic-KV shrink off (batch.cpp)
+        rc_->upload_res();
+        *rc_->loan_out = true;   // F2: a loan is out: card 0's round prologue keeps the elastic-KV shrink off (batch.cpp)
     }
     return true;
 }

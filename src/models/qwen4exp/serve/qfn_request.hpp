@@ -107,7 +107,6 @@ private:
     float wprob[16]{};
     int wprob_n{};
     bool draft_failed{};
-    using PfPart = QfnRuntime::PfPart;
     basalt::core::SessionState* rview{};
     int64_t kv_need{};
     struct KeepRouted {   // only this admission's fits, while slots decode

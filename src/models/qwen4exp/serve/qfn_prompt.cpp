@@ -142,7 +142,7 @@ Flow QfnRequest::read_to(int64_t to) {
             if (!runtime_.checkpoint_at(to, nullptr, false, src)) return false;
         }
         // the lent slots get their experts back here, beside the windows; the table follows on the main thread
-        for (PfPart& p : runtime_.pf_parts) {
+        for (PfPart& p : (*rc_->parts)) {
             if (p.lent.empty()) continue;
             std::string re;
             const basalt::core::OnDevice on(p.dev);

@@ -200,6 +200,25 @@ struct SlotCard {
     BatchTimes* times = nullptr;                    ///< its card's round counters (card 0: the runtime's `bt`)
 };
 
+// ---- who borrows, and from whose cache.  One entry per prompt path: CUDA0's (layers [0, split_at[0]), which is
+// the whole model without a split) borrowing the tail of CUDA0's cache, then one per stage borrowing the tail
+// of its own cache.  A loan is sized by the exact `Prefill::bytes_needed` for the chunk, is laid out by
+// `Prefill::relayout`, and is refilled before any window reads - so outside the prompt the whole cache is
+// expert cache.  A stage may only lend the rows for its own layers: `host_res` is one table whose slot values
+// are indices into whichever cache owns the layer, so a loan that marked rows by slot number alone would hand
+// CUDA0 a slot belonging to another stage's cache.
+struct PfPart {
+    basalt::core::ExpertCache* cache = nullptr;
+    const basalt::core::SessionState* ses = nullptr;
+    basalt::prefill::Prefill* sp = nullptr;
+    int dev = -1;                  // -1: leave the device alone (CUDA0)
+    int64_t lb = 0, le = 0;        // the layers whose rows this cache holds - the only rows it may lend
+    int32_t first = -1;            // the first slot it may lend, for the chunk that was chosen
+    int32_t first_now = -1;        // where its buffers are laid out now
+    int64_t lent_chunk = 0;
+    std::vector<std::pair<int32_t, int32_t>> lent;
+};
+
 /// The read side of one card: the objects a prompt read uses there. Card 0's entry points at the runtime's own
 /// objects; a gpu-mode pool replica gets one in a later step. References only, no ownership. Fields are added by
 /// the steps that route more of the request path through it.
@@ -213,6 +232,10 @@ struct ReadCard {
     basalt::core::PoolMultiFn* pool_fn = nullptr;   ///< the pool callback a windowed read passes the verifier, and its user
     void** pool_user = nullptr;
     int32_t** d_hist = nullptr;                     ///< its penalty-history device buffer
+    std::vector<PfPart>* parts = nullptr;           ///< who lends for its read, and from whose cache (card 0: the runtime's `pf_parts`)
+    std::atomic<bool>* loan_out = nullptr;          ///< set while a loan of its cache tail is out (card 0: `card0_loan_out`)
+    std::vector<int32_t>* host_res = nullptr;       ///< its residency table (layer * n_expert + expert -> its cache slot)
+    std::function<void()> upload_res;               ///< puts `host_res` on its device(s) (card 0: `res_upload()`)
 };
 
 // A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
@@ -363,28 +386,11 @@ private:
     void* borrow{};
     uint64_t borrow_bytes{};
     int32_t lend_first{};
-    // ---- who borrows, and from whose cache.  One entry per prompt path: CUDA0's (layers [0, split_at[0]), which is
-    // the whole model without a split) borrowing the tail of CUDA0's cache, then one per stage borrowing the tail
-    // of its own cache.  A loan is sized by the exact `Prefill::bytes_needed` for the chunk, is laid out by
-    // `Prefill::relayout`, and is refilled before any window reads - so outside the prompt the whole cache is
-    // expert cache.  A stage may only lend the rows for its own layers: `host_res` is one table whose slot values
-    // are indices into whichever cache owns the layer, so a loan that marked rows by slot number alone would hand
-    // CUDA0 a slot belonging to another stage's cache.
-    struct PfPart {
-        basalt::core::ExpertCache* cache = nullptr;
-        const basalt::core::SessionState* ses = nullptr;
-        basalt::prefill::Prefill* sp = nullptr;
-        int dev = -1;                  // -1: leave the device alone (CUDA0)
-        int64_t lb = 0, le = 0;        // the layers whose rows this cache holds - the only rows it may lend
-        int32_t first = -1;            // the first slot it may lend, for the chunk that was chosen
-        int32_t first_now = -1;        // where its buffers are laid out now
-        int64_t lent_chunk = 0;
-        std::vector<std::pair<int32_t, int32_t>> lent;
-    };
     std::vector<PfPart> pf_parts{};
     /// gpu-mode pool (F2): does any prompt or encoder loan still hold card 0's cache tail?  The command thread's,
     /// read and written under its card 0 holds; card 0's round prologue reads `card0_loan_out` (batch.cpp)
-    bool any_loan_out() const { for (const PfPart& p : pf_parts) if (!p.lent.empty()) return true; return false; }
+    static bool any_loan_out(const std::vector<PfPart>& parts) { for (const PfPart& p : parts) if (!p.lent.empty()) return true; return false; }
+    bool any_loan_out() const { return any_loan_out(pf_parts); }
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;

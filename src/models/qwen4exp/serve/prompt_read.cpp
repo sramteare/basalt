@@ -220,12 +220,12 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             // out": the park's kv_drain (kv.cpp) passes with `lent` empty, may shrink the tail these
             // buffers live in (relend() relays out only for the next loan), and going on would read and
             // write VRAM that is gone or handed back to the cache
-            const bool in_cache = take && !runtime_.pf_parts.empty() && runtime_.pf_parts[0].first_now >= 0;
+            const bool in_cache = take && !rc_->parts->empty() && (*rc_->parts)[0].first_now >= 0;
             // the same order as the overlapped read: the park's kv_drain refuses while a loan is out, so
             // it goes back first - and only when one really is out: refill() recomputes card0_loan_out
             // from the (now empty) lent lists, and running it with nothing lent would clear the flag a
             // moved-but-unmarked part set and open the round prologue's shrink to this tail mid-read
-            if (take && runtime_.any_loan_out() && !refill(ye)) {
+            if (take && QfnRuntime::any_loan_out(*rc_->parts) && !refill(ye)) {
                 e = "BYIELD: refilling the prompt path's loan before parking failed: " + ye;
                 return false;
             }

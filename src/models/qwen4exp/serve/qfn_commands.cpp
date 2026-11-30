@@ -285,6 +285,10 @@ void QfnRuntime::init_read_cards() {
     r0.pool_fn = &win_pool_fn;
     r0.pool_user = &win_pool_user;
     r0.d_hist = &d_hist;
+    r0.parts = &pf_parts;
+    r0.loan_out = &card0_loan_out;
+    r0.host_res = &host_res;
+    r0.upload_res = [this] { res_upload(); };
     read_cards.push_back(r0);
 }
 
