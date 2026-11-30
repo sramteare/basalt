@@ -125,6 +125,8 @@ bool QfnRuntime::rsp_settled(const ReadCard& rc, std::string& e) {
     {
         const basalt::program::serve::CardHold hold(*this, rc.card, "rsp_settled");
         if (!rc.ver->wait_commit(e)) return false;
+        // ver_b is card 0's second chain: pipe_on needs a layer split, and a layer split has no read card but
+        // card 0 (init_read_card refuses one), so rc.card is 0 whenever this runs
         if (pipe_on && !ver_b.wait_commit(e)) return false;
     }
     // The drafter: the prompt's draft-K/V rows (the prompt path syncs its stream, prefill/draft_kv.cpp) and
@@ -184,54 +186,66 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
     // return before it leaves `*keep` empty.
     std::optional<basalt::program::serve::CardHold> local_hold;
     std::optional<basalt::program::serve::CardHold>& last = keep != nullptr ? *keep : local_hold;
-    if (slot_card(b) != 0) {
-        // gpu-mode pool: the slot is another card's: its K/V is fixed and the state copies through host memory.
-        // Save from the request's session on card 0, then restore on the slot's card.
+    const ReadCard& rc = read_cards[(size_t) book_card];   // the request's card: the read session it copies from
+    const SlotCopy plan = slot_copy_plan(rc.card, slot_card(b), true);
+    if (plan == SlotCopy::refuse) {
+        // a refusal returns before the last phase, so `*keep` stays empty, as the comment above requires
+        e = "batch admission: a prompt read on card " + std::to_string(rc.card) + " cannot be copied into slot " +
+            std::to_string(b) + " on card " + std::to_string(slot_card(b));
+        return false;
+    }
+    if (plan == SlotCopy::staged) {
+        // gpu-mode pool: the slot is not card 0's (today: always another card than the read's; later also a read
+        // on the slot's own card): its K/V is fixed and the state copies through host memory.
+        // Save from the request's session on the reading card, then restore on the slot's card.
         SlotCard& c = card_of(b);
         const int j = b - c.first;
         basalt::core::ConversationCheckpoint ck;
         std::vector<basalt::core::ConversationKv> imgs;
         basalt::core::ConversationKv img_draft;
         {
-            // (A) card 0's side, unlocked: rsp is the command thread's and the target slot stays inactive until
-            // BADM, so no round touches either. The copies issue on this thread's own stream and sync only it: a
-            // device sync here would wait for card 0's round streams too, with or without a lock.
-            const basalt::core::OnDevice on0(0);
-            if (!rsp_settled(e)) return false;   // the one wait for everything that wrote rsp
+            // (A) the reading card's side, unlocked: rsp is the command thread's and the target slot stays inactive
+            // until BADM, so no round touches either. The copies issue on this thread's own stream and sync only it:
+            // a device sync here would wait for the reading card's round streams too, with or without a lock.
+            const basalt::core::OnDevice on0(rc.dev);
+            if (!rsp_settled(rc, e)) return false;   // the one wait for everything that wrote rsp
             ck.ids = ids;
             const cudaStream_t cs = basalt::core::thread_copy_stream();
             const basalt::core::ConversationCopyStream cscope(cs);
-            if (!basalt::core::conversation_checkpoint_save(ck, *rsp, g, e)) return false;
-            imgs.resize((size_t) rsp->qsa_alloc);
-            for (int64_t l = 0; l < rsp->qsa_alloc; ++l)
-                if (!basalt::core::conversation_kv_save(imgs[(size_t) l], rsp->qsa_states[rsp->qsa_ord0 + l], g, upto,
+            if (!basalt::core::conversation_checkpoint_save(ck, **rc.rsp, g, e)) return false;
+            imgs.resize((size_t) (*rc.rsp)->qsa_alloc);
+            for (int64_t l = 0; l < (*rc.rsp)->qsa_alloc; ++l)
+                if (!basalt::core::conversation_kv_save(imgs[(size_t) l],
+                                                        (*rc.rsp)->qsa_states[(*rc.rsp)->qsa_ord0 + l], g, upto,
                                                         true, e))
                     return false;
             // the stream's own sync in place of the per-layer device syncs: the host images are whole before
             // anything reads them - phase (C) restores them on card 1
             if (!sync_stream("batch admission: copy stream failed", cs, e)) return false;
         }   // the copy-stream scope is closed before the drafter phase and before any device switch
-        // (A) -> (B) invariant: nothing may advance rsp or card 0's drafter main store between them. The command
-        // thread owns rsp and runs (A) and (B) back to back, and no round (worker 0's included) touches either, so
-        // card 1's drafter store is at the same position as its K/V - otherwise it would be from another position.
-        // (B) card 0's drafter: the draft layer's K/V out of its main store - `mtp` is card 0's, so under card
-        // 0's lock, and on the legacy copy path (no scope open), which is fine while the hold keeps the round off
+        // (A) -> (B) invariant: nothing may advance rsp or the reading card's drafter main store between them. The
+        // command thread owns rsp and runs (A) and (B) back to back, and no round (its worker's included) touches
+        // either, so card 1's drafter store is at the same position as its K/V - otherwise it would be from another
+        // position.
+        // (B) the reading card's drafter: the draft layer's K/V out of its main store - `rc.mtp` is its drafter, so
+        // under its lock, and on the legacy copy path (no scope open), which is fine while the hold keeps the round
+        // off
         if (batch_spec) {
-            const basalt::core::OnDevice on0(0);
-            const basalt::program::serve::CardHold hold(*this, 0, "copy_to_slot_draft");
+            const basalt::core::OnDevice on0(rc.dev);
+            const basalt::program::serve::CardHold hold(*this, rc.card, "copy_to_slot_draft");
             // the (A) -> (B) check: the main store's end is `upto`, the same position phase (A) saved the K/V to.
             // A solo-path admission got it from admit_draft's last cell (for the prompt's last token, the one
             // pairing the first generated token); a first_in_batch admission's read ran to that token itself and
             // its windows' draft rows end there (request_finish.cpp skips admit_draft for it).
             // A different number means the drafter advanced between them, so img_draft would be from another position.
-            const int64_t written = mtp.store_cells(mtp.main_store());
+            const int64_t written = rc.mtp->store_cells(rc.mtp->main_store());
             if (written != upto)
-                basalt::log::warn("basalt serve", "batch admission: card 0's drafter main store holds %lld cells, the "
-                                  "slot copies %lld (slot %d: its draft K/V would be from another position)",
-                                  (long long) written, (long long) upto, b);
-            if (!mtp.use_main(e)) return false;
-            if (!mtp.idle(e)) return false;
-            if (!mtp.save_store(mtp.main_store(), upto, img_draft, e)) return false;
+                basalt::log::warn("basalt serve", "batch admission: CUDA%d's drafter main store holds %lld cells, "
+                                  "the slot copies %lld (slot %d: its draft K/V would be from another position)",
+                                  rc.dev, (long long) written, (long long) upto, b);
+            if (!rc.mtp->use_main(e)) return false;
+            if (!rc.mtp->idle(e)) return false;
+            if (!rc.mtp->save_store(rc.mtp->main_store(), upto, img_draft, e)) return false;
         }
         if (basalt::core::exp_flag("draft_copy_exact", 0) == 1) {   // diagnostic: card 1's draft copy becomes exact:
             // its cells [upto, the page-rounded end) are zeros by the time (C3) restores img_draft into store j,
@@ -467,14 +481,23 @@ bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
 bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) {
     if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
     const bool held = slot_held.b == b;
-    if (slot_card(b) != 0) {
-        // gpu-mode pool: the slot is another card's: save from its session (a held slot's K/V is already a host
-        // image), restore into the request's session on card 0; the checkpoints are host images and restore as is.
+    const ReadCard& rc = read_cards[(size_t) book_card];   // the request's card: the read session it copies into
+    const SlotCopy plan = slot_copy_plan(rc.card, slot_card(b), false);
+    if (plan == SlotCopy::refuse) {
+        // a refusal returns false; the caller reads the whole prompt instead (request_restore.cpp)
+        e = "batch slot restore: slot " + std::to_string(b) + " on card " + std::to_string(slot_card(b)) +
+            " cannot be copied into a prompt read on card " + std::to_string(rc.card);
+        return false;
+    }
+    if (plan == SlotCopy::staged) {
+        // gpu-mode pool: the slot is not card 0's (today: always another card than the read's; later also a read
+        // on the slot's own card): save from its session (a held slot's K/V is already a host image), restore into
+        // the request's session on the reading card; the checkpoints are host images and restore as is.
         // The card-to-card path stays host-staged in this step: card 1 -> host images -> card 0; peer access is
         // enabled on both ordered pairs, and cudaMemcpyPeerAsync is a later, measured change.
         // Three phases in this order, never nested: (1) the slot's card - (1a) under its lock, short, then (1b) its
         // session's saves unlocked while the slot is not active -, (2) rsp unlocked on this thread's copy stream,
-        // (3) card 0's drafter under card 0's lock - card 1 is free to round between them.
+        // (3) the reading card's drafter under its lock - card 1 is free to round between them.
         SlotCard& c = card_of(b);
         const int j = b - c.first;
         basalt::core::ConversationCheckpoint ck;
@@ -542,7 +565,7 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
                     return false;
             if (!sync_stream("batch slot restore: copy stream failed", cs, e)) return false;
             save_unlocked_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_unl0).count();
-        }   // the copy-stream scope and the device close before (2) switches to card 0
+        }   // the copy-stream scope and the device close before (2) switches to the reading card
         const double save_ms = save_locked_ms + save_unlocked_ms;
         const Clock::time_point t_rest0 = Clock::now();
         double rest_ms = 0.0;
@@ -550,21 +573,22 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
             // (2) rsp, unlocked: the command thread's own session, and the host images of (1) (and of a held slot)
             // are read here and nobody else's.  A round of card 1 in the gap above can only grow an active slot past
             // `upto` - the K/V before it and these images never change.  The copies issue on this thread's own
-            // stream and sync only it: a device sync here would wait for card 0's round streams too, with or
-            // without a lock.
-            const basalt::core::OnDevice on0(0);
-            if (!rsp_settled(e)) return false;   // the one wait for everything that wrote rsp before it is overwritten
+            // stream and sync only it: a device sync here would wait for the reading card's round streams too, with
+            // or without a lock.
+            const basalt::core::OnDevice on0(rc.dev);
+            if (!rsp_settled(rc, e)) return false;   // the one wait for everything that wrote rsp before the restores
             const cudaStream_t cs = basalt::core::thread_copy_stream();
             const basalt::core::ConversationCopyStream cscope(cs);
             if (at != nullptr) {
-                if (!basalt::core::conversation_checkpoint_restore(*at, *rsp, g, e)) return false;
+                if (!basalt::core::conversation_checkpoint_restore(*at, **rc.rsp, g, e)) return false;
             } else if (held) {
-                if (!basalt::core::conversation_checkpoint_restore(slot_held.ck[0], *rsp, g, e)) return false;
-            } else if (!basalt::core::conversation_checkpoint_restore(ck, *rsp, g, e)) return false;
-            for (int64_t l = 0; l < rsp->qsa_alloc; ++l) {
+                if (!basalt::core::conversation_checkpoint_restore(slot_held.ck[0], **rc.rsp, g, e)) return false;
+            } else if (!basalt::core::conversation_checkpoint_restore(ck, **rc.rsp, g, e)) return false;
+            for (int64_t l = 0; l < (*rc.rsp)->qsa_alloc; ++l) {
                 // the slot's cells into the request's session (a held slot's from its RAM copy)
                 if (!basalt::core::conversation_kv_restore(held ? slot_held.kv[0][(size_t) l] : imgs[(size_t) l],
-                                                           rsp->qsa_states[rsp->qsa_ord0 + l], g, upto, true, e))
+                                                           (*rc.rsp)->qsa_states[(*rc.rsp)->qsa_ord0 + l], g, upto,
+                                                           true, e))
                     return false;
             }
             // the stream's own sync in place of the device sync: it waits for no card's round, and lands every
@@ -575,21 +599,21 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         rest_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_rest0).count();
         if (held) slot_held = SlotHeld{};
         const Clock::time_point t_draft0 = Clock::now();
-        if (batch_spec) {   // (3) card 0's drafter: the main store takes the slot's draft K/V back, the way a
-                            // conversation restore writes it - `mtp` is card 0's, so under card 0's lock, with no
-                            // scope open: the legacy copy path is right while the hold keeps card 0's round off
-            const basalt::core::OnDevice on0(0);
-            const basalt::program::serve::CardHold hold(*this, 0, "copy_from_slot_draft");
-            if (!mtp.use_main(e)) return false;
-            if (!basalt::core::conversation_kv_restore(img_draft, mtp.kv_state(), g, upto, false, e)) return false;
-            mtp.wrote(0, upto);
+        if (batch_spec) {   // (3) the reading card's drafter: the main store takes the slot's draft K/V back, the
+                            // way a conversation restore writes it - `rc.mtp` is its drafter, so under its lock,
+                            // with no scope open: the legacy copy path is right while the hold keeps its round off
+            const basalt::core::OnDevice on0(rc.dev);
+            const basalt::program::serve::CardHold hold(*this, rc.card, "copy_from_slot_draft");
+            if (!rc.mtp->use_main(e)) return false;
+            if (!basalt::core::conversation_kv_restore(img_draft, rc.mtp->kv_state(), g, upto, false, e)) return false;
+            rc.mtp->wrote(0, upto);
             if (!sync_device("batch slot restore: device sync failed", e)) return false;
         }
         const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_draft0).count();
         basalt::log::info("basalt batch", "slot %d's %lld tokens copied back from CUDA%d in %.1f ms (%.1f A1 locked "
-                          "+ %.1f A2 unlocked save on its card, %.1f restore on CUDA0, %.1f drafter)%s", b,
+                          "+ %.1f A2 unlocked save on its card, %.1f restore on CUDA%d, %.1f drafter)%s", b,
                           (long long) upto, c.dev, save_ms + rest_ms + draft_ms, save_locked_ms, save_unlocked_ms,
-                          rest_ms, draft_ms, held ? ", from its RAM copy" : "");
+                          rest_ms, rc.dev, draft_ms, held ? ", from its RAM copy" : "");
         return true;
     }
     // card 0's own source: the whole branch under card 0's lock - the slot's sessions, its ids and the drafter's

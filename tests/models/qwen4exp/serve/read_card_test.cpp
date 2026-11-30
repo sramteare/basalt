@@ -2,7 +2,8 @@
 // prompt is read on the slot's own card only when the feature is enabled, that card's read side is built and no slot
 // of it decodes; every other combination stays on card 0.  A read beside decoding slots: card 0 keeps its own rule,
 // any other card asks whether one of its slots is active.  And the book shelf swap (load_book): making another card
-// the loaded one puts the loaded card's book on the shelf and takes the wanted card's off it, losslessly.  Host only.
+// the loaded one puts the loaded card's book on the shelf and takes the wanted card's off it, losslessly.  And the
+// slot copy plan (`slot_copy_plan`): card 0 own branch, host-staged pairs, refused pairs, both directions.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
 #include <cstdio>
@@ -14,6 +15,8 @@ using basalt::models::qwen4exp::serve::load_book;
 using basalt::models::qwen4exp::serve::read_beside_for;
 using basalt::models::qwen4exp::serve::read_card_for;
 using basalt::models::qwen4exp::serve::read_loan_first;
+using basalt::models::qwen4exp::serve::SlotCopy;
+using basalt::models::qwen4exp::serve::slot_copy_plan;
 using basalt::models::qwen4exp::serve::tail_experts;
 using basalt::models::qwen4exp::serve::tail_overlap;
 
@@ -185,6 +188,34 @@ int main() {
         std::snprintf(msg, sizeof(msg), "defers_checkpoint(%d, %d, %d) -> %d", asked ? 1 : 0, no_stages ? 1 : 0,
                       has_deferral ? 1 : 0, want ? 1 : 0);
         check(defers_checkpoint(asked, no_stages, has_deferral) == want, msg);
+    }
+    // ---- slot_copy_plan: how a slot copy runs between the read session's card and the slot's card, both
+    // directions: card 0 <-> card 0 is card 0's own branch, card 0 <-> another card and a card with itself are
+    // staged through host images, every other pair is refused
+    {
+        const auto name = [](SlotCopy p) {
+            return p == SlotCopy::card0_direct ? "card0_direct" : p == SlotCopy::staged ? "staged" : "refuse";
+        };
+        const struct { int read_card, slot_card; SlotCopy want; } cases[] = {
+            {0, 0, SlotCopy::card0_direct},
+            {0, 1, SlotCopy::staged},
+            {0, 2, SlotCopy::staged},
+            {1, 1, SlotCopy::staged},    // the same card other than 0: staged on that one card
+            {2, 2, SlotCopy::staged},
+            {1, 0, SlotCopy::refuse},    // a card 1 read never fills a card 0 slot (and the reverse is a later step)
+            {1, 2, SlotCopy::refuse},    // never a third card
+            {2, 1, SlotCopy::refuse},
+            {-1, 0, SlotCopy::refuse},   // no read card
+            {0, -1, SlotCopy::refuse},   // no slot
+            {-1, -1, SlotCopy::refuse},  // both missing: equal, so only the guard's negatives refuse this pair
+        };
+        for (const auto& t : cases)
+            for (const bool to_slot : {true, false}) {
+                char msg[160];
+                std::snprintf(msg, sizeof(msg), "slot_copy_plan(%d, %d, to_slot %d) -> %s", t.read_card, t.slot_card,
+                              to_slot ? 1 : 0, name(t.want));
+                check(slot_copy_plan(t.read_card, t.slot_card, to_slot) == t.want, msg);
+            }
     }
     return failures == 0 ? 0 : 1;
 }

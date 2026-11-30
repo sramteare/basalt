@@ -36,6 +36,25 @@ inline bool read_beside_for(int card, bool card0_rule, bool card_active) {
     return card == 0 ? card0_rule : card_active;
 }
 
+/// How a slot copy runs, from the card the request's prompt is read on and the card the slot is on.
+enum class SlotCopy {
+    card0_direct,   ///< both card 0: card 0's own branch (device to device, elastic K/V)
+    staged,         ///< through host images: the read session's card on one side, the slot's card on the other
+    refuse          ///< a pair no code path serves: the copy fails with an error
+};
+
+/// The read session -> a slot (`to_slot` true) or a slot -> the read session (false).
+/// read 0, slot 0: card 0's own branch.  read 0, slot on another card: staged (as today).  Read and slot on the
+/// SAME card other than 0: staged, on that one card.  Everything else is refused: a read on a card other than 0
+/// never fills or takes from a slot of a third card, never fills a card 0 slot (the read runs on the slot's card),
+/// and taking a card 0 slot into a read on another card is a later step.
+inline SlotCopy slot_copy_plan(int read_card, int slot_card, bool to_slot) {
+    (void) to_slot;   // the two directions refuse the same pairs today; the argument stays for the later step
+    if (read_card < 0 || slot_card < 0) return SlotCopy::refuse;
+    if (read_card == 0) return slot_card == 0 ? SlotCopy::card0_direct : SlotCopy::staged;
+    return slot_card == read_card ? SlotCopy::staged : SlotCopy::refuse;
+}
+
 /// The books of the read cards: `current` holds the book of card `loaded`; every other card's book waits on
 /// `shelf` at its index.  Makes `want` the loaded card: the loaded card's book goes to its shelf place, `want`'s
 /// comes off the shelf into `current` and its place is left empty (a default Book).  Nothing happens when `want`
