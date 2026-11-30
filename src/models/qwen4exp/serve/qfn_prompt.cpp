@@ -151,7 +151,7 @@ Flow QfnRequest::read_to(int64_t to) {
         // that counted one finished before sp.run returned - the mail handshake, prompt_read.cpp)
         if (part_checkpoint(to) || runtime_.ov_ckpts_skipped > 0) {
             const ConvCheckpoint::Source src = part_checkpoint(to) ? source_at(to) : ConvCheckpoint::kPeriodic;
-            if (!runtime_.checkpoint_at(to, nullptr, false, src)) return false;
+            if (!runtime_.checkpoint_at(*rc_, to, nullptr, false, src)) return false;
         }
         // the lent slots get their experts back here, beside the windows; the table follows on the main thread
         bool copied = false;   // a read that lent nothing must not tell a later refill to skip copying the rows back
@@ -213,7 +213,7 @@ Flow QfnRequest::read_to(int64_t to) {
     // the windows are done and no hold spans here: checkpoint_at names only command-thread state a round never
     // touches, so it needs no card lock (as `ov_post`).
     if (part_checkpoint(to) && !runtime_.ov_post_done &&
-        !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.read_beside(*rc_), source_at(to))) {
+        !runtime_.checkpoint_at(*rc_, to, nullptr, !in_slot && !runtime_.read_beside(*rc_), source_at(to))) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;
     }

@@ -303,6 +303,7 @@ void QfnRuntime::init_read_cards() {
     r0.stream = &main_stream;
     r0.mtp_kv = &mtp_kv;
     r0.ov_active = &ov_active;
+    r0.ckd = &ckd;
     read_cards.push_back(r0);
     read_books.assign(workers.size(), SoloBook{});
     book_card = 0;

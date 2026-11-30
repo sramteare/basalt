@@ -253,6 +253,8 @@ struct ReadCard {
                                                              ///< there is no drafter (card 0: `mtp_kv`)
     std::atomic<bool>* ov_active = nullptr;   ///< set while an overlapped read runs on it (card 0: the runtime's
                                               ///< `ov_active`)
+    basalt::core::CheckpointDeferral* ckd = nullptr;   ///< its deferred checkpoint save, null: it saves at once
+                                                       ///< (card 0: the runtime's `ckd`)
 };
 
 // A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
@@ -680,8 +682,12 @@ private:
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
     bool park_current(size_t held, int64_t kept) override;
     bool gpu_sync_ok();
-    bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
+    bool checkpoint_at(const ReadCard& rc, int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
                        ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic);
+    bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
+                       ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic) {
+        return checkpoint_at(read_cards[0], L, parts, defer, source);
+    }
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);

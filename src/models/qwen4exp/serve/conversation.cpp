@@ -59,6 +59,8 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
 // own chain), 0 when another conversation takes the session
 bool QfnRuntime::park_current(size_t held, int64_t kept) {
     ckd_finish();
+    // the running request's card: its bookkeeping is the loaded one
+    const ReadCard& rc = read_cards[(size_t) book_card];
     if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
     // below the token minimum: store nothing, evict nothing
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) {
@@ -84,7 +86,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     // runs on CUDA0) and one per later stage (without it).  The checkpoints are moved apart into their
     // stage parts for the capture and put back together whichever way this ends (no running state copied).
     const size_t n_st = stages.size();
-    const basalt::core::QsaState* draft0 = mtp_kv;
+    const basalt::core::QsaState* draft0 = *rc.mtp_kv;
     auto draft_of = [&](size_t) -> const basalt::core::QsaState* { return nullptr; };
     basalt::core::ConversationCheckpointSplit cs;
     if (n_st > 0) cs = basalt::core::conversation_checkpoints_split(std::move(checks), n_st);
@@ -93,7 +95,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         ~MergeBack() { if (on && !basalt::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
     } merge_back{cs, checks, n_st > 0};
     const basalt::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
-    auto reuse = conversations->take_reuse(rsp);
+    auto reuse = conversations->take_reuse(*rc.rsp);
     std::vector<basalt::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
     stage_reuse.resize(n_st);
     reuse.stages.clear();
@@ -124,14 +126,14 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         stage_estimate += b;
     }
     size_t estimate = 0;
-    if (!basalt::core::conversation_snapshot_bytes(view, *rsp, g, draft0, estimate, err)) {
+    if (!basalt::core::conversation_snapshot_bytes(view, **rc.rsp, g, draft0, estimate, err)) {
         basalt::log::warn("basalt serve", "conversation cache: skip parking (%s)", err.c_str());
         err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
         return true;
     }
     const size_t fresh_estimate = estimate;
     if (!reuse.kv.empty() && !basalt::core::conversation_snapshot_capture_bytes(
-            reuse, view, *rsp, g, draft0, estimate, err)) {
+            reuse, view, **rc.rsp, g, draft0, estimate, err)) {
         reuse = {};
         estimate = fresh_estimate;
         err.clear();
@@ -162,18 +164,18 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         }
         basalt::core::SavedConversation image;
         size_t reused_bytes = 0;
-        // The capture in two phases, never nested (the copy_to_slot pattern): card 0's drafter under card 0's
+        // The capture in two phases, never nested (the copy_to_slot pattern): the card's drafter under the card's
         // lock on the legacy copy path, then rsp unlocked on this thread's own copy stream, which stops no round.
         basalt::core::ConversationKv draft_img;
-        const basalt::core::OnDevice on0(0);   // rsp and card 0's drafter are device 0's
+        const basalt::core::OnDevice on0(rc.dev);   // rsp and the drafter are the card's
         if (draft0 != nullptr) {
-            // (P1) card 0's drafter - its working state, stores and ring - under card 0's lock, no scope open.
-            const basalt::program::serve::CardHold hold(*this, 0, "park_p1");
-            if (!mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
+            // (P1) the card's drafter - its working state, stores and ring - under the card's lock, no scope open.
+            const basalt::program::serve::CardHold hold(*this, rc.card, "park_p1");
+            if (!rc.mtp->snapshot_main(err)) return false;   // a streamed draft ring's own window
             // The sync_device equivalent, one wait short of it: the drafter's stream (the only writer of the
             // state saved below; a no-op when empty) and the legacy stream, neither of which stops a round.
             // The save copies synchronously (the legacy path: cudaMemcpy): its image is whole at the phase's end.
-            if (!mtp.idle(err)) return false;
+            if (!rc.mtp->idle(err)) return false;
             const cudaError_t le = cudaStreamSynchronize(cudaStreamLegacy);
             if (le != cudaSuccess) {
                 err = std::string("park: the legacy stream failed: ") + cudaGetErrorString(le);
@@ -184,7 +186,7 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
             // last cell uncomputed).  The reuse's draft entry travels with it: the whole reuse was validated
             // above, empty or the owned layers plus this one.
             const int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
-            if (reuse.kv.size() == (size_t) std::max<int64_t>(rsp->qsa_alloc, 0) + 1) {
+            if (reuse.kv.size() == (size_t) std::max<int64_t>((*rc.rsp)->qsa_alloc, 0) + 1) {
                 draft_img = std::move(reuse.kv.back());
                 reuse.kv.pop_back();
             }
@@ -194,10 +196,10 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         {
             // (P2) rsp, unlocked: the command thread's own session, and nothing advanced it since P1 (it owns
             // rsp): the draft image is of this conversation at the same position as the K/V saved here.
-            if (!rsp_settled(err)) return false;   // the one wait for everything that wrote rsp
+            if (!rsp_settled(rc, err)) return false;   // the one wait for everything that wrote rsp
             const cudaStream_t cs = basalt::core::thread_copy_stream();
             const basalt::core::ConversationCopyStream cscope(cs);
-            if (!basalt::core::conversation_snapshot_save(image, view, *rsp, g, nullptr, err,
+            if (!basalt::core::conversation_snapshot_save(image, view, **rc.rsp, g, nullptr, err,
                     std::move(reuse), &reused_bytes)) return false;
             if (const cudaError_t ce = cudaStreamSynchronize(cs); ce != cudaSuccess) {   // the image's bytes landed
                 err = std::string("park: the copy stream failed: ") + cudaGetErrorString(ce);
@@ -257,7 +259,8 @@ bool QfnRuntime::gpu_sync_ok() {
 
 // a checkpoint of the state after `cur[0, L)`, taken for `source`; false only when the copy itself failed.  `parts`: the stages'
 // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
-bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source) {
+bool QfnRuntime::checkpoint_at(const ReadCard& rc, int64_t L, std::vector<ConvCheckpoint>* parts, bool defer,
+                               ConvCheckpoint::Source source) {
     ckpt_why.clear();
     ckd_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
@@ -277,12 +280,12 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
     } else {
         if (!gpu_sync_ok()) return false;
         std::string ce;
-        if (defer && stages.empty()) {
-            if (!basalt::core::conversation_checkpoint_save_deferred(ckd, c, *rsp, g, ce)) {
+        if (defer && stages.empty() && rc.ckd != nullptr) {
+            if (!basalt::core::conversation_checkpoint_save_deferred(*rc.ckd, c, **rc.rsp, g, ce)) {
                 basalt::log::error("basalt serve", "checkpoint save: %s", ce.c_str());
                 return false;
             }
-        } else if (!checkpoint_save(c, *rsp, g)) return false;
+        } else if (!checkpoint_save(c, **rc.rsp, g)) return false;
         for (auto& st : stages) {   // a layer split's later stages: their sessions' part
             const basalt::core::OnDevice on(st->dev);
             ConvCheckpoint part;
@@ -645,12 +648,12 @@ void QfnRuntime::install_read_hooks(ReadCard* rc) {
                 for (const ConvCheckpoint& k : parts) complete = complete && !k.state_a.empty();
                 // checkpoint_at reads and writes only command-thread conversation state and `rsp`, which no round
                 // touches, so it needs no card lock (as `ov_post`).
-                saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
+                saved = !complete || checkpoint_at(*rc, done, &parts);   // an incomplete set: no checkpoint here
             } else if (!beside_ckpts && rc->ov_active->load(std::memory_order_relaxed) && read_beside(*rc)) {
                 saved = true;   // skipped, not failed: the schedule below moves on as if it had been saved
                 ++ov_ckpts_skipped;   // the command thread counts them; the read's end logs them (prompt_read.cpp)
             } else {
-                saved = checkpoint_at(done);
+                saved = checkpoint_at(*rc, done);
             }
             if (!saved) { e = "saving a conversation checkpoint failed" + ckpt_why; return false; }
             pp_next_check = done + o.prompt_cache_every;
