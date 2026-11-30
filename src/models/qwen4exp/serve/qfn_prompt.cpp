@@ -13,40 +13,40 @@ bool QfnRequest::prompt_begin() {
     park_failed = false;
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
-    runtime_.mtp.draft_batches = runtime_.mtp.draft_batch_rows = runtime_.mtp.draft_chunks = 0;   // prompt_end reports
+    rc_->mtp->draft_batches = rc_->mtp->draft_batch_rows = rc_->mtp->draft_chunks = 0;   // prompt_end reports
     const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's cache and residency: the swaps in flight land and the pending queue uploads
     runtime_.apply_pending(true);
     return runtime_.xq_drain();
 }
 
 Flow QfnRequest::set_sampling() {
-    if (!runtime_.ver.set_logit_bias(req_bias, runtime_.err)) {
+    if (!rc_->ver->set_logit_bias(req_bias, runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::next;
     }
-    runtime_.ver.set_sampling(req_sp);
+    rc_->ver->set_sampling(req_sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the first window
     if (!req_sp.greedy &&
         basalt::kernels::sampler_list_len(req_sp.top_k, (int) runtime_.n_vocab) > basalt::kernels::kSamplerNarrowMax &&
-        (!runtime_.ver.reserve_wide_sampler(runtime_.err) ||
+        (!rc_->ver->reserve_wide_sampler(runtime_.err) ||
          (runtime_.pipe_on && !runtime_.ver_b.reserve_wide_sampler(runtime_.err)))) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::next;
     }
     // relaxed acceptance: sampled text requests without a logit_bias; never the quality gate
     relax_on = req_relax > 0.0f && !req_sp.greedy && !req_bias_present && ppl == nullptr && gguard == nullptr;
-    runtime_.ver.set_draft_probe(relax_on);
+    rc_->ver->set_draft_probe(relax_on);
     in_call = false;   // inside a tool call (its tags seen last in the prompt or the output): exact
     for (size_t i = ids.size(); i-- > 0;)
         if (ids[i] == runtime_.o.relax_call_open || ids[i] == runtime_.o.relax_call_close) { in_call = ids[i] == runtime_.o.relax_call_open; break; }
     relaxed_kept = 0;
-    runtime_.drive.d.pcie_num = std::max(0, std::min(256, (int) (runtime_.o.pcie_frac * 256.0 + 0.5)));
+    rc_->drive->d.pcie_num = std::max(0, std::min(256, (int) (runtime_.o.pcie_frac * 256.0 + 0.5)));
     // a layer split: CUDA0's share; a later GPU keeps its own (its link)
     for (int st = 0; st < runtime_.split_drive.n; ++st)
         runtime_.split_drive.pcie_num[st] = (st == 0 || runtime_.split_same)
                                        ? runtime_.drive.d.pcie_num : runtime_.pcie_num_of(runtime_.stages[(size_t) st - 1]->pcie_frac);
     hist_n = req_sp.penalty_last_n;
-    runtime_.ver.set_history(hist_n > 0 ? runtime_.d_hist : nullptr, hist_n);
+    rc_->ver->set_history(hist_n > 0 ? *rc_->d_hist : nullptr, hist_n);
     if (runtime_.pipe_on) {   // the second chain draws the same way
         if (!runtime_.ver_b.set_logit_bias(req_bias, runtime_.err)) {
             std::printf("ERR %s\n", runtime_.err.c_str());
@@ -65,7 +65,7 @@ void QfnRequest::limit_parts() {
     // side-thread costs again, and a checkpoint stalls the windows.  One that runs alone stops at its root,
     // and at its turn boundary only past --prompt-cache-root tokens since the root: a short history is
     // cheaper to read again than the extra part costs.  The rest of a read that gave way keeps its parts.
-    if (in_slot && runtime_.reads_beside_decoding() && resumed_chunk <= 0 && n - 1 - read_from <= std::max<int64_t>(runtime_.sp.chunk(), 1)) {
+    if (in_slot && runtime_.reads_beside_decoding() && resumed_chunk <= 0 && n - 1 - read_from <= std::max<int64_t>(rc_->sp->chunk(), 1)) {
         if (n - 1 - read_from > runtime_.kReadAlone) {
             turn_at = -1;
             root_at = -1;
@@ -81,7 +81,7 @@ void QfnRequest::limit_parts() {
         int64_t first_to = 0;
         for (const int64_t to : {root_at, media_at, turn_at, n - 1})
             if (to > read_from) { first_to = to; break; }
-        runtime_.sp.set_ple_warm(ids.data(), read_from, first_to, n - 1);
+        rc_->sp->set_ple_warm(ids.data(), read_from, first_to, n - 1);
     }
 }
 
@@ -126,7 +126,7 @@ Flow QfnRequest::read_to(int64_t to) {
     auto ov_window = [&]() -> bool {
         if (!runtime_.batch_on_here()) return true;
         if (!runtime_.next_batch_window()) { batch_fatal = true; runtime_.err = "a batch window failed"; return false; }
-        if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) return false;
+        if (runtime_.mtp_on && !rc_->mtp->use_main(runtime_.err)) return false;
         return true;
     };
     if (win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
@@ -239,10 +239,10 @@ Flow QfnRequest::prompt_end() {
     if (il_parts > 0)
         basalt::log::info("basalt batch", "the prompt was read in %lld parts, the slots decoding %.0f ms between "
                              "them", (long long) il_parts + 1, il_ms);
-    if (runtime_.mtp_on && runtime_.mtp.draft_chunks > 0)
+    if (runtime_.mtp_on && rc_->mtp->draft_chunks > 0)
         basalt::log::info("basalt batch", "drafter K/V beside the read: %lld batches of up to %lld rows over "
-                             "%lld chunks", (long long) runtime_.mtp.draft_batches,
-                          (long long) runtime_.mtp.draft_batch_rows, (long long) runtime_.mtp.draft_chunks);
+                             "%lld chunks", (long long) rc_->mtp->draft_batches,
+                          (long long) rc_->mtp->draft_batch_rows, (long long) rc_->mtp->draft_chunks);
     return Flow::proceed;
 }
 

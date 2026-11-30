@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/request.hpp"
 #include "qfn_state.hpp"
+#include "read_card.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -93,6 +94,7 @@ public:
 
 private:
     QfnRuntime& runtime_;
+    ReadCard* rc_{};   ///< the card this request's prompt is read on
     bool try_pair{};
     bool do_adapt{};
     bool adapt_ok{true};

@@ -12,6 +12,12 @@ void QfnRequest::select_view() {
     // rviews holds card 0's solo views: a pool card's slot has none (the view is only used on the solo path)
     const int v = slot_b >= 0 && runtime_.slot_card(slot_b) == 0 ? slot_b : 0;
     rview = &(runtime_.rviews[(size_t) v]);
+    // the card this request's prompt is read on (read_card.hpp): with one entry in read_cards the pick is always 0
+    const int slot_cd = runtime_.admit_slot >= 0 ? runtime_.slot_card(runtime_.admit_slot) : -1;
+    const bool enabled = basalt::core::exp_flag("card1_reads", 0) == 1;
+    const bool card_ready = slot_cd >= 0 && slot_cd < (int) runtime_.read_cards.size();
+    const bool active_slot = enabled && card_ready && slot_cd >= 1 && runtime_.card_slot_active(slot_cd);
+    rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot)];
 }
 bool QfnRequest::slot_draft_in(int slot) {
     if (runtime_.batch_spec) {

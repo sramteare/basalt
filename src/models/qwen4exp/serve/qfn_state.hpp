@@ -200,6 +200,21 @@ struct SlotCard {
     BatchTimes* times = nullptr;                    ///< its card's round counters (card 0: the runtime's `bt`)
 };
 
+/// The read side of one card: the objects a prompt read uses there. Card 0's entry points at the runtime's own
+/// objects; a gpu-mode pool replica gets one in a later step. References only, no ownership. Fields are added by
+/// the steps that route more of the request path through it.
+struct ReadCard {
+    int card = 0;                                   ///< its index in gpu (0: the main card); the CardHold index
+    int dev = 0;                                    ///< its CUDA device
+    basalt::prefill::Prefill* sp = nullptr;         ///< its prompt path
+    basalt::core::Verifier* ver = nullptr;          ///< the verifier a windowed read runs on
+    basalt::core::MtpDrafter* mtp = nullptr;        ///< its drafter (the read writes its main store)
+    engine_local::Drive* drive = nullptr;           ///< its expert dispatch
+    basalt::core::PoolMultiFn* pool_fn = nullptr;   ///< the pool callback a windowed read passes the verifier, and its user
+    void** pool_user = nullptr;
+    int32_t** d_hist = nullptr;                     ///< its penalty-history device buffer
+};
+
 // A batch slot as a session of the shared batch driver (docs/design/batching.md): its windows run on the runtime's
 // verifier over the slot's own state (Verifier::run_slot_segs), a window's kept rows are committed at once (decode_kept),
 // and its drafts come from the drafter's store of the slot, by the drafter's own length rule.
@@ -283,7 +298,8 @@ public:
     // read beside decoding slots, or a prompt/encoder loan of card 0's cache tail
     bool card_lent(int card) const override { return card == 0 && (ov_active.load() || card0_loan_out.load()); }
     int slot_card(int b) const override { return slot_card_of.empty() ? 0 : slot_card_of[(size_t) b]; }
-    // card 0's worker is never `on` in this step, so these answer for card 1 exactly as the card 1-only members did
+    // gpu-mode pool: these answer for whichever card has a worker on (card 0's too, `--exp pool_worker0` defaults on):
+    // card 0's worker runs only when card 1's does (batch.cpp:470-477)
     bool slot_on_worker(int b) const override { return card_on_worker(slot_card(b)); }
     std::mutex* card_mutex(int card) const override { return card_on_worker(card) ? &workers[(size_t) card].mu : nullptr; }
     void card_waiting(int card, int delta) const override { if (card >= 0 && card < (int) workers.size()) workers[(size_t) card].waiting += delta; }
@@ -528,6 +544,10 @@ private:
     // commit while it runs beside the drafts, and the slots whose next cells wait for a prompt read beside them
     std::vector<std::unique_ptr<QfnSlotSession>> slot_ss{};
     std::vector<SlotCard> cards{};              ///< the cards holding batch slots (today: card 0, the runtime's own objects)
+    std::vector<ReadCard> read_cards{};         ///< the cards a prompt can be read on (today: card 0 only)
+    /// fills read_cards (qfn_commands.cpp), in EVERY mode: each request reads through its entry (rc_), so the
+    /// table is never empty once init_after_input returned; today it holds card 0's entry only
+    void init_read_cards();
     std::vector<int> slot_card_of{};            ///< engine slot -> index in cards
     // gpu-mode pool: one worker per card.  A card whose worker is `on` runs its slots' rounds on its own thread.
     struct CardWorker {

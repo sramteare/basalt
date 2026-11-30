@@ -264,9 +264,28 @@ int QfnRuntime::init_after_input() {
     if (const int code = init_memory()) return code;
     if (const int code = capture_windows()) return code;   // gpu-mode pool: init_pool_cards runs in it, before READY
     if (const int code = init_batch()) return code;
+    init_read_cards();   // the cards a prompt can be read on (read_card.hpp), before any request runs
     card_start(0);   // gpu-mode pool: card 0's round thread, when workers[0].ok
     card_start(1);   // gpu-mode pool: card 1's round thread, when pool_worker_gate passed
     return 0;
+}
+
+// The table of cards a prompt can be read on (read_card.hpp): today only card 0, whose entry points at the
+// runtime's own read objects (as SlotCard's card 0 entry does, batch.cpp:349-368).  `win_pool_fn`, `win_pool_user`
+// and `d_hist` get their VALUES during init, so the entry holds their addresses.
+void QfnRuntime::init_read_cards() {
+    read_cards.clear();
+    ReadCard r0{};
+    r0.card = 0;
+    r0.dev = 0;
+    r0.sp = &sp;
+    r0.ver = &ver;
+    r0.mtp = &mtp;
+    r0.drive = &drive;
+    r0.pool_fn = &win_pool_fn;
+    r0.pool_user = &win_pool_user;
+    r0.d_hist = &d_hist;
+    read_cards.push_back(r0);
 }
 
 void QfnRuntime::at_exit() {
