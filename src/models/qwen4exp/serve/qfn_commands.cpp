@@ -179,7 +179,9 @@ void QfnRuntime::between_requests(const std::string& line) {
     if (ba_job) { ba_thr.join(); ba_job = false; }   // (a request runs the same copy steps itself)
 }
 
-void QfnRuntime::after_input_start() { sp.should_stop = [&] { return halted(); }; }
+void QfnRuntime::after_input_start() {
+    for (ReadCard& rc : read_cards) rc.sp->should_stop = [this] { return halted(); };
+}
 
 void QfnRuntime::print_info() {
     // what the server's Monitor tab shows (the server skips unknown lines until READY)
@@ -254,6 +256,10 @@ Flow QfnRuntime::run_request() {
 }
 
 int QfnRuntime::init_before_input() {
+    // the cards a prompt can be read on (read_card.hpp).  First: init_conversations installs the read hooks on the
+    // entries, and after_input_start (run from init_protocol, BEFORE init_after_input) sets should_stop through
+    // them: with the table filled later no read could be stopped
+    init_read_cards();
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_conversations()) return code;
@@ -264,17 +270,20 @@ int QfnRuntime::init_after_input() {
     if (const int code = init_memory()) return code;
     if (const int code = capture_windows()) return code;   // gpu-mode pool: init_pool_cards runs in it, before READY
     if (const int code = init_batch()) return code;
-    init_read_cards();   // the cards a prompt can be read on (read_card.hpp), before any request runs
     card_start(0);   // gpu-mode pool: card 0's round thread, when workers[0].ok
     card_start(1);   // gpu-mode pool: card 1's round thread, when pool_worker_gate passed
     return 0;
 }
 
 // The table of cards a prompt can be read on (read_card.hpp): today only card 0, whose entry points at the
-// runtime's own read objects (as SlotCard's card 0 entry does, batch.cpp:349-368).  `win_pool_fn`, `win_pool_user`
-// and `d_hist` get their VALUES during init, so the entry holds their addresses.
+// runtime's own read objects (as SlotCard's card 0 entry does, batch.cpp:349-368).
+// It runs first in init_before_input (see there) and only takes ADDRESSES: of members that get their values
+// later in init (`win_pool_fn`, `win_pool_user`, `d_hist`, `pf_parts`, `card0_loan_out`), of `host_res`, which
+// the load filled, and `this` in the uploader.
 void QfnRuntime::init_read_cards() {
     read_cards.clear();
+    // one entry per card at most: the hooks keep pointers to entries, so they must never move
+    read_cards.reserve(workers.size());
     ReadCard r0{};
     r0.card = 0;
     r0.dev = 0;

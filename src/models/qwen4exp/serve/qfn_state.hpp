@@ -552,8 +552,10 @@ private:
     std::vector<SlotCard> cards{};              ///< the cards holding batch slots (today: card 0, the runtime's own objects)
     std::vector<ReadCard> read_cards{};         ///< the cards a prompt can be read on (today: card 0 only)
     /// fills read_cards (qfn_commands.cpp), in EVERY mode: each request reads through its entry (rc_), so the
-    /// table is never empty once init_after_input returned; today it holds card 0's entry only
+    /// table is never empty once init_before_input started; today it holds card 0's entry only
     void init_read_cards();
+    /// installs the prompt path's progress and chunk hooks on rc->sp; they reach the card's objects through rc
+    void install_read_hooks(ReadCard* rc);
     std::vector<int> slot_card_of{};            ///< engine slot -> index in cards
     // gpu-mode pool: one worker per card.  A card whose worker is `on` runs its slots' rounds on its own thread.
     struct CardWorker {

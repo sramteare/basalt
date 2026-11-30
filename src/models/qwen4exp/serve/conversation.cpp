@@ -575,6 +575,90 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     return true;
 }
 
+void QfnRuntime::install_read_hooks(ReadCard* rc) {
+    // live progress inside a chunk: PL <estimated position> <prompt tokens> <ms> <tokens/s>, at most twice a second
+    rc->sp->on_layer = [this, last_ms = 0.0](int64_t layers_done, int64_t n_layers, int64_t T, int64_t p0) mutable {
+        if (pp_total <= 0 || layers_done <= 0 || n_layers <= 0) return;
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+        if (ms - last_ms < 500.0 && ms >= last_ms) return;
+        last_ms = ms;
+        const int64_t at = p0 + T * layers_done / n_layers;
+        basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) at, (long long) pp_total, ms,
+                               ms > 0.0 ? 1000.0 * (double) (at - pp_from) / ms : 0.0);
+    };
+    rc->sp->on_chunk = [this, rc](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+        std::vector<int32_t> nxt((size_t) T);
+        for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+        if (mtp_on) {
+            // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage).
+            // The hook shrinks the hold to a batch: draft_kv syncs and `wrote`-reports a batch before releasing the
+            // card, and a round may run in between; taking the card back is the hook's own, with use_main's pages.
+            std::optional<basalt::program::serve::CardHold> draft_lock;
+            const auto batch_hold = [&](bool enter, std::string& he) -> bool {
+                if (!enter) { draft_lock.reset(); return true; }
+                draft_lock.emplace(*this, rc->card, "chunk_draft");
+                return rc->mtp->use_main(he);
+            };
+            const bool batched = !multi_gpu && rc->sp->draft_kv(*rc->mtp, R_rows, nxt.data(), T, p0, e, batch_hold);
+            if (batched) rc->mtp->draft_chunks++;
+            if (!e.empty()) return false;
+            if (!batched) {   // the drafter's own pass: one hold over all of it, as ever
+                const basalt::program::serve::CardHold draft_hold(*this, rc->card, "chunk_draft");
+                if (!rc->mtp->use_main(e) || !rc->mtp->prefill(R_rows, nxt.data(), T, p0, e)) return false;
+            }
+        } else if (!e.empty()) {
+            return false;
+        }
+        // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
+        const int64_t done = p0 + T;
+        pp_reached = done;
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
+        std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
+                    ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
+        basalt::core::progress_at("reading the prompt (batched), done up to token", done);
+        basalt::core::progress_beat();
+        std::fflush(stdout);
+        if (o.prompt_cache_every > 0 && done >= pp_next_check) {
+            if (done == pp_part_ckpt && !multi_gpu) {
+                pp_next_check = done + o.prompt_cache_every;
+                return true;
+            }
+            // measured: a mid-read checkpoint late in the read makes card 0's next round take 46-57 ms instead of
+            // 11-29, so an overlapped read leaves out this periodic mid-read checkpoint while a card 0 slot is
+            // decoding beside this chunk (--exp beside_checkpoints=1 keeps them; the lock-free per-chunk re-check
+            // of reads_beside_decoding() is the same one the read loops make, and a stale value only costs one
+            // checkpoint either way). What still covers the read: its part's own checkpoint at its end
+            // (qfn_prompt.cpp), or - when that end is not a part boundary and any were skipped - the one
+            // checkpoint ov_post takes at the read's end in their place. Trade: a read that ends early (BYIELD
+            // park, BSTOP, failure) gets no end checkpoint and keeps only what was taken before it stopped
+            static const bool beside_ckpts = basalt::core::exp_flag("beside_checkpoints", 0) == 1;
+            bool saved = false;
+            if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
+                std::vector<ConvCheckpoint> parts;
+                {
+                    basalt::core::LockGuard<basalt::core::Mutex> lk(part_mu);
+                    auto it = part_at.find(done);
+                    if (it != part_at.end()) parts = std::move(it->second);
+                    part_at.erase(part_at.begin(), part_at.upper_bound(done));
+                }
+                bool complete = parts.size() == stages.size() + 1;
+                for (const ConvCheckpoint& k : parts) complete = complete && !k.state_a.empty();
+                // checkpoint_at reads and writes only command-thread conversation state and `rsp`, which no round
+                // touches, so it needs no card lock (as `ov_post`).
+                saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
+            } else if (!beside_ckpts && ov_active.load(std::memory_order_relaxed) && reads_beside_decoding()) {
+                saved = true;   // skipped, not failed: the schedule below moves on as if it had been saved
+                ++ov_ckpts_skipped;   // the command thread counts them; the read's end logs them (prompt_read.cpp)
+            } else {
+                saved = checkpoint_at(done);
+            }
+            if (!saved) { e = "saving a conversation checkpoint failed" + ckpt_why; return false; }
+            pp_next_check = done + o.prompt_cache_every;
+        }
+        return true;
+    };
+}
+
 int QfnRuntime::init_conversations() {
     live_ok = false;
 
@@ -632,87 +716,7 @@ int QfnRuntime::init_conversations() {
 
     part_next = std::vector<int64_t>(stages.size() + 1, INT64_MAX);
 
-    // live progress inside a chunk: PL <estimated position> <prompt tokens> <ms> <tokens/s>, at most twice a second
-    sp.on_layer = [&, last_ms = 0.0](int64_t layers_done, int64_t n_layers, int64_t T, int64_t p0) mutable {
-        if (pp_total <= 0 || layers_done <= 0 || n_layers <= 0) return;
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-        if (ms - last_ms < 500.0 && ms >= last_ms) return;
-        last_ms = ms;
-        const int64_t at = p0 + T * layers_done / n_layers;
-        basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) at, (long long) pp_total, ms,
-                               ms > 0.0 ? 1000.0 * (double) (at - pp_from) / ms : 0.0);
-    };
-    sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-        std::vector<int32_t> nxt((size_t) T);
-        for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-        if (mtp_on) {
-            // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage).
-            // The hook shrinks the hold to a batch: draft_kv syncs and `wrote`-reports a batch before releasing the
-            // card, and a round may run in between; taking the card back is the hook's own, with use_main's pages.
-            std::optional<basalt::program::serve::CardHold> draft_lock;
-            const auto batch_hold = [&](bool enter, std::string& he) -> bool {
-                if (!enter) { draft_lock.reset(); return true; }
-                draft_lock.emplace(*this, 0, "chunk_draft");
-                return mtp.use_main(he);
-            };
-            const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, batch_hold);
-            if (batched) mtp.draft_chunks++;
-            if (!e.empty()) return false;
-            if (!batched) {   // the drafter's own pass: one hold over all of it, as ever
-                const basalt::program::serve::CardHold draft_hold(*this, 0, "chunk_draft");
-                if (!mtp.use_main(e) || !mtp.prefill(R_rows, nxt.data(), T, p0, e)) return false;
-            }
-        } else if (!e.empty()) {
-            return false;
-        }
-        // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
-        const int64_t done = p0 + T;
-        pp_reached = done;
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-        std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
-                    ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
-        basalt::core::progress_at("reading the prompt (batched), done up to token", done);
-        basalt::core::progress_beat();
-        std::fflush(stdout);
-        if (o.prompt_cache_every > 0 && done >= pp_next_check) {
-            if (done == pp_part_ckpt && !multi_gpu) {
-                pp_next_check = done + o.prompt_cache_every;
-                return true;
-            }
-            // measured: a mid-read checkpoint late in the read makes card 0's next round take 46-57 ms instead of
-            // 11-29, so an overlapped read leaves out this periodic mid-read checkpoint while a card 0 slot is
-            // decoding beside this chunk (--exp beside_checkpoints=1 keeps them; the lock-free per-chunk re-check
-            // of reads_beside_decoding() is the same one the read loops make, and a stale value only costs one
-            // checkpoint either way). What still covers the read: its part's own checkpoint at its end
-            // (qfn_prompt.cpp), or - when that end is not a part boundary and any were skipped - the one
-            // checkpoint ov_post takes at the read's end in their place. Trade: a read that ends early (BYIELD
-            // park, BSTOP, failure) gets no end checkpoint and keeps only what was taken before it stopped
-            static const bool beside_ckpts = basalt::core::exp_flag("beside_checkpoints", 0) == 1;
-            bool saved = false;
-            if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
-                std::vector<ConvCheckpoint> parts;
-                {
-                    basalt::core::LockGuard<basalt::core::Mutex> lk(part_mu);
-                    auto it = part_at.find(done);
-                    if (it != part_at.end()) parts = std::move(it->second);
-                    part_at.erase(part_at.begin(), part_at.upper_bound(done));
-                }
-                bool complete = parts.size() == stages.size() + 1;
-                for (const ConvCheckpoint& k : parts) complete = complete && !k.state_a.empty();
-                // checkpoint_at reads and writes only command-thread conversation state and `rsp`, which no round
-                // touches, so it needs no card lock (as `ov_post`).
-                saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
-            } else if (!beside_ckpts && ov_active.load(std::memory_order_relaxed) && reads_beside_decoding()) {
-                saved = true;   // skipped, not failed: the schedule below moves on as if it had been saved
-                ++ov_ckpts_skipped;   // the command thread counts them; the read's end logs them (prompt_read.cpp)
-            } else {
-                saved = checkpoint_at(done);
-            }
-            if (!saved) { e = "saving a conversation checkpoint failed" + ckpt_why; return false; }
-            pp_next_check = done + o.prompt_cache_every;
-        }
-        return true;
-    };
+    install_read_hooks(&read_cards[0]);
     if (multi_gpu) {   // the batched prompt is reported by its last stage (the drafter's rows are there)
         stages.back()->sp.on_chunk = std::move(sp.on_chunk);
         sp.on_chunk = nullptr;
