@@ -44,6 +44,18 @@ inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card
     return 0;
 }
 
+/// Keep a read that `read_card_for` sent to a card other than 0 back on card 0?  True when card 0's read session's
+/// book holds a STRICTLY longer start of the prompt (`card0_book` > 0 and above every other source): the chosen card's
+/// book (`card1_book`), the idle slots (`slots_best`), the RAM conversation cache (`cache_best`) and the disk tier
+/// (`disk_best`).  The book is the one source tied to a card: a slot's session is copied to whichever card reads
+/// (request_restore.cpp's slot source) and the cache and the disk tier are restored into the read session on either
+/// card, so only a longer start in card 0's book is a reason to read there.  A tie stays on the chosen card: nothing
+/// is gained by moving.
+inline bool stays_on_card0(int64_t card0_book, int64_t card1_book, int64_t slots_best, int64_t cache_best,
+                           int64_t disk_best) {
+    return card0_book > 0 && card0_book > std::max({card1_book, slots_best, cache_best, disk_best});
+}
+
 /// Does a slot decode on the card a prompt is read on (so the read shares that card)?  Card 0 keeps its own rule
 /// (`card0_rule`: Runtime::reads_beside_decoding(), which also counts slots this thread runs windows for); any
 /// other card: one of ITS slots is active (`card_active`).  A card 1 read never counts card 0's slots: they

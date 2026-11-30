@@ -5,7 +5,9 @@
 // card 0 keeps its own rule, any other card asks whether one of its slots is active.  And the book shelf swap
 // (load_book): making another card the loaded one puts the loaded card's book on the shelf and takes the wanted
 // card's off it, losslessly.  And the slot copy plan (`slot_copy_plan`): card 0 own branch, host-staged pairs,
-// refused pairs, both directions.  Host only.
+// refused pairs, both directions.  And the stay rule (`stays_on_card0`): a read sent to another card comes back to
+// card 0 only when card 0's read session's book holds a strictly longer start than the chosen card's book, the idle
+// slots, the conversation cache and the disk tier.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
 #include <algorithm>
@@ -22,6 +24,7 @@ using basalt::models::qwen4exp::serve::read_card_for;
 using basalt::models::qwen4exp::serve::read_loan_first;
 using basalt::models::qwen4exp::serve::SlotCopy;
 using basalt::models::qwen4exp::serve::slot_copy_plan;
+using basalt::models::qwen4exp::serve::stays_on_card0;
 using basalt::models::qwen4exp::serve::tail_experts;
 using basalt::models::qwen4exp::serve::tail_overlap;
 
@@ -327,6 +330,31 @@ int main() {
             std::snprintf(msg, sizeof(msg), "lend_cpu_pool(%d, %d, %d) -> %d", t.base_ok ? 1 : 0, t.read_card,
                           t.card0_slot_active ? 1 : 0, t.want ? 1 : 0);
             check(lend_cpu_pool(t.base_ok, t.read_card, t.card0_slot_active) == t.want, msg);
+        }
+    }
+    // ---- stays_on_card0: a read sent to another card comes back only for a STRICTLY longer start in card 0's book
+    // (a tie stays; the idle slots, the conversation cache and the disk tier compete; an empty card 0 book never
+    // keeps anything)
+    {
+        const struct { int64_t c0, c1, slots, cache, disk; bool want; } rows[] = {
+            {0, 0, 0, 0, 0, false},
+            {5000, 0, 0, 0, 0, true},
+            {5000, 5000, 0, 0, 0, false},       // tie with the chosen card's book: it stays
+            {5000, 0, 6000, 0, 0, false},       // a longer idle slot beats the book
+            {5000, 0, 0, 6000, 0, false},       // a longer cache entry beats the book
+            {5000, 0, 0, 0, 6000, false},       // a longer disk entry beats the book
+            {5000, 0, 0, 0, 4999, true},        // longer than the disk entry, by one token
+            {5000, 4000, 4999, 4999, 4999, true},  // longer than every other source, by one token
+            // the card0_book > 0 guard pinned: token counts are never negative in the engine, but without the guard
+            // this row would answer 0 > -1 = true for an EMPTY card 0 book
+            {0, -1, -1, -1, -1, false},
+        };
+        for (const auto& t : rows) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "stays_on_card0(%lld, %lld, %lld, %lld, %lld) -> %d", (long long) t.c0,
+                          (long long) t.c1, (long long) t.slots, (long long) t.cache, (long long) t.disk,
+                          t.want ? 1 : 0);
+            check(stays_on_card0(t.c0, t.c1, t.slots, t.cache, t.disk) == t.want, msg);
         }
     }
     return failures == 0 ? 0 : 1;

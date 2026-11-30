@@ -69,11 +69,86 @@ void QfnRequest::pick_read_card() {
     const bool slot_session = runtime_.slot0_solo() && sb > 0;
     const bool copy_admission = basalt::program::serve::admits_first_in_batch(runtime_.admit_slot, slot_session,
                                         runtime_.replica_pool(), runtime_.layer_split(), runtime_.admit_max_new);
-    bool active_slot = false;   // bs[].active is atomic and only this thread sets it: no hold needed (a hold
-                                // would wait for a card-1 round only to choose card 0)
+    bool active_slot = false;   // bs[].active is atomic and only this thread sets it TRUE (card 0's and card 1's
+                                // workers clear it, batch_round.cpp:315, batch.cpp:95): no hold needed to read it (a
+                                // hold would wait for a card-1 round only to choose card 0)
     if (enabled && card_ready && slot_cd >= 1) active_slot = runtime_.card_slot_active(slot_cd);
-    rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot, copy_admission,
-                                                      geni, runtime_.batch_on_here(), runtime_.split_ready)];
+    const int chosen = read_card_for(slot_cd, enabled, card_ready, active_slot, copy_admission, geni,
+                                     runtime_.batch_on_here(), runtime_.split_ready);
+    rc_ = &runtime_.read_cards[(size_t) chosen];
+    if (chosen != 0) {
+        // A conversation read on card 0 lives in CARD 0's book: if only that book holds this prompt's start, the read
+        // must run there (rule approved in A7b review S2).  The lengths below use the SAME rules restore()'s search
+        // applies right after (request_restore.cpp), over the un-respelled ids: respell_prompt() runs after the pick
+        // (:150) and can shift a book's match, but the search re-runs on the final ids either way, so a shifted pick
+        // costs a reuse, never correctness.  Nothing is computed for a card 0 pick.
+        const auto shelf_best = [&](const auto& bk) {   // one shelved card's book, as request_restore.cpp:151-156 does
+            int64_t best = 0;
+            if (runtime_.o.prompt_cache > 0 && want_cvec == bk.cvec) {   // :151 (the loaded book's cvec_cached)
+                if (bk.live_ok && starts_with(bk.live, bk.live_imgs)) best = (int64_t) bk.live.size();   // :152
+                for (const ConvCheckpoint& c : bk.checks)   // :153-156
+                    if ((int64_t) c.ids.size() > best && starts_with(c.ids, c.imgs)) best = (int64_t) c.ids.size();
+            }
+            return best;
+        };
+        int64_t card0_book = 0;   // the loaded book, card 0's while no other is loaded (qfn_request.hpp:18)
+        if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {   // request_restore.cpp:151
+            if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs))
+                card0_book = (int64_t) runtime_.live.size();   // :152
+            for (const ConvCheckpoint& c : runtime_.checks)   // :153-156
+                if ((int64_t) c.ids.size() > card0_book && starts_with(c.ids, c.imgs))
+                    card0_book = (int64_t) c.ids.size();
+        }
+        // card 1's book on the shelf, read WITHOUT loading it (D1): while book_card is 0 its entry holds it
+        // (read_books, qfn_state.hpp:608; load_book leaves the loaded card's slot empty, read_card.hpp:89-100)
+        const int64_t card1_book = shelf_best(runtime_.read_books[(size_t) chosen]);
+        int64_t slots_best = 0;   // the chosen card's idle slots and their checkpoints, as request_restore.cpp:168-186
+        // does but ONLY idle slots: an active slot's ids grow and its active/cached/checks move as it ends (:169).
+        // Only the CHOSEN card's slots are read, and under that card's CardHold: a slot can be in the middle of
+        // ending while this pick runs - the worker emits BDONE, then clears `active` and writes the plain `cached`
+        // under its card lock (batch_round.cpp:312-317; batch.cpp:92-96 the same order at the KV floor) - and the
+        // server places the next request as soon as it sees BDONE, so the pick can read `cached` while the worker
+        // writes it; commands.cpp:294 holds the same slot's card for the same reason.  restore's loop (:169) holds
+        // every worker card with other_card_holds; one hold is enough here, so any other card's slots (card 0's as
+        // before: chosen is never 0 in this branch) stay out too - they move on their own worker outside this hold.
+        // Leaving sources out can only keep a read on card 0 more often, never lose correctness: restore re-runs the
+        // full search under its own holds, so a missed one costs a reuse.  The hold waits at most the tail of an
+        // ending slot's round: card_slot_active saw no active card-1 slot at the pick and a false there stays false
+        // until this thread admits (state.hpp:687).  restore() also skips `b == own_slot` (:172): here own_slot is
+        // -1 (a card other than 0 is picked only for the copy admission, admission.hpp:20-21, which means not
+        // in_slot and pool mode, where slot0_solo() is false, load/sessions.cpp:448), so restore skips no slot
+        // either and neither does this.
+        if (runtime_.o.prompt_cache > 0 && runtime_.slots_share_cells()) {   // :168
+            const basalt::program::serve::CardHold hold(runtime_, chosen, "pick_read_card");   // the form of :169's
+            for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
+                if (runtime_.slot_card(b) != chosen) continue;   // only the held card's slots: the race above
+                const auto& sl = runtime_.bs[(size_t) b];
+                if (!sl.active && sl.cached && sl.cvec == want_cvec) {   // :172's skip, its idle branch
+                    if ((int64_t) sl.ids.size() > slots_best && starts_with(sl.ids, sl.imgs))
+                        slots_best = (int64_t) sl.ids.size();   // :173-177
+                    for (const ConvCheckpoint& c : sl.checks)   // :179-183
+                        if ((int64_t) c.ids.size() > slots_best && starts_with(c.ids, c.imgs))
+                            slots_best = (int64_t) c.ids.size();
+                }
+            }
+        }
+        // the RAM tier: reachable from either card, so it never keeps the read on card 0; it only competes.  best()
+        // is const and scans without side effects (conversation_cache.hpp:382-396), so a second call is safe (D3)
+        const int64_t cache_best = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec).tokens;   // :195
+        // the disk tier competes too, counted exactly as request_restore.cpp:201-202 counts it: its best() is const
+        // and scans under its own lock without changing anything (conversation_store.cpp:635-640), and restore
+        // calls it unheld there
+        const int64_t disk_best = runtime_.disk.enabled()
+            ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec).tokens
+            : 0;   // :201-202
+        if (stays_on_card0(card0_book, card1_book, slots_best, cache_best, disk_best)) {
+            rc_ = &runtime_.read_cards[0];
+            basalt::log::info("basalt serve", "read on CUDA0, not CUDA%d: card 0's read session holds %lld tokens of "
+                              "this prompt (card %d's %lld, slots %lld, cache %lld, disk %lld)", chosen,
+                              (long long) card0_book, chosen, (long long) card1_book, (long long) slots_best,
+                              (long long) cache_best, (long long) disk_best);
+        }
+    }
     runtime_.load_read_book(rc_->card);   // its card's conversation bookkeeping is the loaded one from here
 }
 
