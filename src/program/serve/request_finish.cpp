@@ -1,6 +1,7 @@
 // src/program/serve/request_finish.cpp - request complete operations.
 #include "admission.hpp"
 #include "prompt_parts.hpp"
+#include "read_done.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
@@ -67,6 +68,8 @@ Flow Request::complete() {
     //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
+    //      [read card]   (the card that owns this request's prompt read: its ReadCard, and the main card for a
+    //                    layer split's read across cards; -1: it read none; -2 is reserved and never emitted)
     ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
     if (!kv_stop.empty()) {
         basalt::log::warn("basalt serve", "request stopped after %lld tokens: %s", (long long) produced_n,
@@ -92,12 +95,12 @@ Flow Request::complete() {
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
+    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %d\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded, (long long) windows);
+                (long long) dc.offloaded, (long long) windows, done_read_card((long long) read_n, read_card()));
     std::fflush(stdout);
     // no swap stays in flight between requests: the last round's copies land once the reply is out
     if (!tiers_settle()) {
@@ -232,9 +235,16 @@ Flow Request::complete() {
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
     else
         std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-    basalt::log::info("basalt serve", "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
+    // the card the read ran on, named only when the request read something: with read_n == 0 the buffer holds the
+    // old "read in <ms> ms" part verbatim, so the line is byte-for-byte what it was before the field existed
+    char read_ms[64];
+    if (read_n > 0)
+        std::snprintf(read_ms, sizeof(read_ms), "read on card %d in %.0f ms", read_card(), prompt_ms);
+    else
+        std::snprintf(read_ms, sizeof(read_ms), "read in %.0f ms", prompt_ms);
+    basalt::log::info("basalt serve", "prompt %lld tokens = %lld reused + %s %s (%.1f tok/s), "
                          "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
-                 (long long) n, (long long) resume, read_txt, prompt_ms,
+                 (long long) n, (long long) resume, read_txt, read_ms,
                  prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                  decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                  (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");

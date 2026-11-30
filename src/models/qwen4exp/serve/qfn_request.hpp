@@ -222,6 +222,7 @@ private:
     Flow decode() override;
     Flow complete_begin() override;
     DoneCounts done_counts() override;
+    int read_card() const override { return rc_ != nullptr ? rc_->card : 0; }
     bool tiers_settle() override;
     bool admit_draft() override;
     void slot_state_back(int slot) override;

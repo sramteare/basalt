@@ -138,6 +138,8 @@ protected:
     // ---- the end of a request
     virtual Flow complete_begin() { return Flow::proceed; }
     virtual DoneCounts done_counts() { return {}; }
+    /// The card this request's prompt is read on (a model with one read path: 0).
+    virtual int read_card() const { return 0; }
     virtual bool tiers_settle() { return true; }
     virtual bool admit_draft() { return true; }
     virtual void slot_state_back(int) {}
