@@ -6,7 +6,13 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-bool QfnRequest::parse_begin() { return !runtime_.mtp_on || runtime_.mtp.use_main(runtime_.err); }
+bool QfnRequest::parse_begin() {
+    if (!runtime_.mtp_on) return true;
+    // card 0's drafter has one working K/V state that card 0's worker rounds switch between the slots' stores
+    // (draft_seq -> use_store, under card 0's lock): switching it back to the main store must hold that lock too
+    const basalt::program::serve::CardHold hold(runtime_, 0, "parse_begin");
+    return runtime_.mtp.use_main(runtime_.err);
+}
 float QfnRequest::default_relax() const { return runtime_.o.relaxed_drafting; }
 
 Flow QfnRequest::prepare_image() {
