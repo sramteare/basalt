@@ -229,7 +229,8 @@ Flow Request::complete() {
             return Flow::error;
         }
     } else {
-        runtime_.solo_idle_busy = runtime_.busy_now();
+        // a card-1 read did not touch card 0's read session, so it must not restart its idle clock
+        if (read_card() == 0) runtime_.solo_idle_busy = runtime_.busy_now();
     }
     if (cancelled)
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);

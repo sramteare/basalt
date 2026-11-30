@@ -83,6 +83,12 @@ Flow Request::restore() {
     // and for a max_new of 1 (its solo window makes the one token and BADM says 0: no copy).
     first_in_batch = admits_first_in_batch(runtime_.admit_slot, in_slot, runtime_.replica_pool(),
                                            runtime_.layer_split(), runtime_.admit_max_new);
+    // pick_read_card (first in restore_begin) computed the same predicate to pick the card: the two must agree
+    if (read_card() != 0 && !first_in_batch) {
+        runtime_.err = "a prompt read on card " + std::to_string(read_card()) + " is not a pool copy admission";
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
     if (runtime_.stats.on) {   // the slot's console figures are this request's from here
         runtime_.stats.start(slot_b);
         runtime_.stats_tick(true);

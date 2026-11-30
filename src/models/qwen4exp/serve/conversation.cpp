@@ -278,7 +278,10 @@ bool QfnRuntime::checkpoint_at(const ReadCard& rc, int64_t L, std::vector<ConvCh
         c.state_e = std::move((*parts)[0].state_e);
         for (size_t i = 1; i < parts->size(); ++i) c.stage_parts.push_back(std::move((*parts)[i]));
     } else {
-        if (!gpu_sync_ok()) return false;
+        {   // the reading card current: this sync waits for its read, not device 0's
+            const basalt::core::OnDevice on(rc.dev);
+            if (!gpu_sync_ok()) return false;
+        }
         std::string ce;
         if (defers_checkpoint(defer, stages.empty(), rc.ckd != nullptr)) {
             if (!basalt::core::conversation_checkpoint_save_deferred(*rc.ckd, c, **rc.rsp, g, ce)) {

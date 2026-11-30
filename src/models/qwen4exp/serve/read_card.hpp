@@ -12,7 +12,10 @@ namespace basalt::models::qwen4exp::serve {
 
 /// Which card reads the prompt of a request admitted to a slot on card `slot_card` (-1: no slot, a plain GEN).
 /// Card 0 unless ALL of: the per-card reads are enabled, the slot is on another card (slot_card >= 1), that card's
-/// read side is built (`card_ready`), and no slot of that card is decoding (`card_has_active_slot` false).
+/// read side is built (`card_ready`), no slot of that card is decoding (`card_has_active_slot` false), the request
+/// is the pool's copy admission (`copy_admission`), it carries no pictures (`has_image` false), no slot decodes on
+/// the command thread (`slots_on_command_thread` false) and its read is not split over peer stages (`split_read`
+/// false).
 /// Why each condition:
 /// - `enabled` is the `card1_reads` experiment flag AND the build having the slot copies a card-1 read needs
 ///   (`QfnRuntime::kCard1ReadsBuilt`): with it off the engine reads every prompt on card 0 exactly as it does today,
@@ -23,8 +26,19 @@ namespace basalt::models::qwen4exp::serve {
 ///   card's read side is built only card 0 has one.
 /// - `card_has_active_slot`: a read on a card whose slot decodes would take that card's experts out of VRAM beside
 ///   the decode, so such a read stays on card 0 for now.
-inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card_has_active_slot) {
-    if (enabled && slot_card >= 1 && card_ready && !card_has_active_slot) return slot_card;
+/// - `copy_admission`: only the pool's copy admission (`admits_first_in_batch`, src/program/serve/admission.hpp)
+///   reads in a read session and copies the prompt into the slot; any other request decodes where its read ran, so
+///   its read is not a copy to move onto another card.
+/// - `has_image`: picture rows reach only card 0's Prefill (qfn_image.cpp:104, runtime_.sp.embd_rows); a request
+///   with images is read on card 0.
+/// - `slots_on_command_thread`: a slot that decodes on the command thread (Runtime::batch_on_here()) would stop for
+///   the whole read on another card.
+/// - `split_read`: a prompt read split over peer stages (`split_ready`) starts on card 0's Prefill as the head
+///   stage; whether pool can have one is not established, so such a read stays on card 0.
+inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card_has_active_slot, bool copy_admission,
+                         bool has_image, bool slots_on_command_thread, bool split_read) {
+    if (enabled && slot_card >= 1 && card_ready && !card_has_active_slot && copy_admission && !has_image &&
+        !slots_on_command_thread && !split_read) return slot_card;
     return 0;
 }
 

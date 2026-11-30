@@ -1,9 +1,11 @@
 // tests/models/qwen4exp/serve/read_card_test.cpp - the pure read-card pick and the beside rule (read_card.hpp): a
-// prompt is read on the slot's own card only when the feature is enabled, that card's read side is built and no slot
-// of it decodes; every other combination stays on card 0.  A read beside decoding slots: card 0 keeps its own rule,
-// any other card asks whether one of its slots is active.  And the book shelf swap (load_book): making another card
-// the loaded one puts the loaded card's book on the shelf and takes the wanted card's off it, losslessly.  And the
-// slot copy plan (`slot_copy_plan`): card 0 own branch, host-staged pairs, refused pairs, both directions.  Host only.
+// prompt is read on the slot's own card only when the feature is enabled, that card's read side is built, no slot
+// of it decodes, and the request is the pool's copy admission without pictures, without slots on the command thread
+// and without a read split over peer stages; every other combination stays on card 0.  A read beside decoding slots:
+// card 0 keeps its own rule, any other card asks whether one of its slots is active.  And the book shelf swap
+// (load_book): making another card the loaded one puts the loaded card's book on the shelf and takes the wanted
+// card's off it, losslessly.  And the slot copy plan (`slot_copy_plan`): card 0 own branch, host-staged pairs,
+// refused pairs, both directions.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
 #include <cstdio>
@@ -39,7 +41,38 @@ int main() {
             std::snprintf(msg, sizeof(msg),
                           "slot_card %d, enabled %d, ready %d, active slot %d -> read on card %d", slot_card,
                           enabled ? 1 : 0, card_ready ? 1 : 0, card_has_active_slot ? 1 : 0, want);
-            check(read_card_for(slot_card, enabled, card_ready, card_has_active_slot) == want, msg);
+            check(read_card_for(slot_card, enabled, card_ready, card_has_active_slot, true, false, false, false) ==
+                      want,
+                  msg);
+        }
+    }
+    // the admission conditions (A7a step 1): with the four card conditions permissive (enabled, ready, slot 1, no
+    // active slot) each one alone keeps the read on card 0, all permissive reads it on the slot's card, and with no
+    // slot at all (slot_card -1) even everything permissive stays on card 0
+    {
+        struct Row {
+            bool copy_admission, has_image, slots_on_command_thread, split_read;
+            int slot_card;
+            int want;
+            const char* why;
+        };
+        const Row rows[] = {
+            {false, false, false, false, 1, 0, "copy_admission false: not the pool's copy admission"},
+            {true, true, false, false, 1, 0, "has_image: picture rows reach only card 0's Prefill"},
+            {true, false, true, false, 1, 0, "slots_on_command_thread: the read would stop the thread's slots"},
+            {true, false, false, true, 1, 0, "split_read: the head stage of a split read is card 0's Prefill"},
+            {true, false, false, false, 1, 1, "all four permissive: the slot's own card reads it"},
+            {true, false, false, false, -1, 0, "no slot (-1), all four permissive: still card 0"},
+        };
+        for (const Row& r : rows) {   // r binds to the array element: no copy, no temporary
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "slot_card %d, copy_admission %d, has_image %d, cmd thread %d, "
+                                            "split %d: %s",
+                          r.slot_card, r.copy_admission ? 1 : 0, r.has_image ? 1 : 0, r.slots_on_command_thread ? 1 : 0,
+                          r.split_read ? 1 : 0, r.why);
+            check(read_card_for(r.slot_card, true, true, false, r.copy_admission, r.has_image,
+                                r.slots_on_command_thread, r.split_read) == r.want,
+                  msg);
         }
     }
     // the beside rule: card 0 answers with its own rule for both values of `card_active`; cards 1 and 2 answer with

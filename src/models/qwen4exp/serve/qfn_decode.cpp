@@ -36,9 +36,11 @@ Flow QfnRequest::decode_begin() {
 
 void QfnRequest::seed_tiers() {
     {   // a request decoded here starts its adaptation from the experts its own prompt routed to
+        // a read on another card counted its rows in that card's Prefill; card 0's tiers are not seeded from it
         std::vector<uint32_t> hist;
         int64_t hist_tokens = 0;
-        const bool seeded = !runtime_.drive.d.usage.empty() && runtime_.sp.route_hist_take(hist, hist_tokens) && (!in_slot || solo_req);
+        const bool seeded = rc_->card == 0 && !runtime_.drive.d.usage.empty() &&
+                            runtime_.sp.route_hist_take(hist, hist_tokens) && (!in_slot || solo_req);
         // a split read counted its stages' layers there
         if (seeded && runtime_.split_hist.size() == hist.size())
             for (size_t i = 0; i < hist.size(); ++i) hist[i] += runtime_.split_hist[i];
@@ -84,15 +86,15 @@ void QfnRequest::decode_stats_begin() {
     dt_draft = 0;
     dec_windows = 0;
     dec_T = 0;
-    decode_hits0 = runtime_.drive.d.cache_hits;
+    decode_hits0 = rc_->drive->d.cache_hits;
     swapped0 = runtime_.xq_swapped;
     noplace0 = runtime_.xq_noplace;
     // the RAM and file tiers of this request (the mmap source; 0 with the arena)
     ram0 = runtime_.src.ram_reads();
     files0 = runtime_.src.file_reads();
     file_bytes0 = runtime_.src.file_read_bytes();
-    decode_look0 = runtime_.drive.d.cache_hits + runtime_.drive.d.cache_admitted + runtime_.drive.d.cache_refused;
-    offload0 = runtime_.drive.d.offload_entries;
+    decode_look0 = rc_->drive->d.cache_hits + rc_->drive->d.cache_admitted + rc_->drive->d.cache_refused;
+    offload0 = rc_->drive->d.offload_entries;
     adapt_age = 2;   // loop tops since the last adaptive round
     applied_early = false;
 

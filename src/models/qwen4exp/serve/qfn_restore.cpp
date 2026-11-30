@@ -3,6 +3,7 @@
 #include "basalt/core/copy_stream.hpp"
 #include "kv_pregrow.hpp"
 #include "qfn_request.hpp"
+#include "../../../program/serve/admission.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -25,6 +26,7 @@ bool QfnRequest::slot_draft_in(int slot) {
 }
 void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(*rc_->rsp); }
 bool QfnRequest::release_room() {
+    if (rc_->card != 0) return true;   // card 1's K/V is fixed: nothing goes back
     const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's elastic K/V: the cells go back to its expert cache
     return runtime_.kv_release(*runtime_.rsp, n + runtime_.kKvGrowCells, runtime_.err);
 }
@@ -60,8 +62,18 @@ void QfnRequest::pick_read_card() {
     const int slot_cd = runtime_.admit_slot >= 0 ? runtime_.slot_card(runtime_.admit_slot) : -1;
     const bool enabled = runtime_.kCard1ReadsBuilt && basalt::core::exp_flag("card1_reads", 0) == 1;
     const bool card_ready = slot_cd >= 0 && slot_cd < (int) runtime_.read_cards.size();
-    const bool active_slot = enabled && card_ready && slot_cd >= 1 && runtime_.card_slot_active(slot_cd);
-    rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot)];
+    // the pool's copy admission: the same predicate restore() computes right after restore_begin returns
+    // (request_restore.cpp:76-85; first_in_batch is not set yet here), from the same inputs.  The card picked from
+    // this predicate and the first_in_batch restore() computes must agree.
+    const int sb = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
+    const bool slot_session = runtime_.slot0_solo() && sb > 0;
+    const bool copy_admission = basalt::program::serve::admits_first_in_batch(runtime_.admit_slot, slot_session,
+                                        runtime_.replica_pool(), runtime_.layer_split(), runtime_.admit_max_new);
+    bool active_slot = false;   // bs[].active is atomic and only this thread sets it: no hold needed (a hold
+                                // would wait for a card-1 round only to choose card 0)
+    if (enabled && card_ready && slot_cd >= 1) active_slot = runtime_.card_slot_active(slot_cd);
+    rc_ = &runtime_.read_cards[(size_t) read_card_for(slot_cd, enabled, card_ready, active_slot, copy_admission,
+                                                      geni, runtime_.batch_on_here(), runtime_.split_ready)];
     runtime_.load_read_book(rc_->card);   // its card's conversation bookkeeping is the loaded one from here
 }
 
@@ -72,7 +84,7 @@ bool QfnRequest::restore_begin() {
     // wait is on its commit event)
     const basalt::program::serve::CardHold hold(runtime_, rc_->card, "restore_begin");
     // counts this request's prompt rows for the usage seed
-    if (!runtime_.drive.d.usage.empty()) rc_->sp->route_hist_reset();
+    if (!rc_->drive->d.usage.empty()) rc_->sp->route_hist_reset();
     // the last request's final commit may still be running on the verifier's stream (set_commit_async):
     // everything below reads, restores or zeroes the session from other streams and the host (the end of the
     // last request waited already; this covers a request that ended on an error path)
@@ -229,6 +241,11 @@ Flow QfnRequest::make_room() {
     runtime_.peer_due_off = runtime_.peer_due_lent_n = 0;
     defer_peer.emplace(runtime_.peer_defer);
     runtime_.peer_defer = !in_slot;
+    if (rc_->card != 0) {   // a fixed-K/V card: its read session's cells exist already; card 0's fit is not this read's
+        kv_ok = true;
+        pre_grown.clear();   // no slot is pre-grown for this read
+        return Flow::proceed;
+    }
     kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true, kv_need + runtime_.kKvWindowCells);
     if (!kv_ok && runtime_.kv_short) {   // the other sessions' spare cells first
         int64_t given = 0;
@@ -299,6 +316,7 @@ Flow QfnRequest::restore_image() {
             // (R1) the reading card's drafter (rc_->mtp): the main store, and the snapshot's draft K/V rows
             // into it.  No copy-stream scope is open: with the hold keeping its card's round off, the legacy copy
             // path is right.
+            const basalt::core::OnDevice on(rc_->dev);   // the legacy sync below is the read card's, not device 0's
             const basalt::program::serve::CardHold hold(runtime_, rc_->card, "restore_r1");
             // the draft layer's K/V goes to the main sequence, which then holds it as written
             if (runtime_.mtp_on && !rc_->mtp->use_main(runtime_.err)) {
@@ -367,6 +385,7 @@ Flow QfnRequest::restore_image() {
             }
         }
         if (!restored) {
+            const basalt::core::OnDevice on(rc_->dev);   // a failed R2's partial copies are on the reading card
             basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed%s "
                          "(%s); reading the prompt from the start",
                          failed_stage >= 0 ? (" on CUDA" + std::to_string(failed_stage)).c_str() : "",
@@ -406,8 +425,11 @@ void QfnRequest::retain_image() {
 }
 
 bool QfnRequest::session_reset() {
-        basalt::core::session_zero(**rc_->rsp, runtime_.g, nullptr, *rc_->cs);
-        cudaStreamSynchronize(*rc_->stream);
+        {   // the reading card current: its memsets and its stream's reset must not issue on another device
+            const basalt::core::OnDevice on(rc_->dev);
+            basalt::core::session_zero(**rc_->rsp, runtime_.g, nullptr, *rc_->cs);
+            cudaStreamSynchronize(*rc_->stream);
+        }   // closed before the stages loop: each stage switches device itself
         for (auto& st : runtime_.stages) {
             const basalt::core::OnDevice on(st->dev);
             basalt::core::session_zero(st->ss, runtime_.g, nullptr, (void*) st->stream);
