@@ -281,6 +281,8 @@ class QfnSlotSession final : public basalt::model::BatchSession {
 public:
     QfnSlotSession(QfnRuntime& rt, int b, int c, int j) : rt_(rt), b_(b), c_(c), j_(j) {}
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
+    bool lone_solo() const override;
+    basalt::model::Result decode_lone(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     int batch_rows() const override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
@@ -322,6 +324,7 @@ private:
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;
     bool own_ = false;
+    bool solo_last_ = false;   // the last window was this slot's solo one (decode_lone): the commit and resample are solo ones
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_;
@@ -661,6 +664,8 @@ private:
     /// round_prologue, like kv_wait_log, under the same lock.
     std::vector<uint64_t> kv_wait_started{};
     bool slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
+    /// the window segments' penalty histories, one row of pen_h per window row (slot_windows' staging, the solo path's too)
+    bool stage_penalties(SlotCard& c, QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, int pen_h, std::string& e);
     bool commit_settle(std::string& e);
     bool commit_settle(SlotCard& c, std::string& e);
     BatchTimes bt{};   // card 0's round counters (a replica's are its PoolCardState's)

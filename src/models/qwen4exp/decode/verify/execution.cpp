@@ -104,14 +104,14 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     // resample_row's non-batch branch redraws the last run_solo window with its CALLER's sampling (see run_solo);
     // every window that gets this far - a plain run(), a pair window, a batch window - clears the marker here, and
     // one that failed in the checks above never launched, so it leaves the marker (the last drawn window) intact.
     last_solo_ = draw_ovr_ != nullptr;
     if (last_solo_) last_solo_draw_ = *draw_ovr_;
-    const ModelGeometry& g = *g_;
-    SessionState& ss = *ss_;
-    if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     refresh_ar();
     if (!no_doorbell(err)) return false;   // --exp sanitize_waits=1: a gap is an error, never the doorbell graph
     if (!capture(T, err) || !capture_commit(err)) return false;

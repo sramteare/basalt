@@ -273,38 +273,12 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
         s.rows_ = r.n_tokens;
         s.pos0_ = r.pos;
         s.own_ = r.drawn_drafts;
+        s.solo_last_ = false;   // a batch window clears its segments' solo marker: the next commit and resample are batch ones
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;
         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
     }
-    // the penalty histories, one row of pen_h per window row: a segment's rows as its window gave them, -1 in front (the
-    // sampler reads only a row's last penalty_last_n); a window without penalties hands the sampler no buffer
-    if (pen_h > 0) {
-        for (int i = 0; i < n; ++i) {
-            const basalt::model::DecodeRequest& r = reqs[i];
-            const int hl = r.history != nullptr ? r.history_len : 0;
-            for (int j = 0; j < r.n_tokens; ++j) {
-                int32_t* row = c.hist_stage->data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
-                std::fill(row, row + (pen_h - hl), -1);
-                if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
-            }
-        }
-        const basalt::core::OnDevice on_h(*c.hist_dev);
-        const size_t bytes = (size_t) R * (size_t) pen_h * sizeof(int32_t);
-        const cudaStream_t hs = basalt::core::thread_copy_stream();
-        cudaError_t up = cudaSuccess;
-        if (hs != nullptr) {
-            // hist_stage is a pageable std::vector: the async copy is staged through the runtime's pinned buffer
-            up = cudaMemcpyAsync(*c.d_hist, c.hist_stage->data(), bytes, cudaMemcpyHostToDevice, hs);
-            if (up == cudaSuccess) up = cudaStreamSynchronize(hs);   // the windows read *c.d_hist on other streams: the host wait lands the bytes
-        } else {
-            up = basalt::core::device_copy(*c.d_hist, c.hist_stage->data(), bytes, cudaMemcpyHostToDevice);
-        }
-        if (up != cudaSuccess) {
-            e = "batch: the penalty histories could not be staged";
-            return false;
-        }
-    }
+    if (pen_h > 0 && !stage_penalties(c, ss, reqs, n, pen_h, e)) return false;
     c.ver->set_batch_history(pen_h > 0 ? *c.d_hist : nullptr, pen_h);
     c.drive->d.layers = 0;
     c.drive->d.experts = 0;
@@ -319,6 +293,41 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
     c.times->bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
     ++c.times->bt_windows;
     c.times->bt_rows += R;
+    return true;
+}
+
+// The penalty histories of the window's segments, one row of pen_h per window row: a segment's rows as its window gave
+// them, -1 in front (the sampler reads only a row's last penalty_last_n); a window without penalties never calls this.
+// Segment i sits at its session's r0_ (set before the call), its history (if any) right-aligned in the row.  One call
+// per card per window; the solo path calls it for its one segment with the same row layout.
+bool QfnRuntime::stage_penalties(SlotCard& c, QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n,
+                                 int pen_h, std::string& e) {
+    for (int i = 0; i < n; ++i) {
+        const basalt::model::DecodeRequest& r = reqs[i];
+        const int hl = r.history != nullptr ? r.history_len : 0;
+        for (int j = 0; j < r.n_tokens; ++j) {
+            int32_t* row = c.hist_stage->data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
+            std::fill(row, row + (pen_h - hl), -1);
+            if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
+        }
+    }
+    int rows = 0;
+    for (int i = 0; i < n; ++i) rows += reqs[i].n_tokens;
+    const basalt::core::OnDevice on_h(*c.hist_dev);
+    const size_t bytes = (size_t) rows * (size_t) pen_h * sizeof(int32_t);
+    const cudaStream_t hs = basalt::core::thread_copy_stream();
+    cudaError_t up = cudaSuccess;
+    if (hs != nullptr) {
+        // hist_stage is a pageable std::vector: the async copy is staged through the runtime's pinned buffer
+        up = cudaMemcpyAsync(*c.d_hist, c.hist_stage->data(), bytes, cudaMemcpyHostToDevice, hs);
+        if (up == cudaSuccess) up = cudaStreamSynchronize(hs);   // the windows read *c.d_hist on other streams: the host wait lands the bytes
+    } else {
+        up = basalt::core::device_copy(*c.d_hist, c.hist_stage->data(), bytes, cudaMemcpyHostToDevice);
+    }
+    if (up != cudaSuccess) {
+        e = "batch: the penalty histories could not be staged";
+        return false;
+    }
     return true;
 }
 

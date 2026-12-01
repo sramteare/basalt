@@ -348,6 +348,20 @@ public:
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+    /// The sampling stored for `slot` by set_slot_sampling (the batch path's row re-draw, run_solo's caller-side
+    /// sampling).  Out-of-range slot: the greedy default (this class's own default, as slot_sp_ starts).
+    const basalt::kernels::SamplerParams& slot_sampling(int slot) const {
+        if (slot < 0 || slot >= (int) slot_sp_.size()) {
+            static const basalt::kernels::SamplerParams kGreedy = [] {
+                basalt::kernels::SamplerParams s;
+                s.greedy = true;
+                s.temperature = 0.0f;
+                return s;
+            }();
+            return kGreedy;
+        }
+        return slot_sp_[(size_t) slot];
+    }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
     /// stage's device; a row of a slot with a penalty window is drawn with its tail.  Null: the window has no penalties.
     void set_batch_history(const int32_t* rows, int len) {
@@ -368,6 +382,14 @@ public:
     /// address (its graphs are keyed by it).  Back to init's session: bind_session(&ss).  No copy of any state; a
     /// session's graphs are captured on its first use, or ahead of it by warm_session.
     bool bind_session(SessionState* s, std::string& err);
+    /// The session the solo windows (run, commit) run on now (init's session until bind_session says otherwise).
+    const SessionState* bound() const { return ss_; }
+    /// Whether the windows run the zero-doorbell graph: every expert of this card resident, doorbell not forced on
+    /// (a solo window on a slot view requires it - serve/slot_session.cpp lone_solo()).
+    bool ar_on() const { return all_resident_ && !ar_off_; }
+    /// Re-reads the host residency table and refreshes ar_on() (run_begin does this before every window; a caller
+    /// that chooses a path on ar_on() BEFORE a run calls it first).
+    void refresh_ar();
     /// Captures every solo window width's graph and the commit for session `s` now.
     bool warm_session(SessionState* s, std::string& err);
 
@@ -567,8 +589,6 @@ private:
     /// doorbell graph (exec_nr_ / the batch key's top bit).  refresh_ar() reads the host table before each window.
     bool ar_off_ = false;
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
-    bool ar_on() const { return all_resident_ && !ar_off_; }
-    void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (zero-doorbell graph)
     bool device_plan_ = false;   // resident-only layers planned on the device
     uint32_t* skip_ = nullptr;   // per group, the ring whose plan the device built (0: the host's)

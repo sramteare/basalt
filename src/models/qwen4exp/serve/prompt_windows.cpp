@@ -41,6 +41,9 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
         }
         {   // card 0 per window: run → commit → prefill in one hold - a round between the holds overwrites final_R_all()
             const basalt::program::serve::CardHold hold(runtime_, rc_->card, "read_win");
+            // the read's run/commit work on the session the verifier is bound to: this must be the read's own (the card's
+            // worker re-binds its home when it releases the lock, pool_cards.cpp) - fail loud instead of corrupting a slot
+            if (rc_->ver->bound() != *rc_->rsp) { e = "read_windows: the card's verifier is bound to a slot view"; return false; }
             const NoHeadSampling no_head_sampling(*rc_->ver);   // switched only while held, restored before releasing
             if (runtime_.mtp_on && !rc_->mtp->use_main(e)) return false;   // a round leaves the last slot's drafter store current
             rc_->drive->d.layers = 0;

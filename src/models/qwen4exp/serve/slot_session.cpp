@@ -2,6 +2,7 @@
 // verifier, its kept rows committed at once, its drafts from the drafter's store of the slot.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "solo_view.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -64,6 +65,72 @@ Result QfnSlotSession::decode_window(const basalt::model::DecodeRequest& r) {
     return {};
 }
 
+// pool_solo (K17d): the solo path serves this slot's lone windows when ALL hold: it is a replica card's slot (card 0
+// stays on the batch path in this step), the card's slot views are captured, this thread is the card's round worker
+// (it holds the card's lock, and run_solo must read none of the command thread's unlocked sampler state), every expert
+// is resident, the batch-spec path is on, and the request asks for no logprobs and has no grammar guard (a logprobs or
+// grammar round reads the last window's head through paths the solo window does not feed).
+bool QfnSlotSession::lone_solo() const {
+    const SlotCard& c = card();
+    if (c_ == 0 || !c.solo_ready || c.views == nullptr) return false;
+    if (!Runtime::on_round_worker) return false;
+    return c.ver->ar_on() && rt_.batch_spec && rt_.bs[(size_t) b_].lp_top < 0 && rt_.bs[(size_t) b_].guard == nullptr;
+}
+
+// The lone slot's window on its card's solo path (run_solo): the one-segment window slot_windows builds, on the
+// card's verifier bound to the slot's view (solo_view.hpp) with the slot's own sampling.  The kept rows commit on
+// the view later (decode_kept's solo branch), which is why the slot's PLE copy comes back from it there.
+Result QfnSlotSession::decode_lone(const basalt::model::DecodeRequest& r) {
+    SlotCard& c = card();
+    std::string err;
+    if (!rt_.commit_settle(c, err)) return {Status::Error, err};   // the last batch window's open commit lands first
+    // lone_solo() read ar_on() before the path was chosen, but only run_begin refreshes it: a card-1 read may have
+    // lent the card's cache tail since.  Re-read now; with ar off the solo run would find it inside run_begin and
+    // capture a doorbell graph for the view mid-round - fall back instead to exactly the window the driver takes
+    // when lone_solo() is false (slot_windows clears solo_last_, so the kept commit that follows is the batch one)
+    c.ver->refresh_ar();
+    if (!c.ver->ar_on()) return decode_window(r);
+    if (r.n_tokens < 1 || r.n_tokens > basalt::kernels::kVerifyMaxT)
+        return {Status::Error, "a batch window of more than " + std::to_string(basalt::kernels::kVerifyMaxT) + " rows"};
+    QfnSlotSession* self = this;
+    r0_ = 0;
+    rows_ = r.n_tokens;
+    pos0_ = r.pos;
+    own_ = r.drawn_drafts;
+    solo_last_ = false;
+    const int pen_h = r.history != nullptr ? r.history_len : 0;
+    if (pen_h > 0 && !rt_.stage_penalties(c, &self, &r, 1, pen_h, err)) return {Status::Error, err};
+    // The view is the card's session carrying the slot's own state, built once at load (K17a): NOT rebuilt from home
+    // each window - on card 1 home is also the prompt-read session, which the command thread writes outside the card's
+    // lock (serve/prompt_read.cpp:293-295).  Its pointers never move; if this check ever fails the slot's state did,
+    // and the view points at a stale one: fail loud, never run a window on it
+    basalt::core::SessionState& view = c.views[(size_t) j_];
+    const basalt::core::SessionState& slot = *c.states[(size_t) j_];
+    if (view.gdn_state != slot.gdn_state || view.qsa_states != slot.qsa_states || view.ple_hist != slot.ple_hist)
+        return {Status::Error, "pool_solo: slot " + std::to_string(j_) + "'s state moved since its view was captured"};
+    view_ple_in(view, slot);   // the PLE window the batch path advanced in the slot (this worker owns it)
+    if (!c.ver->bind_session(&view, err)) return {Status::Error, err};
+    c.drive->d.layers = 0;
+    c.drive->d.experts = 0;
+    c.drive->d.failed = false;
+    const Clock::time_point w0 = Clock::now();
+    if (!c.ver->run_solo(r.n_tokens, r.tokens, r.pos, *c.pool_fn, *c.pool_user, c.win_out, c.ver->slot_sampling(j_),
+                         pen_h > 0 ? *c.d_hist : nullptr, pen_h, err) || c.drive->d.failed) {
+        if (c.drive->d.failed && c.drive->d.fail) err = c.drive->d.fail;
+        return {Status::Error, err};
+    }
+    *c.win_rows = r.n_tokens;
+    *c.win_segs = 1;
+    c.times->bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    ++c.times->bt_windows;
+    c.times->bt_rows += r.n_tokens;
+    solo_last_ = true;
+    if (r.row_tokens != nullptr) std::copy(c.win_out, c.win_out + r.n_tokens, r.row_tokens);
+    if (r.next_token != nullptr) *r.next_token = c.win_out[r.n_tokens - 1];
+    if (r.logits != nullptr && !c.ver->copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    return {};
+}
+
 // The prompt through the slot's own windows, each kept whole: exact and slow, for the batch check (a served prompt is read
 // by the runtime's prompt path and copied into the slot).
 Result QfnSlotSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
@@ -106,7 +173,13 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
     }
     std::string err;
     const Clock::time_point c0 = Clock::now();
-    if (rt.batch_spec) {
+    if (solo_last_) {
+        // the last window was this slot's solo one (n is its single segment): the solo commit lands the kept rows on
+        // the bound view and advances ITS PLE window (verify/commit.cpp), so the slot's copy - what every later batch
+        // window, draft and make_view reads - takes it back; no batch commit is open and none opens (*commit_open stays false)
+        if (!card().ver->commit(kept[0], err, 3)) return {Status::Error, err};
+        view_ple_out(card().views[(size_t) j_], *card().states[(size_t) j_]);
+    } else if (rt.batch_spec) {
         if (!card().ver->commit_slots_begin(nk, err)) return {Status::Error, err};
         *card().commit_open = true;
     } else if (!card().ver->commit_slots(nk, err)) {

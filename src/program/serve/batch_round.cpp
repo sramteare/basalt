@@ -408,7 +408,7 @@ static int active_on_card(const Runtime& rt, int b) {
     const int card = rt.slot_card(b);
     int n = 0;
     for (int x = 0; x < (int) rt.bs.size(); ++x)
-        if (rt.bs[(size_t) x].active && rt.slot_card(x) == card) ++n;
+        if (rt.slot_card(x) == card && rt.bs[(size_t) x].active) ++n;
     return n;
 }
 
