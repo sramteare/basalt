@@ -155,13 +155,13 @@ class PoolWaiterYield(unittest.TestCase):
 
     def watch_picks(self, on_pick):
         """`on_pick(request, size)` runs in the requesting thread just before it looks for a slot to run in."""
-        real = self.engine.pick_slot
+        real = self.engine.pick_placement
 
         def pick(meet, size, session=None):
             on_pick(threading.current_thread().name, size)
             return real(meet, size, session)
 
-        self.engine.pick_slot = pick
+        self.engine.pick_placement = pick
 
     def drop_slots(self, slots):
         """Slots the test occupied are free again, holding nothing and with their epoch untouched."""

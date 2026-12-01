@@ -1143,6 +1143,18 @@ class ParallelService(unittest.TestCase):
         self.assertEqual({"s1": self.slots_of("s1"), "s2": self.slots_of("s2")}, first)   # each kept its own
         self.assertFalse(any(self.engine.slot_busy))
 
+    def test_the_next_new_session_starts_on_the_other_card(self):
+        """The admission's claim of its own fresh placement advances the round robin: the next new session (nothing
+        owned on the first card's GPU was asked for) starts on the other card; a claim that does not advance the
+        cursor would start it on the first card again."""
+        self.start(4, slotcards="0,0,1,1")
+        self.chat_session("first on this engine", {"x-session-id": "s-one"})
+        self.chat_session("second on this engine", {"x-session-id": "s-two"})
+        slots = [int(x.split()[1]) for x in self.log.read_text().splitlines() if x.startswith("BGEN ")]
+        self.assertEqual(slots, sorted(set(slots))[:2], slots)          # one run each, in two different slots
+        self.assertEqual((self.slots_of("s-one"), self.slots_of("s-two")), ({slots[0]}, {slots[1]}))
+        self.assertNotEqual(self.engine.slot_card[slots[0]], self.engine.slot_card[slots[1]], slots)
+
     def test_a_per_request_id_is_not_a_session(self):
         """x-client-request-id names one request, so pinning a slot with it would give every turn a slot of its own."""
         self.start(3)
@@ -1449,7 +1461,9 @@ class RestartRaces(unittest.TestCase):
         e._take_control = fake_take_control
         e._control = fake_control
 
-        # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
+        # force the first placement to wait once (releasing ctl -> holding=False), then place slot 0 on gen 1
+        from serve.engine.placement import Placement
+
         picks = [None, 0, 1]
 
         def fake_pick(meet, size, session=None):
@@ -1457,10 +1471,11 @@ class RestartRaces(unittest.TestCase):
                 val = picks.pop(0)
                 if val is None:
                     threading.Timer(0.02, lambda: (e.slot_cv.acquire(), e.slot_cv.notify_all(), e.slot_cv.release())).start()
-                return val
-            return 1
+                    return None
+                return Placement(val, 0, move=False, fresh=False)     # not fresh: its claim moves no cursor
+            return Placement(1, 0, move=False, fresh=False)
 
-        e.pick_slot = fake_pick
+        e.pick_placement = fake_pick    # the admission pick's seam: pick_placement, and claim_slot gets the placement
         cancel = threading.Event()
         list(e._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, 4, {}, cancel, None, None, None))
         # must NOT have sent BGEN 0 (which belongs to another request on gen 2) and must NOT have cleared slot_busy[0]
