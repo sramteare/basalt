@@ -152,6 +152,10 @@ class ModelSession {
 public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
+    /// True when this session wants its window run on the model's solo path; the driver only asks when the slot is alone on its card.
+    virtual bool lone_solo() const { return false; }
+    /// The driver calls this instead of decode_window when this slot is the only active slot on its card and lone_solo() is true.
+    virtual Result decode_lone(const DecodeRequest& r) { return decode_window(r); }
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }

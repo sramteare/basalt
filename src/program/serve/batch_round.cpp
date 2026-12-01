@@ -402,6 +402,16 @@ void Runtime::gap_wait_end(int b) {
     sl.wait_lent = false;
 }
 
+// The active slots on b's card, not just this round's `act`: a second active slot held out of the round (a KV wait) keeps
+// the card on the batch path, so a lone window's mode does not flap between rounds.
+static int active_on_card(const Runtime& rt, int b) {
+    const int card = rt.slot_card(b);
+    int n = 0;
+    for (int x = 0; x < (int) rt.bs.size(); ++x)
+        if (rt.bs[(size_t) x].active && rt.slot_card(x) == card) ++n;
+    return n;
+}
+
 // One card's slots' round: `act` (all on that card) share the card's rows, and every group runs as one batch on its sessions.
 bool Runtime::batch_round_part(const std::vector<int>& act) {
     for (const int b : act) gap_wait_end(b);   // the slot runs again: its KV wait (if any) ends and counts into its gap
@@ -502,8 +512,12 @@ bool Runtime::batch_round_part(const std::vector<int>& act) {
         double win_ms = 0;
         const Clock::time_point rt_t0 = rt_on ? Clock::now() : Clock::time_point{};   // rtrace: the group's decode
         if (group.size() == 1) {
+            // gpu-mode pool: the card's one active slot on a model that offers the solo path runs its window on that path.
+            const bool lone = ss[0]->lone_solo() && n_act == 1 && active_on_card(*this, act[0]) == 1;
             const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-            if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
+            const basalt::model::Result r =
+                lone ? ss[0]->decode_lone(wins[group[0]].d) : ss[0]->decode_window(wins[group[0]].d);
+            if (!r.ok()) return failed(r.message);
         } else {
             std::vector<basalt::model::DecodeRequest> rq;
             for (const size_t i : group) rq.push_back(wins[i].d);

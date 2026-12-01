@@ -172,6 +172,7 @@ struct PoolCardState {
     int hist_dev{};
     std::optional<basalt::spec::DraftPolicy> policy;   ///< its slots' draft policy (the runtime's `bpolicy` is card 0's)
     BatchTimes times{};                                ///< its rounds' counters
+    std::vector<basalt::core::SessionState> views;     ///< pool_solo: its local slots' solo card views (solo_view.hpp), sized once at load and never resized so the SlotCard pointers into it stay valid
 };
 
 /// The slot side of one card (docs/design/batching.md, one call at a time per card): the verifier its slots' windows run
@@ -190,6 +191,9 @@ struct SlotCard {
     basalt::core::PoolMultiFn* pool_fn = nullptr;   ///< the pool callback its windows pass the verifier, and its user
     void** pool_user = nullptr;
     std::vector<basalt::core::SessionState*> states;   ///< local slot j's session
+    basalt::core::SessionState* home = nullptr;        ///< the session its verifier re-binds after a window (card 0: the runtime's `ss`; a replica: its `st.ss`)
+    basalt::core::SessionState* views = nullptr;       ///< pool_solo: local slot j's solo card view in `PoolCardState::views` (null: none captured)
+    bool solo_ready = false;                           ///< pool_solo: this card's solo windows are captured and its `views` are usable
     int32_t* win_out = nullptr;                     ///< kVerifyMaxT picks of its last window
     int* win_rows = nullptr;
     int* win_segs = nullptr;

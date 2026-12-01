@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
+#include "solo_view.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -79,6 +80,32 @@ int QfnRuntime::init_pool_cards() {
         if (cudaMalloc((void**) &ps.d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
             basalt::log::error("basalt serve", "pool, CUDA%d: the penalty-history allocation failed", r.st.dev);
             return 1;
+        }
+        // pool_solo: the solo windows of this card's slot views, so a lone request in one of its slots runs the solo
+        // path in place.  Each view is the card's own session carrying that slot's state (solo_view.hpp), and
+        // warm_session binds the view, captures its commit and window graphs, and binds the verifier back to home.
+        // Sized once here and never resized, so the pointers init_batch hands the SlotCard stay valid.  A capture
+        // failure stops the start as card 0's solo capture does (serve/verify.cpp:206-211): a view captured before
+        // the failed one keeps its graph set in the verifier keyed by the vector's address, and a failed re-bind
+        // would leave the verifier bound INTO the vector, so neither the views nor the card may go on half-built.
+        if (basalt::core::exp_flag("pool_solo", 0) >= 1) {
+            const auto tw = Clock::now();
+            size_t free0 = 0, total0 = 0;
+            basalt::core::gpu_mem_info(&free0, &total0);
+            ps.views.resize((size_t) n);
+            for (int j = 0; j < n; ++j) {
+                make_card_view(r.st.ss, *r.slot_ss[(size_t) j], ps.views[(size_t) j]);
+                if (!r.st.ver.warm_session(&ps.views[(size_t) j], err)) {
+                    basalt::log::error("basalt serve", "pool, CUDA%d: capturing slot %d's solo windows failed: %s",
+                                       r.st.dev, c * o.batch + j, err.c_str());
+                    return 1;
+                }
+            }
+            size_t free1 = 0;
+            basalt::core::gpu_mem_info(&free1, &total0);
+            basalt::log::info("basalt serve", "pool: CUDA%d: solo windows of %d slot views captured (%.1f MiB, %.0f ms)",
+                              r.st.dev, n, (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0,
+                              std::chrono::duration<double, std::milli>(Clock::now() - tw).count());
         }
         if (const int code = init_read_card(ci)) return code;
         size_t free_b = 0, total_b = 0;

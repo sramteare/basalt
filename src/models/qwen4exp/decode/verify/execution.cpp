@@ -1,6 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/decode/head_keep.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -82,6 +83,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     return true;
 }
 
+// The same window with the caller's sampling (see run_solo): every stage carries the override while run() launches
+// and serves, and run_begin/run_end read it instead of the sampling members.  Cleared on every path, also a failed
+// one; nobody else runs a window on these stages meanwhile (the card lock).
+bool Verifier::run_solo(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                        const basalt::kernels::SamplerParams& sp, const int32_t* hist_d, int hist_len,
+                        std::string& err) {
+    const SoloDraw draw{sp, hist_d, hist_len};
+    for (Verifier* v = this; v != nullptr; v = v->next_) v->draw_ovr_ = &draw;
+    const bool ok = run(T, tokens, pos0, std::move(pool), user, out, err);
+    for (Verifier* v = this; v != nullptr; v = v->next_) v->draw_ovr_ = nullptr;
+    return ok;
+}
+
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
@@ -90,6 +104,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    // resample_row's non-batch branch redraws the last run_solo window with its CALLER's sampling (see run_solo);
+    // every window that gets this far - a plain run(), a pair window, a batch window - clears the marker here, and
+    // one that failed in the checks above never launched, so it leaves the marker (the last drawn window) intact.
+    last_solo_ = draw_ovr_ != nullptr;
+    if (last_solo_) last_solo_draw_ = *draw_ovr_;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
@@ -137,10 +156,18 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         cudaStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
-    *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
-    head_from_ = 0;
+    if (draw_ovr_ != nullptr)   // the caller's sampling: head sampling on from row 0, head_from_ is the command
+        *(volatile int32_t*) h_head_from_ = 0;   // thread's member: this window neither reads nor clears it (run_solo)
+    else {
+        *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
+        head_from_ = 0;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    set_head_keep(head_keep());
+    if (draw_ovr_ != nullptr) {   // the override window applies no logit bias, so its keep decision strips it first
+        SamplerParams ksp = draw_ovr_->sp;
+        ksp.logit_bias = nullptr;
+        set_head_keep(head_keep_for(ksp, draw_ovr_->hist_d != nullptr, true, (int) n_vocab_));
+    } else set_head_keep(head_keep());
     if (!hs_launch(T, err)) return false;
     // sanitize_waits: a serializing compute-sanitizer does not return from the launch while the graph runs, so the
     // hand-off goes up BEFORE it and the layer-1 wait finds the flag already raised.  Rewriting h_ple_/h_flag_ here
@@ -160,24 +187,31 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
-    // a sampled or penalized request's head sampling queued behind the window now, not after a sync
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    const bool biased = sampling_.logit_bias != nullptr;
-    const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
+    // a sampled or penalized request's head sampling queued behind the window now, not after a sync.  An override
+    // window (run_solo) decides all of this from draw_ovr_: head sampling on, no logit bias, no draft probe, the
+    // history from the override - and reads none of sampling_/hist_d_/hist_len_/draft_probe_/head_sampling_.
+    const SamplerParams& esp = draw_ovr_ != nullptr ? draw_ovr_->sp : sampling_;
+    const bool head_on = draw_ovr_ != nullptr || head_sampling_;
+    const int32_t* const ehist = draw_ovr_ != nullptr ? draw_ovr_->hist_d : hist_d_;
+    const int ehist_len = draw_ovr_ != nullptr ? draw_ovr_->hist_len : hist_len_;
+    const bool sampled = !esp.greedy && esp.temperature > 0.0f;
+    const bool biased = draw_ovr_ == nullptr && esp.logit_bias != nullptr;
+    const bool early_sample = le_ >= g.n_layers && head_on && (sampled || ehist != nullptr || biased);
     // the draft probe: row t asks for the probability of the window's token t + 1
-    const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
+    const bool probe = draw_ovr_ == nullptr && draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
     // the sampled rows' kept lists; the wide path keeps none
-    top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
-                 sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
+    top_valid_ = head_on && sampled && le_ >= g.n_layers &&
+                 sampler_list_len(esp.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (early_sample) {
-        SamplerParams sp = sampling_;
+        SamplerParams sp = esp;
+        if (draw_ovr_ != nullptr) sp.logit_bias = nullptr;   // the override window has no logit bias (run_solo)
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
             return false;
-        sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
+        sample_tokens_probe(head_logits_, T, (int) n_vocab_, ehist, ehist_len, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
     (void) cudaStreamQuery(cs_);
@@ -407,13 +441,18 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         ++windows;
         return true;
     }
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || biased) && !early_sample) {
-        SamplerParams sp = sampling_;
+    // the override still holds here (run_solo clears it after run() returned): same source as in run_begin
+    const SamplerParams& esp = draw_ovr_ != nullptr ? draw_ovr_->sp : sampling_;
+    const int32_t* const ehist = draw_ovr_ != nullptr ? draw_ovr_->hist_d : hist_d_;
+    const int ehist_len = draw_ovr_ != nullptr ? draw_ovr_->hist_len : hist_len_;
+    if ((draw_ovr_ != nullptr || head_sampling_) && (sampled || ehist != nullptr || biased) && !early_sample) {
+        SamplerParams sp = esp;
+        if (draw_ovr_ != nullptr) sp.logit_bias = nullptr;   // the override window has no logit bias (run_solo)
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
             return false;
-        sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
+        sample_tokens_probe(head_logits_, T, (int) n_vocab_, ehist, ehist_len, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
