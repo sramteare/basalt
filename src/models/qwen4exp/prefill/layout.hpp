@@ -83,7 +83,7 @@ uint64_t hc_set_bytes(size_t T);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s);
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused);
-bool fused_layout(size_t T, bool src);
+bool fused_layout(size_t T, bool src, int depth);
 bool fp4_pack();
 size_t fp4_x_bytes(size_t rows, int64_t ne);
 size_t fp4_h_bytes(size_t rows);

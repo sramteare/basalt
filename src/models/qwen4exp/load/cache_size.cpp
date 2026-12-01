@@ -4,6 +4,9 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+// the ring depth prompt-buffer sizings price at: the full ring of an idle card
+constexpr int kFullRing = basalt::prefill::Prefill::kRingFullDepth;
+
 int cache_size(Context& context) {
     auto& o = *context.o;
     auto& multi_gpu = *context.multi_gpu;
@@ -168,7 +171,7 @@ int cache_size(Context& context) {
         // room.  A card the default reserve leaves that much is sized as before.
         constexpr int kSmallReserveMib = 300;
         const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
-            ? ((int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
+            ? ((int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, 256, kFullRing) + blob - 1) / blob + 128 : 1;
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
             // the largest reserve (in MiB) that still leaves min_slots
             const int64_t fit_mib = ((int64_t) free_b - mtp_bind - late_b - min_slots * blob) / (1 << 20) - prefill_mib;

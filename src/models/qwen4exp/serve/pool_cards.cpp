@@ -15,6 +15,9 @@ using basalt::program::serve::card_round;
 using basalt::program::serve::kCardCategory0;
 using basalt::program::serve::name_card_sites;
 
+// the ring depth this file's prompt-buffer sizings price: the full ring of a card that is not decoding
+constexpr int kFullRing = basalt::prefill::Prefill::kRingFullDepth;
+
 int QfnRuntime::init_pool_cards() {
     if (!pool_mode || o.batch <= 0) return 0;
     for (size_t ci = 0; ci < replicas.size(); ++ci) {
@@ -117,7 +120,7 @@ int QfnRuntime::init_read_card(size_t ci) {
     // (c) the plan, from card 1's OWN cache and its own field order (compare prompt.cpp:506): its cache holds every
     // layer, so lb 0 .. g.n_layers; first/first_now stay -1 until a loan is planned
     PfPart p{&r.st.cache, &r.st.ss, &r.st.sp, r.st.dev, 0, g.n_layers, -1, -1, 0, {}};
-    const int64_t need = part_slots(p, o.prefill_chunk);
+    const int64_t need = part_slots(p, o.prefill_chunk, kFullRing);
     const int32_t first = read_loan_first(r.st.cache.slots(), need);
     if (first < 0) {
         char b[160];
@@ -215,16 +218,17 @@ int QfnRuntime::init_read_card(size_t ci) {
         if ((int64_t) ch > o.prefill_chunk) continue;
         char cb[80];
         std::snprintf(cb, sizeof cb, "%s%d: %.2f/%.2f", bys.empty() ? "" : ", ", ch,
-                      (double) basalt::prefill::Prefill::bytes_needed(g, ss, ch) / 1073741824.0,
-                      (double) basalt::prefill::Prefill::bytes_needed(g, r.st.ss, ch) / 1073741824.0);
+                      (double) basalt::prefill::Prefill::bytes_needed(g, ss, ch, kFullRing) / 1073741824.0,
+                      (double) basalt::prefill::Prefill::bytes_needed(g, r.st.ss, ch, kFullRing) / 1073741824.0);
         bys += cb;
     }
     if (o.prefill_chunk != 1024 && o.prefill_chunk != 4096 && o.prefill_chunk != 8192 &&
         o.prefill_chunk != 16384 && o.prefill_chunk != 32768) {
         char cb[96];
         std::snprintf(cb, sizeof cb, "%s%lld: %.2f/%.2f", bys.empty() ? "" : ", ", (long long) o.prefill_chunk,
-                      (double) basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk) / 1073741824.0,
-                      (double) basalt::prefill::Prefill::bytes_needed(g, r.st.ss, o.prefill_chunk) / 1073741824.0);
+                      (double) basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, kFullRing) / 1073741824.0,
+                      (double) basalt::prefill::Prefill::bytes_needed(g, r.st.ss, o.prefill_chunk,
+                                                                      kFullRing) / 1073741824.0);
         bys += cb;
     }
     basalt::log::info("basalt serve", "pool: prompt buffers by chunk, CUDA0 / CUDA%d GiB: %s", r.st.dev, bys.c_str());

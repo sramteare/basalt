@@ -152,7 +152,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     for (PromptStage* st : run) {
         const basalt::core::OnDevice on(st->dev);
         st->sp.set_stage(st->l0, st == &last ? -1 : st->l1, nullptr);
-        if (!st->sp.relayout(chunk, st->buf, st->buf_bytes, e)) {
+        if (!st->sp.relayout(chunk, st->buf, st->buf_bytes, e, basalt::prefill::Prefill::kRingFullDepth)) {
             give_back_all();
             return false;
         }

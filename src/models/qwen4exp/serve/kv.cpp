@@ -12,7 +12,7 @@ namespace basalt::models::qwen4exp::serve {
 // the 128 slots a loan leaves), so the next prompt can always be read
 int64_t QfnRuntime::cache_floor_slots() {
     if (pf_parts.empty() || pf_parts[0].first < 0) return 0;
-    const int64_t k = part_slots(pf_parts[0], 256);
+    const int64_t k = part_slots(pf_parts[0], 256, basalt::prefill::Prefill::kRingFullDepth);
     int64_t f = k + 128;
     if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
     return std::min<int64_t>(f, xcache.full_slots());

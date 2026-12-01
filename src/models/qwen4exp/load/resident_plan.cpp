@@ -4,6 +4,9 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+// the ring depth prompt-buffer sizings price at: the full ring of an idle card
+constexpr int kFullRing = basalt::prefill::Prefill::kRingFullDepth;
+
 int resident_plan(Context& context) {
     auto& o = *context.o;
     auto& err = *context.err;
@@ -151,7 +154,8 @@ int resident_plan(Context& context) {
     uint64_t stage_lent_bytes = 0;
     for (const auto& stp : stages) {
         const int64_t first = lend_from >= 0
-            ? stp->cache.slots() - serve_loans::cache_slots_for(stp->cache, basalt::prefill::Prefill::bytes_needed(g, stp->ss, lend_chunk))
+            ? stp->cache.slots() - serve_loans::cache_slots_for(
+                  stp->cache, basalt::prefill::Prefill::bytes_needed(g, stp->ss, lend_chunk, kFullRing))
             : stp->cache.slots();
         for (const auto& pr : stp->profile) {
             const int32_t slot = stp->cache.slot_of(pr.first, pr.second);
