@@ -56,7 +56,7 @@ from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
-from serve.engine.placement import Candidate, CardLoad, place
+from serve.engine.placement import Candidate, CardLoad, Placement, place
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY, PromptText, room_error
 from serve.util import vram
@@ -1536,12 +1536,13 @@ class ProcessEngine:
                     alone = (not any(self.slot_busy) and self.waiting == 0 and not self._pool_mode() and
                              (any_slot or not self.info.get("slot0_solo")))
                     if alone and left > 1 and any_slot:
-                        solo_slot = self.pick_slot(meets(), size(), session)   # the slot holding the longest start, else a free one
-                        if solo_slot is None:
+                        solo_placed = self.pick_placement(meets(), size(), session)   # longest start, else a free one
+                        if solo_placed is None:
                             alone = False
                         else:
+                            solo_slot = solo_placed.slot
                             self.slot_busy[solo_slot] = True
-                            self.claim_slot(solo_slot, session)
+                            self.claim_slot(solo_slot, session, solo_placed)
                             reserved, reserved_gen = solo_slot, self.gen
                 if alone and left > 1:
                     if solo_slot is not None:
@@ -1569,10 +1570,11 @@ class ProcessEngine:
                                     self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
-                                        reserved = self.pick_slot(meets(), size(), session)
-                                        if reserved is not None:
+                                        reserved_placed = self.pick_placement(meets(), size(), session)
+                                        if reserved_placed is not None:
+                                            reserved = reserved_placed.slot
                                             self.slot_busy[reserved] = True
-                                            self.claim_slot(reserved, session)
+                                            self.claim_slot(reserved, session, reserved_placed)
                                             reserved_gen = self.gen
                                 if reserved is not None:    # (a solo run in a slot parks its read in that slot)
                                     self._send(f"BYIELD {reserved}")
@@ -1620,10 +1622,11 @@ class ProcessEngine:
                                         refresh = True
                                         break
                                     cur_meets = meets()
-                                    slot = self.pick_slot(cur_meets, size(), session)
+                                    placed = self.pick_placement(cur_meets, size(), session)
+                                    slot = None if placed is None else placed.slot
                                     if slot is not None and self.admission.may_go(ticket, self._resumes(slot, cur_meets, size())):
                                         self.slot_busy[slot] = True
-                                        self.claim_slot(slot, session)
+                                        self.claim_slot(slot, session, placed)
                                         slot_gen = self.gen
                                         self.admission.leave(ticket)
                                         ticket = None
@@ -1912,15 +1915,15 @@ class ProcessEngine:
         with self.slot_cv:
             return self.waiting + len(self.admission)
 
-    def pick_slot(self, meet: list[int], size: int, session: str | None = None) -> int | None:
+    def pick_placement(self, meet: list[int], size: int, session: str | None = None) -> Placement | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
-        conversation covers, as the engine matched them): the slot `place` chooses under the `OWNERSHIP` mode (the
-        default today is "load_first", `serve.engine.placement`): a conversation held in a slot stays on that slot
-        while its GPU is free and MOVES to a free GPU when its GPU is busy, any owner's slot there may be taken;
-        a fresh prompt goes to the GPU with the fewest busy slots, ties round robin.  None when none is free.  Not
-        read-only: it recomputes `self.card_load.busy` from the currently busy slots (creating `card_load` when a
-        hand-built engine has none) and records the chosen `Placement` on `self._placed`, which `claim_slot` reads
-        (a fresh pick advances the round-robin cursor there) and clears."""
+        conversation covers, as the engine matched them): the placement `place` chooses under the `OWNERSHIP` mode
+        (the default today is "load_first", `serve.engine.placement`): a conversation held in a slot stays on that
+        slot while its GPU is free and MOVES to a free GPU when its GPU is busy, any owner's slot there may be
+        taken; a fresh prompt goes to the GPU with the fewest busy slots, ties round robin.  None when none is
+        free.  Not read-only: it recomputes `self.card_load.busy` from the currently busy slots (creating
+        `card_load` when a hand-built engine has none).  It stores nothing on the engine: the caller passes the
+        returned `Placement` to `claim_slot`, which advances the round-robin cursor for a fresh one."""
         cards = getattr(self, "slot_card", None) or [0] * len(self.slot_order)   # one card when the engine says none
         # an engine built by hand (a test's `__new__`) may carry neither the GPUs nor the load: derive them on the
         # spot, the card standing in for the GPU as `card_gpus` does without a visible list
@@ -1941,18 +1944,22 @@ class ProcessEngine:
                                    occupied=self.slot_held[b] > 0, used=self.slot_used[b],
                                    owner="mine" if session is not None and owner == session
                                    else "none" if owner is None else "other"))
-        self._placed = place(cands, load)
-        return None if self._placed is None else self._placed.slot
+        return place(cands, load)
 
-    def claim_slot(self, slot: int, session: str | None) -> None:
+    def pick_slot(self, meet: list[int], size: int, session: str | None = None) -> int | None:
+        """The slot number `pick_placement` chose, or None: the API the tests call; the production sites keep and
+        pass the placement itself to `claim_slot`."""
+        placed = self.pick_placement(meet, size, session)
+        return None if placed is None else placed.slot
+
+    def claim_slot(self, slot: int, session: str | None, placed: Placement | None = None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
-        keeps every slot it took: its agents' conversations may run in several at once.  The claim right after a
-        pick it accepted: a fresh pick advances the round-robin cursor to its GPU; any claim clears the pick."""
-        placed = getattr(self, "_placed", None)
-        if placed is not None:
-            if placed.fresh and placed.slot == slot:
-                self.card_load.cursor = placed.gpu
-            self._placed = None
+        keeps every slot it took: its agents' conversations may run in several at once.  `placed`: the placement of
+        the pick that chose this slot, passed by the claiming caller - only the fresh placement OF THIS SLOT
+        advances the round-robin cursor to its GPU; a claim given no placement, another slot's placement or a moved
+        conversation's leaves the cursor where it was."""
+        if placed is not None and placed.fresh and placed.slot == slot:
+            self.card_load.cursor = placed.gpu
         self.slot_thread[slot] = threading.get_ident()
         if session is None:
             return

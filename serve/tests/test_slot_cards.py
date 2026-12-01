@@ -136,8 +136,9 @@ class Cards(unittest.TestCase):
         e.slot_used = [1.0, 2.0, 0.0, 0.0]
         prompt = list(range(10))
         meet = [4, 0, 0, 0]                             # slot 0 covers 4 of 10 tokens: a prefix, not the whole prompt
-        self.assertEqual(e.pick_slot(meet, len(prompt), "A"), 2)   # card 0 busy, card 1 free: the conversation moves
-        self.assertTrue(e._placed.move)
+        placed = e.pick_placement(meet, len(prompt), "A")          # card 0 busy, card 1 free: the conversation moves
+        self.assertEqual(placed.slot, 2)
+        self.assertTrue(placed.move)
 
     def test_a_busy_card_sends_the_next_request_to_the_other_card(self):
         e = pick_engine(4, [0, 0, 1, 1])
@@ -145,10 +146,10 @@ class Cards(unittest.TestCase):
         e.slot_owner = {2: "X", 3: "Y"}                 # card 1's two slots are owned by other sessions
         e.slot_held = [0, 0, 3, 2]                      # and both hold a conversation
         e.slot_used = [0.0, 0.0, 5.0, 1.0]
-        slot = e.pick_slot([0, 0, 0, 0], 8, "new")      # a fresh prompt from a new session
-        self.assertEqual(slot, 3)                       # card 0 busy: it goes to card 1, the least recently used
-        self.assertEqual(e.slot_card[slot], 1)
-        self.assertTrue(e._placed.fresh)
+        placed = e.pick_placement([0, 0, 0, 0], 8, "new")     # a fresh prompt from a new session
+        self.assertEqual(placed.slot, 3)                  # card 0 busy: it goes to card 1, the least recently used
+        self.assertEqual(e.slot_card[placed.slot], 1)
+        self.assertTrue(placed.fresh)
 
     def test_a_returning_session_stays_on_its_own_card_while_it_is_free(self):
         e = pick_engine(4, [0, 0, 1, 1])
@@ -158,16 +159,47 @@ class Cards(unittest.TestCase):
         e.slot_used = [1.0, 2.0, 0.0, 0.0]
         prompt = list(range(10))
         meet = [4, 0, 0, 0]
-        self.assertEqual(e.pick_slot(meet, len(prompt), "A"), 0)
-        self.assertFalse(e._placed.move)
+        placed = e.pick_placement(meet, len(prompt), "A")
+        self.assertEqual(placed.slot, 0)
+        self.assertFalse(placed.move)
 
     def test_the_round_robin_advances_at_the_claim_not_at_the_pick(self):
         e = pick_engine(4, [0, 0, 1, 1])
-        first = e.pick_slot([0, 0, 0, 0], 8, "s0")
-        self.assertEqual(first, 0)
-        self.assertEqual(e.pick_slot([0, 0, 0, 0], 8, "s0"), first)    # nothing claimed: the same slot
-        e.claim_slot(first, "s0")                                       # the claim gives card 0 to the round robin...
+        first = e.pick_placement([0, 0, 0, 0], 8, "s0")
+        self.assertEqual(first.slot, 0)
+        self.assertEqual(e.pick_slot([0, 0, 0, 0], 8, "s0"), first.slot)   # nothing claimed: the same slot...
+        self.assertIsNone(e.card_load.cursor)                           # ... and no claim, so no cursor either
+        e.claim_slot(first.slot, "s0", first)         # a claim with its own fresh placement gives card 0 over...
+        self.assertEqual(e.card_load.cursor, 0)       # ... the cursor now sits on card 0's GPU...
         self.assertEqual(e.pick_slot([0, 0, 0, 0], 8, "s1"), 2)        # ... so this fresh prompt goes to card 1
+
+    def test_a_pick_never_claimed_does_not_move_the_cursor(self):
+        e = pick_engine(4, [0, 0, 1, 1])
+        first = e.pick_placement([0, 0, 0, 0], 8, "s0")     # a pick no one claims: its placement goes unused
+        e.claim_slot(first.slot, "s0")                      # the same slot claimed with no placement
+        self.assertIsNone(e.card_load.cursor)               # the round robin does not move...
+        nxt = e.pick_slot([0, 0, 0, 0], 8, "s1")
+        self.assertEqual(e.slot_card[nxt], 0)               # ... and the next fresh prompt still starts on card 0
+
+    def test_a_placement_of_another_slot_does_not_move_the_cursor(self):
+        e = pick_engine(4, [0, 0, 1, 1])
+        first = e.pick_placement([0, 0, 0, 0], 8, "s0")     # a fresh placement naming slot 0, card 0's GPU
+        self.assertTrue(first.fresh)
+        e.claim_slot(2, "s0", first)                        # slot 2 claimed with slot 0's placement
+        self.assertIsNone(e.card_load.cursor)               # another slot's placement moves nothing
+
+    def test_a_claim_of_a_moved_conversation_does_not_move_the_cursor(self):
+        e = pick_engine(4, [0, 0, 1, 1])
+        e.slot_busy = [False, True, False, False]       # slot 1 (card 0) busy, card 1 empty
+        e.slot_owner = {0: "A"}
+        e.slot_held = [4, 0, 0, 0]                      # slot 0 holds a prefix of A's next turn
+        e.slot_used = [1.0, 2.0, 0.0, 0.0]
+        meet = [4, 0, 0, 0]
+        moved = e.pick_placement(meet, 10, "A")         # rule A moved the conversation to card 1, rule B placed nothing
+        self.assertTrue(moved.move)
+        self.assertFalse(moved.fresh)
+        e.claim_slot(moved.slot, "A", moved)            # its own placement, claimed by its own caller
+        self.assertIsNone(e.card_load.cursor)           # a fresh prompt still starts on the round robin's GPU
 
     def test_fresh_prompts_follow_the_gpu_number_not_the_card_order(self):
         e = pick_engine(4, [0, 0, 1, 1])
