@@ -157,8 +157,19 @@ class QfnRuntime;
 struct BatchTimes {
     double bt_run{}, bt_commit{}, bt_draft{};
     int64_t bt_windows{}, bt_rows{}, bt_tokens{}, bt_slotwin{}, bt_dr_off{}, bt_dr_acc{};
-    void reset() { bt_run = bt_commit = bt_draft = 0; bt_windows = bt_rows = bt_tokens = bt_slotwin = bt_dr_off = bt_dr_acc = 0; }
+    double bt_solo_run{};                          // ms of bt_run spent in solo windows
+    int64_t bt_solo{}, bt_solo_fb{}, bt_to_batch{};   // solo windows; decode_lone fell back (ar off); solo->batch switches
+    void reset() { bt_run = bt_commit = bt_draft = 0; bt_windows = bt_rows = bt_tokens = bt_slotwin = bt_dr_off = bt_dr_acc = 0; bt_solo_run = 0; bt_solo = bt_solo_fb = bt_to_batch = 0; }
 };
+
+/// The two per-window run averages of the pool solo summary: `solo_ms` is bt_solo_run / bt_solo, `batch_ms` the same
+/// over the batch windows, (bt_run - bt_solo_run) / (bt_windows - bt_solo); each is 0 when its window count is 0.
+/// Pure: host-only arithmetic on the counters, no device, no logging (the CPU test runs it directly).
+inline void solo_batch_ms(const BatchTimes& t, double& solo_ms, double& batch_ms) {
+    solo_ms = t.bt_solo > 0 ? t.bt_solo_run / (double) t.bt_solo : 0.0;
+    const int64_t batch_n = t.bt_windows - t.bt_solo;
+    batch_ms = batch_n > 0 ? (t.bt_run - t.bt_solo_run) / (double) batch_n : 0.0;
+}
 
 /// gpu-mode pool: a replica card's last-window state and penalty history (card 0's are the runtime's own members)
 struct PoolCardState {
@@ -791,6 +802,9 @@ private:
     /// gpu-mode pool: a replica card's idle summary: the `pool: CUDA%d: ...` line from its round counters
     /// (next_batch_window's round end, and a worker card's own thread when that card goes idle)
     static void print_pool_replica_summary(int dev, const BatchTimes& t);
+    /// pool_solo (K17f): the idle solo summary of a card WITH solo views: the `pool solo: CUDA%d: ...` line from its
+    /// round counters (card_loop's idle branch, after the replica summary and before the counters are reset)
+    static void print_pool_solo_summary(int dev, const BatchTimes& t);
     /// gpu-mode pool: starts card ci's round thread when workers[ci].ok (pool_cards.cpp)
     void card_start(int ci);
     /// gpu-mode pool: asks card ci's round thread to quit and joins it (pool_cards.cpp)

@@ -325,6 +325,17 @@ void QfnRuntime::print_pool_replica_summary(int dev, const BatchTimes& t) {
                       (long long) t.bt_dr_acc, (long long) t.bt_dr_off);
 }
 
+// pool_solo (K17f): the idle solo summary of a card WITH solo views (card_loop prints it only for those): how many of
+// the windows that idle stretch ran on the verifier's solo path, and the per-window run ms split solo / batch
+void QfnRuntime::print_pool_solo_summary(int dev, const BatchTimes& t) {
+    double solo_ms = 0, batch_ms = 0;
+    solo_batch_ms(t, solo_ms, batch_ms);
+    basalt::log::info("basalt batch", "pool solo: CUDA%d: %lld of %lld windows solo, run %.2f ms/window solo, %.2f "
+                         "batch; %lld fell back (ar off), %lld solo->batch switches",
+                      dev, (long long) t.bt_solo, (long long) t.bt_windows, solo_ms, batch_ms,
+                      (long long) t.bt_solo_fb, (long long) t.bt_to_batch);
+}
+
 void QfnRuntime::card_start(int ci) {
     CardWorker& w = workers[(size_t) ci];
     if (!w.ok) return;
@@ -457,6 +468,7 @@ void QfnRuntime::card_loop(int ci) {
                 if (t.bt_windows > 0) {   // card 0's own round-end summary is the line next_batch_window would print
                     if (ci == 0) print_card0_round_summary();
                     else print_pool_replica_summary(c.dev, t);
+                    if (c.views != nullptr) print_pool_solo_summary(c.dev, t);   // pool_solo: only cards with solo views
                     const std::string hr = card_hold_report(ci);
                     if (!hr.empty()) basalt::log::info("basalt batch", "%s", hr.c_str());
                     t.reset();

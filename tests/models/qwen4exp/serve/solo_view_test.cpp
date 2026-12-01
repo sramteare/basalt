@@ -4,14 +4,19 @@
 // own ple_prev address), and repoints the view's ple.token/ple.prev at the view's own fields; the template and the
 // slot come out untouched.  view_ple_in / view_ple_out move ple_prev[2] and ple_token in each direction only, and
 // the round-trip slot -> view -> slot -> view is the identity on those three.  Host-only SessionStates with fake
-// pointers; nothing is ever dereferenced.
+// pointers; nothing is ever dereferenced.  K17f adds the pool solo summary's two averages (solo_batch_ms,
+// qfn_state.hpp next to BatchTimes): the per-window run ms over the solo windows and over the batch ones, each 0
+// when its window count is 0.
 #include "models/qwen4exp/serve/solo_view.hpp"
+#include "models/qwen4exp/serve/qfn_state.hpp"
 
 #include <cstdint>
 #include <cstdio>
 
 using basalt::core::SessionState;
+using basalt::models::qwen4exp::serve::BatchTimes;
 using basalt::models::qwen4exp::serve::make_card_view;
+using basalt::models::qwen4exp::serve::solo_batch_ms;
 using basalt::models::qwen4exp::serve::view_ple_in;
 using basalt::models::qwen4exp::serve::view_ple_out;
 
@@ -106,6 +111,26 @@ int main() {
     view_ple_in(u, s3);
     check(u.ple_prev[0] == 100 && u.ple_prev[1] == 200 && u.ple_token == 300 && u.k == tmpl.k,
           "slot -> view -> slot -> view round-trips ple_prev[2] and ple_token");
+
+    // solo_batch_ms (K17f): the pool solo summary's two run averages, from the batch counters
+    double solo_ms = 0, batch_ms = 0;
+    const BatchTimes zero;
+    solo_batch_ms(zero, solo_ms, batch_ms);
+    check(solo_ms == 0.0 && batch_ms == 0.0, "solo_batch_ms: zero windows -> 0 / 0");
+    BatchTimes all_solo;
+    all_solo.bt_windows = 5;
+    all_solo.bt_solo = 5;
+    all_solo.bt_solo_run = 12.5;
+    all_solo.bt_run = 12.5;
+    solo_batch_ms(all_solo, solo_ms, batch_ms);
+    check(solo_ms == 2.5 && batch_ms == 0.0, "solo_batch_ms: all solo -> batch 0, solo run 12.5/5 = 2.5");
+    BatchTimes mixed;
+    mixed.bt_windows = 8;
+    mixed.bt_solo = 4;
+    mixed.bt_solo_run = 14.0;
+    mixed.bt_run = 22.0;   // its 4 batch windows ran 8.0 ms all together
+    solo_batch_ms(mixed, solo_ms, batch_ms);
+    check(solo_ms == 3.5 && batch_ms == 2.0, "solo_batch_ms: mixed -> solo 14/4 = 3.5, batch (22-14)/4 = 2.0");
 
     std::printf("%s: %d\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;

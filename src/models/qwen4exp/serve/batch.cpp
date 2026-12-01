@@ -273,6 +273,7 @@ bool QfnRuntime::slot_windows(QfnSlotSession* const* ss, const basalt::model::De
         s.rows_ = r.n_tokens;
         s.pos0_ = r.pos;
         s.own_ = r.drawn_drafts;
+        if (s.solo_last_) ++c.times->bt_to_batch;   // this segment's last window was its solo one: a solo->batch switch
         s.solo_last_ = false;   // a batch window clears its segments' solo marker: the next commit and resample are batch ones
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;

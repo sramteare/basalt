@@ -89,7 +89,7 @@ Result QfnSlotSession::decode_lone(const basalt::model::DecodeRequest& r) {
     // capture a doorbell graph for the view mid-round - fall back instead to exactly the window the driver takes
     // when lone_solo() is false (slot_windows clears solo_last_, so the kept commit that follows is the batch one)
     c.ver->refresh_ar();
-    if (!c.ver->ar_on()) return decode_window(r);
+    if (!c.ver->ar_on()) { ++c.times->bt_solo_fb; return decode_window(r); }
     if (r.n_tokens < 1 || r.n_tokens > basalt::kernels::kVerifyMaxT)
         return {Status::Error, "a batch window of more than " + std::to_string(basalt::kernels::kVerifyMaxT) + " rows"};
     QfnSlotSession* self = this;
@@ -121,7 +121,10 @@ Result QfnSlotSession::decode_lone(const basalt::model::DecodeRequest& r) {
     }
     *c.win_rows = r.n_tokens;
     *c.win_segs = 1;
-    c.times->bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    const double w_ms = std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    c.times->bt_run += w_ms;
+    c.times->bt_solo_run += w_ms;
+    ++c.times->bt_solo;
     ++c.times->bt_windows;
     c.times->bt_rows += r.n_tokens;
     solo_last_ = true;
