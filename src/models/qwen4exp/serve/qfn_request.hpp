@@ -218,7 +218,8 @@ private:
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);   // the memory a read beside the decoding slots holds its buffers in, given back
     void loan_out_recompute();   // F2: `*rc_->loan_out` set to what `any_loan_out` says, the worker woken when it lifts
-    int drain_stops_and_yield();   // serve queued BSTOP lines and return a queued BYIELD slot, or -1
+    int drain_stops_and_yield(int* stops = nullptr);   // serve queued BSTOP lines (counting them into `stops` when
+                                                       // non-null) and return a queued BYIELD slot, or -1
     bool refill(std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);

@@ -9,11 +9,13 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-int QfnRequest::drain_stops_and_yield() {
+int QfnRequest::drain_stops_and_yield(int* stops) {
     int ys = -1;
+    int n_stop = 0;   // the BSTOP lines this drain took
     std::lock_guard<std::mutex> lk(runtime_.in_mu);
     for (auto it = runtime_.in_lines.begin(); it != runtime_.in_lines.end();) {
         if (it->rfind("BSTOP ", 0) == 0) {
+            ++n_stop;
             const int b = std::atoi(it->c_str() + 6);
             if (b >= 0 && b < (int) runtime_.bs.size()) runtime_.bs[(size_t) b].stop = true;
             it = runtime_.in_lines.erase(it);
@@ -24,6 +26,7 @@ int QfnRequest::drain_stops_and_yield() {
             ++it;
         }
     }
+    if (stops != nullptr) *stops = n_stop;
     return ys;
 }
 
@@ -47,6 +50,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             ~HeadRestore() { sp->set_head_chunk(head); }
         } head_restore(rc_->sp, read_head_);
         size_t run_i = 0;
+        int run_no = 0;   // the run index of the boundary log lines, from 0
         bool first_run = true;
         for (int64_t q = a0; q < b0;) {
             // Card 0 slots cannot become active during the read: only this thread admits them, at BADM
@@ -61,17 +65,39 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 rc_->sp->set_cpu_share(runtime_.o.prefill_cpu_share);
             }
             rc_->sp->set_ple_warm(ids.data(), q, r, n - 1);
+            const int this_run = run_no++;
+            const auto t_run = Clock::now();   // steady_clock (state.hpp:66), the form of the ty/jm timings below
             const bool ok = rc_->sp->run(ids.data() + q, r - q, q, e);
+            const double run_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_run).count();
             if (lend_pool) rc_->sp->set_cpu_pool(nullptr);
             if (!ok) return false;
+            const int64_t run_q = q;
             q = r;
-            if (q >= b0) break;
-            const int ys = drain_stops_and_yield();
+            if (q >= b0) {
+                basalt::log::info("basalt batch",
+                                  "card1 read run %d: tokens %lld..%lld in %.1f ms (last)", this_run,
+                                  (long long) run_q, (long long) q, run_ms);
+                break;
+            }
+            int stops = 0;
+            const int ys = drain_stops_and_yield(&stops);
             if (ys >= 0) {
                 basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld (a read on CUDA%d does not "
                                   "give way)", ys, (long long) q, (long long) n, rc_->card);
             }
+            // Only this thread runs card0_park_service (conversation.cpp:446-450), and a service that ran wrote
+            // park_last_given before the release bump of park_served (conversation.cpp:472-473): an advanced
+            // park_served means this call's service gave park_last_given back, else nothing ran and it gave 0.
+            // "park gave" is in BYTES, as park_idle counts them (given += the unmapped bytes,
+            // conversation.cpp:428; the service's own line converts, `given >> 20` MiB, :478-479), and NEGATIVE on
+            // a park error (park_idle's error return -1, conversation.cpp:425, stored as `given` at :472).
+            const int64_t served0 = runtime_.park_served.load(std::memory_order_acquire);
             runtime_.card0_park_service();
+            const int64_t gave = runtime_.park_served.load(std::memory_order_acquire) > served0
+                                     ? runtime_.park_last_given.load(std::memory_order_acquire) : 0;
+            basalt::log::info("basalt batch",
+                              "card1 read run %d: tokens %lld..%lld in %.1f ms; stops served %d, park gave %lld",
+                              this_run, (long long) run_q, (long long) q, run_ms, stops, (long long) gave);
         }
         return true;
     }
