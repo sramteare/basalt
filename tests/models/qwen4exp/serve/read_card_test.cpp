@@ -9,7 +9,8 @@
 // card 0 only when card 0's read session's book leads the chosen card's book, the idle slots, the conversation cache
 // and the disk tier by MORE than the margin, and the stay margin (`stay_margin`): that margin is paid only while
 // card 0 decodes.  And the beside fit size (`beside_fit_tokens`): min(floor, cap, n rounded up to 256), never below
-// 256.  Host only.
+// 256.  And the beside read's card rules (A8b): card 0's pre-drain and the BYIELD park on card 0 only, and a read
+// on another card serving card 0's park asks itself.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
 #include <algorithm>
@@ -18,6 +19,9 @@
 #include <vector>
 
 using basalt::models::qwen4exp::serve::beside_fit_tokens;
+using basalt::models::qwen4exp::serve::beside_park_service;
+using basalt::models::qwen4exp::serve::beside_predrain;
+using basalt::models::qwen4exp::serve::beside_take_byield;
 using basalt::models::qwen4exp::serve::defers_checkpoint;
 using basalt::models::qwen4exp::serve::group_runs;
 using basalt::models::qwen4exp::serve::lend_cpu_pool;
@@ -518,6 +522,19 @@ int main() {
                           (long long) t.margin, t.want ? 1 : 0);
             check(slot_scan_needed(t.c0, t.c1, t.cache, t.disk, t.margin) == t.want, msg);
         }
+    }
+    // ---- the beside read's three card rules (A8b): the pre-drain and the BYIELD park are card 0's, the park
+    // service of card 0's asks is what a read on ANOTHER card must do itself; cards -2, -1 and 2 answer with the
+    // same rule as card 1 (only card 0 is card 0)
+    for (const int card : {-2, -1, 0, 1, 2}) {
+        const bool want0 = card == 0;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "beside_predrain(%d) -> %d", card, want0 ? 1 : 0);
+        check(beside_predrain(card) == want0, msg);
+        std::snprintf(msg, sizeof(msg), "beside_park_service(%d) -> %d", card, want0 ? 0 : 1);
+        check(beside_park_service(card) == !want0, msg);
+        std::snprintf(msg, sizeof(msg), "beside_take_byield(%d) -> %d", card, want0 ? 1 : 0);
+        check(beside_take_byield(card) == want0, msg);
     }
     return failures == 0 ? 0 : 1;
 }

@@ -215,4 +215,22 @@ inline bool lend_cpu_pool(bool base_ok, int read_card, bool card0_slot_active) {
     return base_ok && (read_card == 0 || !card0_slot_active);
 }
 
+/// Does a read that runs beside its card's decoding slots start with card 0's pre-read drains (its adaptive tier's
+/// swaps in flight land, under card 0's hold)?  Only a read on card 0 (A8b): another card's worker runs only with
+/// every expert resident on both cards (pool_cards.cpp:242-264), so that read has no tier to drain, and `lend()`
+/// drains what its own-buffer layout needs (prompt.cpp:323-324).
+inline bool beside_predrain(int read_card) { return read_card == 0; }
+
+/// Does a read that runs beside its card's decoding slots serve card 0's park asks (Runtime::card0_park_service)
+/// as it goes?  A read on another card (A8b): it never returns to `dispatch`, the only other place that services
+/// them (commands.cpp:162, :208), so a card-0 slot's ask would wait for the whole read.  A read on card 0 needs no
+/// extra service: its thread runs card 0's own windows, whose prologue parks where it stands.
+inline bool beside_park_service(int read_card) { return read_card != 0; }
+
+/// May a read that runs beside its card's decoding slots take a BYIELD - park the part read so far into a slot?
+/// Only on card 0 (A7c's rule, kept by A8b): the park runs through paths written for card 0's K/V (`refill`, the
+/// own-memory free and `park_read` with its `copy_to_slot` and `bslot_ss[0]`, prompt_read.cpp:252-288,
+/// prompt.cpp:443-449).  A read on another card logs the refusal and reads on.
+inline bool beside_take_byield(int read_card) { return read_card == 0; }
+
 }  // namespace basalt::models::qwen4exp::serve
