@@ -79,9 +79,12 @@ void QfnRequest::pick_read_card() {
     if (chosen != 0) {
         // A conversation read on card 0 lives in CARD 0's book: if only that book holds this prompt's start, the read
         // must run there (rule approved in A7b review S2).  The lengths below use the SAME rules restore()'s search
-        // applies right after (request_restore.cpp), over the un-respelled ids: respell_prompt() runs after the pick
-        // (:150) and can shift a book's match, but the search re-runs on the final ids either way, so a shifted pick
-        // costs a reuse, never correctness.  Nothing is computed for a card 0 pick.
+        // applies right after (request_restore.cpp), but over the UN-respelled ids: respell_prompt() runs only after
+        // the pick (request_restore.cpp:150) and may splice byte-equivalent ids - an idle slot's OR the picked card's
+        // live conversation (runtime_.live, :39) - into the prompt, and the search then re-runs on the respelled ids
+        // from :151 to :202 (book :151-157, slots :168-186, cache :195, disk :201-202).  A stay decided on card 0's
+        // book can therefore end in a slot- or live-sourced read beside card 0's decode: that costs placement only,
+        // never correctness - the search, not the pick, decides the source.  Nothing is computed for a card 0 pick.
         const auto shelf_best = [&](const auto& bk) {   // one shelved card's book, as request_restore.cpp:151-156 does
             int64_t best = 0;
             if (runtime_.o.prompt_cache > 0 && want_cvec == bk.cvec) {   // :151 (the loaded book's cvec_cached)
@@ -111,9 +114,20 @@ void QfnRequest::pick_read_card() {
         const int64_t disk_best = runtime_.disk.enabled()
             ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec).tokens
             : 0;   // :201-202
-        // the stay margin: card 0's book must lead every other source by MORE than this (read_card.hpp:47-67;
+        // the stay margin: card 0's book must lead every other source by MORE than this (read_card.hpp:47-80;
         // read once like prompt_read.cpp:39's card1_read_chunk)
         static const int64_t margin = (int64_t) basalt::core::exp_flag("card0_book_margin", kCard0BookMargin);
+        // A7f (percard-g1 review S1): the margin is the price of reading BESIDE card 0's decode (read_card.hpp's
+        // stay_margin): while no card 0 slot is active there is no decode to avoid and the price is 0 - card 0's
+        // whole book lead is then worth taking back.  With card 0 idle a lead of even one token over every other
+        // source now keeps the read on card 0 while this request's slot is on card 1 - card 0 is then borrowed for
+        // the read alone, against placement rule 8 (a request's read and its decode share a card): accepted because
+        // card 0 is idle in that case and placement rarely produces it (a continuing conversation's home card is
+        // free, so placement keeps the request there).  Computed ONCE here, so the scan gate below and the stay
+        // decision use the same value.  No hold for this read: the same rule as `active_slot` above - only this
+        // thread ever sets a slot's `active` true, the round threads only clear it (batch_round.cpp:315,
+        // batch.cpp:95) - so a false seen here stays false until this pick returns.
+        const int64_t margin_now = stay_margin(runtime_.card_slot_active(0), margin);
         // S1 (review A7e r2): the slot scan below runs ONLY while a stay is still possible with slots_best == 0.
         // stays_on_card0 is monotone NON-increasing in slots_best: std::max({card1_book, slots_best, ...}) grows
         // with slots_best, so the lead card0_book - max(...) can only SHRINK as the scan raises slots_best, and a
@@ -123,7 +137,7 @@ void QfnRequest::pick_read_card() {
         int64_t slots_best = 0;   // EVERY slot's start this read could copy, counted as request_restore.cpp:168-186
         // counts it: the same conditions, the same hold.  Not only the chosen card's: a card-1 read can take a
         // card-0 slot's start by a staged copy - slot_copy_plan(read 1, slot 0, slot -> read) is staged
-        // (read_card.hpp:94-107, refusing return :106) and copy_from_slot serves it (slots.cpp:481-490, the plan at
+        // (read_card.hpp:101-114, refusing return :113) and copy_from_slot serves it (slots.cpp:481-490, the plan at
         // :485) - and a DECODING slot's checkpoints count too: the K/V before a checkpoint never changes
         // (request_restore.cpp:166-167), restore captures a decoding slot under its card's hold (:303, ck_local
         // at :312) and copies up to the checkpoint (hold_slot saves the K/V `upto` its ids, slots.cpp:455 and
@@ -131,7 +145,7 @@ void QfnRequest::pick_read_card() {
         // vacuous here exactly as before: own_slot is -1 (a card other than 0 is picked only for the copy
         // admission, admission.hpp:22, which means not in_slot and pool mode, where slot0_solo() is false,
         // src/models/qwen4exp/load/sessions.cpp:448), so this skips no slot either.
-        if (slot_scan_needed(card0_book, card1_book, cache_best, disk_best, margin)   // the S1 gate above
+        if (slot_scan_needed(card0_book, card1_book, cache_best, disk_best, margin_now)   // the S1 gate above
             && runtime_.o.prompt_cache > 0 && runtime_.slots_share_cells()) {   // :168
             auto holds = basalt::program::serve::other_card_holds(runtime_);   // :169: every worker card's
             // CardHold, in ascending card order, released when this scope ends (state.hpp:769-774).  A slot can
@@ -157,12 +171,12 @@ void QfnRequest::pick_read_card() {
                         slots_best = (int64_t) c.ids.size();
             }
         }
-        if (stays_on_card0(card0_book, card1_book, slots_best, cache_best, disk_best, margin)) {
+        if (stays_on_card0(card0_book, card1_book, slots_best, cache_best, disk_best, margin_now)) {
             rc_ = &runtime_.read_cards[0];
             basalt::log::info("basalt serve", "read on CUDA0, not CUDA%d: card 0's read session holds %lld tokens of "
                               "this prompt (card %d's %lld, slots %lld, cache %lld, disk %lld; margin %lld)", chosen,
                               (long long) card0_book, chosen, (long long) card1_book, (long long) slots_best,
-                              (long long) cache_best, (long long) disk_best, (long long) margin);
+                              (long long) cache_best, (long long) disk_best, (long long) margin_now);
         }
     }
     runtime_.load_read_book(rc_->card);   // its card's conversation bookkeeping is the loaded one from here

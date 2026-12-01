@@ -7,7 +7,8 @@
 // card's off it, losslessly.  And the slot copy plan (`slot_copy_plan`): card 0 own branch, host-staged pairs,
 // refused pairs, both directions.  And the stay rule (`stays_on_card0`): a read sent to another card comes back to
 // card 0 only when card 0's read session's book leads the chosen card's book, the idle slots, the conversation cache
-// and the disk tier by MORE than the margin.  Host only.
+// and the disk tier by MORE than the margin, and the stay margin (`stay_margin`): that margin is paid only while
+// card 0 decodes.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
 #include <algorithm>
@@ -25,6 +26,7 @@ using basalt::models::qwen4exp::serve::read_loan_first;
 using basalt::models::qwen4exp::serve::SlotCopy;
 using basalt::models::qwen4exp::serve::slot_copy_plan;
 using basalt::models::qwen4exp::serve::slot_scan_needed;
+using basalt::models::qwen4exp::serve::stay_margin;
 using basalt::models::qwen4exp::serve::stays_on_card0;
 using basalt::models::qwen4exp::serve::tail_experts;
 using basalt::models::qwen4exp::serve::tail_overlap;
@@ -333,6 +335,10 @@ int main() {
             check(lend_cpu_pool(t.base_ok, t.read_card, t.card0_slot_active) == t.want, msg);
         }
     }
+    // ---- stay_margin (A7f): the margin is the price of reading beside card 0's decode: paid in full while card 0
+    // decodes, 0 while it is idle (then a lead of even one token is worth taking back on card 0)
+    check(stay_margin(true, 1024) == 1024, "stay_margin(true, 1024) == 1024 (card 0 decodes: margin paid)");
+    check(stay_margin(false, 1024) == 0, "stay_margin(false, 1024) == 0 (card 0 idle: nothing to avoid)");
     // ---- stays_on_card0: a read sent to another card comes back only when card 0's book leads EVERY other source
     // by MORE than `margin` (a tie or a lead within the margin stays; the idle slots, the conversation cache and
     // the disk tier compete; an empty card 0 book never keeps anything)
@@ -363,6 +369,11 @@ int main() {
             // the card0_book > 0 guard pinned: token counts are never negative in the engine, but without the guard
             // this row would answer 0 > -1 = true for an EMPTY card 0 book
             {0, -1, -1, -1, -1, 0, false},
+            // the percard-g1 S1 case (A7f): a 1000-token conversation in card 0's book, nothing anywhere else.
+            // Card 0 idle: stay_margin gives 0, the whole 1000-token lead is kept on card 0 (the reuse is free).
+            // Card 0 decoding: the lead is inside the margin, so the read goes to the other card as A7e had it.
+            {1000, 0, 0, 0, 0, stay_margin(false, 1024), true},
+            {1000, 0, 0, 0, 0, stay_margin(true, 1024), false},
         };
         for (const auto& t : rows) {
             char msg[200];
@@ -384,6 +395,11 @@ int main() {
             {6025, 0, 5000, 0, 1024, true},       // a lead beyond the margin: the scan is taken
             {5001, 0, 5000, 0, 0, true},          // margin 0: a one-token lead scans
             {5000, 5000, 0, 0, 0, false},         // a tie with card 1's book never scans
+            // the percard-g1 S1 case (A7f r2): the same 1000-token card 0 book, nothing else - card 0 idle opens the
+            // scan for a margin-0 lead, card 0 decoding keeps the gate closed inside the margin (the gate side of the
+            // stays_on_card0 rows above, so an idle card 0 also takes the other_card_holds wait it used to skip)
+            {1000, 0, 0, 0, stay_margin(false, 1024), true},
+            {1000, 0, 0, 0, stay_margin(true, 1024), false},
         };
         for (const auto& t : rows) {
             char msg[160];

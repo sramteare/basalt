@@ -50,6 +50,13 @@ inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card
 /// so a lead of one to a few tokens against the cache is not a real reason to read beside card 0's decode.
 inline constexpr int64_t kCard0BookMargin = 1024;
 
+/// The stay margin ACTUALLY to pay for one pick (A7f, percard-g1 review S1): the margin is the price of reading
+/// BESIDE card 0's decode - a lead of a few tokens is not worth a read running next to card 0's windows.  With card 0
+/// idle there is no decode to avoid, so the price is 0: every positive lead of card 0's book keeps the read there,
+/// as before the margin existed (with the margin always on, a 1000-token conversation in an idle card 0's book and
+/// nothing anywhere else lost its whole reuse: the read went to token 0 on card 1).
+inline int64_t stay_margin(bool card0_decoding, int64_t margin) { return card0_decoding ? margin : 0; }
+
 /// Keep a read that `read_card_for` sent to a card other than 0 back on card 0?  True when card 0's read session's
 /// book (`card0_book` > 0) beats EVERY other source - the chosen card's book (`card1_book`), the idle slots
 /// (`slots_best`), the RAM conversation cache (`cache_best`) and the disk tier (`disk_best`) - by MORE THAN
@@ -57,8 +64,8 @@ inline constexpr int64_t kCard0BookMargin = 1024;
 /// the gap the margin covers stands for the re-read worth avoiding (kCard0BookMargin).  The margin applies ONLY to
 /// this final comparison; no source's count changes by it.  The book is the one source tied to a card: a slot's
 /// session is copied to whichever card reads (request_restore.cpp's slot source) - true of the pairs this ships
-/// with, every pair of the two cards being a pair slot_copy_plan serves (read_card.hpp:94-107); a THIRD card's slot
-/// into a read on another non-zero card is refused there (line :106, and copy_from_slot passes the refusal on,
+/// with, every pair of the two cards being a pair slot_copy_plan serves (read_card.hpp:101-114); a THIRD card's slot
+/// into a read on another non-zero card is refused there (line :113, and copy_from_slot passes the refusal on,
 /// slots.cpp:486-490) - and the cache and the disk tier are restored into the read session on either card, so only
 /// a clearly longer start in card 0's book is a reason to read there.
 inline bool stays_on_card0(int64_t card0_book, int64_t card1_book, int64_t slots_best, int64_t cache_best,
