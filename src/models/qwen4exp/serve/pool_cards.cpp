@@ -178,6 +178,7 @@ int QfnRuntime::init_read_card(size_t ci) {
         (void) cudaStreamSynchronize(cudaStreamLegacy);
     };
     r1.loan_fallback = false;   // its read beside a decode never lends
+    r1.read_cap = read_cap();   // fixed here: a card-1 read must not follow card 0's later `relend()` writes
     r1.rsp = &rs.rsp;
     r1.cs = &rs.cs;
     r1.stream = &r.st.stream;

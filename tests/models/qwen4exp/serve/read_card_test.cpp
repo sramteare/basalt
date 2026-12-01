@@ -27,6 +27,7 @@ using basalt::models::qwen4exp::serve::group_runs;
 using basalt::models::qwen4exp::serve::lend_cpu_pool;
 using basalt::models::qwen4exp::serve::load_book;
 using basalt::models::qwen4exp::serve::read_beside_for;
+using basalt::models::qwen4exp::serve::read_cap_for;
 using basalt::models::qwen4exp::serve::read_card_for;
 using basalt::models::qwen4exp::serve::read_form_for;
 using basalt::models::qwen4exp::serve::read_loan_first;
@@ -163,6 +164,23 @@ int main() {
             std::snprintf(msg, sizeof(msg), "beside_fit_tokens(%lld, floor %lld, cap %lld) -> %lld: %s",
                           (long long) t.n, (long long) t.floor, (long long) t.cap, (long long) t.want, t.why);
             check(beside_fit_tokens(t.n, t.floor, t.cap) == t.want, msg);
+        }
+    }
+    // ---- read_cap_for (PC): card 0 follows its run-time cap; card >= 1 follows the cap fixed for that read card
+    // (m1: a helper returning card 0's cap for card 1 fails these rows)
+    {
+        const struct { int card; int64_t card0_cap, card_fixed_cap, want; const char* why; } rows[] = {
+            {0, 4096, 8192, 4096, "card 0 follows the run-time cap"},
+            {0, 8192, 4096, 8192, "card 0 follows a changed run-time cap"},
+            {1, 1024, 8192, 8192, "card 1 does not follow card 0's cap"},
+            {2, 32768, 16384, 16384, "card 2 keeps its own fixed cap"},
+            {1, 0, 256, 256, "card 1 survives a zero run-time cap"},
+        };
+        for (const auto& t : rows) {
+            char msg[180];
+            std::snprintf(msg, sizeof(msg), "read_cap_for(%d, card0 %lld, fixed %lld) -> %lld: %s", t.card,
+                          (long long) t.card0_cap, (long long) t.card_fixed_cap, (long long) t.want, t.why);
+            check(read_cap_for(t.card, t.card0_cap, t.card_fixed_cap) == t.want, msg);
         }
     }
     // the beside rule: card 0 answers with its own rule for both values of `card_active`; cards 1 and 2 answer with

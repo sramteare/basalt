@@ -253,6 +253,8 @@ struct ReadCard {
                                                              ///< there is no drafter (card 0: `mtp_kv`)
     std::atomic<bool>* ov_active = nullptr;   ///< set while an overlapped read runs on it (card 0: the runtime's
                                               ///< `ov_active`)
+    int64_t read_cap = 0;                     ///< the chunk cap a read here uses: card 0 reads `runtime_.read_cap()`
+                                              ///< at run time; a replica's is fixed when the read side is built
     basalt::core::CheckpointDeferral* ckd = nullptr;   ///< its deferred checkpoint save, null: it saves at once
                                                        ///< (card 0: the runtime's `ckd`)
 };

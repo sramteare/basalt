@@ -16,7 +16,9 @@ QfnRequest::SplitPlan QfnRequest::split_plan(int64_t a0, int64_t b0, const char*
     };
     const char* skip = no_split != nullptr ? no_split : runtime_.batch_on() ? "slots are decoding" : !runtime_.req_imgs.empty() ? "the prompt has images" : nullptr;
     if (skip != nullptr) {
-        if (b0 - a0 > runtime_.read_cap()) decline(skip);
+        const int64_t card0_cap = rc_->card == 0 ? runtime_.read_cap() : 0;
+        const int64_t cap = read_cap_for(rc_->card, card0_cap, rc_->read_cap);
+        if (b0 - a0 > cap) decline(skip);
         return plan;
     }
     const engine_local::SplitPart pr = runtime_.split_part(a0, b0, n - 1);

@@ -67,11 +67,18 @@ inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card
 }
 
 /// The chunk a card-1 beside read is PRICED at in the pick (A8c): `min(floor, cap, n rounded up to the 256 grid)`,
-/// never below 256 - `lend`'s own floor (its `max(256, ...)` of the biggest fitting chunk, prompt.cpp:254).  The pick
-/// passes its own `kBesideChunkFloor` and `read_cap()`; the cap floors at 256 as `lend`'s chunk does, and an
-/// empty prompt (n 0) is priced at the floor chunk too.
+/// never below 256 - `lend`'s own floor (its `max(256, ...)` of the biggest fitting chunk, prompt.cpp:255).  The
+/// pick passes its own `kBesideChunkFloor` and the per-card cap from `read_cap_for`; the cap floors at 256 as
+/// `lend`'s chunk does, and an empty prompt (n 0) is priced at the floor chunk too.
 inline int64_t beside_fit_tokens(int64_t n, int64_t floor, int64_t cap) {
     return std::max<int64_t>(256, std::min({floor, cap, (n + 255) / 256 * 256}));
+}
+
+/// The chunk cap a read on `card` uses. Card 0 keeps the run-time cap, which follows its elastic K/V state; a card
+/// >= 1 uses the constant fixed when its read side was built, so a card-1 read never follows card 0's later chunk
+/// writes.
+inline int64_t read_cap_for(int card, int64_t card0_cap, int64_t card_fixed_cap) {
+    return card == 0 ? card0_cap : card_fixed_cap;
 }
 
 /// The lead card 0's book must hold over every other source to keep a read on card 0 (the default margin of
