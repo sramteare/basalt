@@ -21,7 +21,9 @@
 #include <string>
 #include <vector>
 
-namespace basalt::prefill::detail { bool fused_ring(); }   // layout.cpp:37: the deep-ring switch, not in the header
+namespace basalt::prefill::detail { bool fused_ring(); }   // the deep-ring switch, defined layout.cpp:37: declared
+                                                           // only in the internal prefill/common.hpp:46, never in
+                                                           // the public prefill/prefill.hpp the test includes
 
 namespace {
 namespace cpu = basalt::kernels::cpu;

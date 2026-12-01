@@ -4,7 +4,8 @@
 
 namespace basalt::models::qwen4exp::generate {
 
-// the ring depth prompt-buffer sizings price at: the full ring of an idle card
+// the ring depth prompt-buffer sizings price at: the full ring of an idle card - this file-local `kFullRing` IS
+// `Prefill::kRingFullDepth` (prefill.hpp:103; common.hpp's `kPrefillRingFull` equals it)
 constexpr int kFullRing = basalt::prefill::Prefill::kRingFullDepth;
 
 int layer_plan(Context& context) {

@@ -120,6 +120,12 @@ void QfnRequest::pick_read_card() {
                                      runtime_.batch_on_here(), runtime_.split_ready, beside_enabled, beside_fits);
     rc_ = &runtime_.read_cards[(size_t) chosen];
     if (chosen != 0) {
+        // Sole-writer invariant (g1 N3): the book reads below - the loaded book (live/live_ok/live_imgs/checks/
+        // cvec_cached), the shelved read_books entries, and conversations->best() (no internal lock over entries_,
+        // conversation_cache.hpp:382) - are safe UNHELD only because the command thread is their sole writer: the
+        // book moves only through load_read_book (qfn_commands.cpp:316) and is written only on the command path
+        // (for example checkpoint_at, conversation.cpp:262; the cache's put at :234, put_slot's call at :554), and
+        // the pick runs on that thread.  A round worker writes no field read here.
         // A conversation read on card 0 lives in CARD 0's book: if only that book holds this prompt's start, the read
         // must run there (rule approved in A7b review S2).  The lengths below use the SAME rules restore()'s search
         // applies right after (request_restore.cpp), but over the UN-respelled ids: respell_prompt() runs only after
