@@ -117,9 +117,12 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         // the whole range is read on a side thread, in the prompt path's own chunks, while this thread keeps
         // running the slots' windows; the work that touches the draft layer or the output runs here, between
         // two windows, when the prompt path asks for it
-        {
+        if (beside_predrain(rc_->card)) {
             // card 0's cache and residency: the drains before the overlapped read take the loan's slots away and
-            // upload the table; the scope ends before the side thread and the windows loop
+            // upload the table; the scope ends before the side thread and the windows loop.  A read on another card
+            // skips them (read_card.hpp): that card's worker runs only with every expert resident on both cards
+            // (pool_cards.cpp:242-264), so there is no tier to drain, and these drains would take card 0's lock for
+            // nothing while its slots decode (A8b).
             const basalt::program::serve::CardHold hold(runtime_, 0);
             if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }
             runtime_.apply_pending(true);
@@ -155,6 +158,14 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 // slot can take what was read, or goes on
                 const int ys = yield_req;
                 yield_req = -1;
+                if (!beside_take_byield(rc_->card)) {   // A7c's rule, kept by A8b: the park below runs through paths
+                                                        // written for card 0's K/V (refill, the own free, park_read
+                                                        // with its copy_to_slot and bslot_ss[0]) - a read on another
+                                                        // card does not stop here: yield_q and abort_read stay unset
+                    basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld (a read on CUDA%d does not "
+                                      "give way)", ys, (long long) (p0 + T), (long long) n, rc_->card);
+                    return;
+                }
                 if (can_yield(p0 + T, b0, ys, true)) {
                     yield_q = p0 + T;
                     yield_slot = ys;
@@ -190,6 +201,8 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         bool fatal = false;
         int64_t ov_jobs = 0, ov_wins = 0;
         double ov_job_ms = 0, ov_job_max = 0, ov_win_ms = 0, ov_win_max = 0;
+        int ov_parks = 0;        // A8b: the card 0 park services this read ran that gave VRAM back
+        int64_t ov_park_bytes = 0;
         for (;;) {
             std::function<void()> job;
             {
@@ -198,8 +211,9 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 else if (mail.fin) break;
             }
             if (job) {
-                // card 0's lock is taken inside orig_chunk: chunk_draft around the drafter call and chunk_ckpt
-                // around checkpoint_at; the side thread's sp.run stays unlocked, as it ran beside the windows before
+                // the reading card's lock is taken inside orig_chunk: chunk_draft around the drafter call and
+                // chunk_ckpt around checkpoint_at (install_read_hooks holds rc->card, conversation.cpp:605, :612);
+                // the side thread's sp.run stays unlocked, as it ran beside the windows before
                 const auto tj = Clock::now();
                 job();
                 const double jm = std::chrono::duration<double, std::milli>(Clock::now() - tj).count();
@@ -225,6 +239,20 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                     }
                 }
             }
+            if (beside_park_service(rc_->card)) {
+                // A8b: a read on another card never returns to dispatch (commands.cpp:160-162, :208), the only other
+                // place that serves card 0's park asks (conversation.cpp:451-484), so its slots would wait for the
+                // whole read.  No card hold is held here: the chunk job above took the reading card's lock inside
+                // orig_chunk and gave it back before the continue.  A service that ran wrote park_last_given before
+                // the release bump of park_served (conversation.cpp:472-473), so an advanced count means this call
+                // gave that many bytes back - NEGATIVE on a park error (park_idle's -1, :425, stored at :472), which
+                // does not count as a park given.
+                const int64_t served0 = runtime_.park_served.load(std::memory_order_acquire);
+                runtime_.card0_park_service();
+                const int64_t gave = runtime_.park_served.load(std::memory_order_acquire) > served0
+                                         ? runtime_.park_last_given.load(std::memory_order_acquire) : 0;
+                if (gave > 0) { ++ov_parks; ov_park_bytes += gave; }
+            }
             if (!fatal && runtime_.batch_on_here()) {
                 const auto tw = Clock::now();
                 if (!runtime_.next_batch_window()) { fatal = true; abort_read.store(true); }
@@ -239,10 +267,20 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         *rc_->ov_active = false;
         // 6g: the read is over: a slot waiting on the reading card's worker shrinks now
         runtime_.workers[(size_t) rc_->card].cv.notify_one();
-        basalt::log::info("basalt batch", "overlapped prompt read: %lld windows (%.1f ms avg, %.0f ms max) beside "
-                             "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",
-                     (long long) ov_wins, ov_wins ? ov_win_ms / (double) ov_wins : 0.0, ov_win_max,
-                     (long long) ov_jobs, ov_jobs ? ov_job_ms / (double) ov_jobs : 0.0, ov_job_max);
+        if (beside_park_service(rc_->card)) {   // A8b: a read on another card says which card read and what its
+                                                // services gave card 0's waiting slots
+            basalt::log::info("basalt batch", "overlapped prompt read on CUDA%d: %lld windows (%.1f ms avg, %.0f ms "
+                                 "max) beside %lld chunk jobs run between windows (%.1f ms avg, %.0f ms max); card 0 "
+                                 "parks served %d (gave %lld bytes)",
+                         rc_->card, (long long) ov_wins, ov_wins ? ov_win_ms / (double) ov_wins : 0.0, ov_win_max,
+                         (long long) ov_jobs, ov_jobs ? ov_job_ms / (double) ov_jobs : 0.0, ov_job_max,
+                         ov_parks, (long long) ov_park_bytes);
+        } else {
+            basalt::log::info("basalt batch", "overlapped prompt read: %lld windows (%.1f ms avg, %.0f ms max) beside "
+                                 "%lld chunk jobs run between windows (%.1f ms avg, %.0f ms max)",
+                         (long long) ov_wins, ov_wins ? ov_win_ms / (double) ov_wins : 0.0, ov_win_max,
+                         (long long) ov_jobs, ov_jobs ? ov_job_ms / (double) ov_jobs : 0.0, ov_job_max);
+        }
         if (runtime_.ov_ckpts_skipped > 0)   // (the mid-read checkpoints the on_chunk lambda left out)
             basalt::log::info("basalt batch", "prompt read beside decoding slots: %d mid-read checkpoints skipped%s "
                                  "(--exp beside_checkpoints=1 keeps them)", runtime_.ov_ckpts_skipped,
