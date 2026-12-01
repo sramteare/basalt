@@ -79,44 +79,34 @@ void QfnRequest::pick_read_card() {
         !runtime_.split_ready && active_slot) {   // card_ready already implies slot_cd is a read_cards index
         ReadCard& cand = runtime_.read_cards[(size_t) slot_cd];
         if (cand.parts != nullptr && !cand.parts->empty() && (*cand.parts)[0].first >= 0) {
-            // no CardHold: card 1's worker writes nothing the fit reads, and the only figure card 0's worker can
-            // move here is `read_cap` (below) - a cap `lend` re-reads, so a moved figure never reaches correctness.
-            // The part's `ses`/`dev`, the entry's `dev` too (the pick passes `cand.dev`) and the parts vector exist
-            // only from init_read_card (pool_cards.cpp:119/149/157/165); the part's `first` is set ONCE there
-            // (pool_cards.cpp:128): init_prompt (prompt.cpp:572/590/690) and relend (memory.cpp:34) write only
-            // card 0's `pf_parts`, never this part.  Its `own_bytes` only on this very thread (lend
-            // prompt.cpp:323, free_own prompt.cpp:117, at_exit qfn_commands.cpp:338); g and o.vram_reserve_mib are
-            // load-time (qfn_runtime.hpp:40, cache_size.cpp:183).  What Prefill::bytes_needed reads of the
-            // session is start-only too: `qsa_primary()` (-> `qsa_ord0`, decode/session.cpp:88/278) and the
-            // primary QsaState's `max_cells` (prefill/layout.cpp:389) plus the staged-pool fields
-            // `kv_mode`/`n_pages`/`kv_q4`/`kv_int8` (prefill/layout.cpp:56-66), written only by a session layout -
-            // `qsa_state_init` (decode/layer.cpp:485-499/584-585, called at decode/session.cpp:110) or the
-            // prompt carve (decode/layer.cpp:730-738/760-761, decode/session.cpp:285) - and this part's session
-            // (`r.st.ss`, pool_cards.cpp:119) is laid out once at load (sessions.cpp:339);  Prefill's init and
-            // relayout only READ them (carve, prefill/layout.cpp:260).  The ONE figure here that can move is
-            // `read_cap`: it is the load-time lambda (load/prompt_split.cpp:138-140, kept as runtime_.read_cap,
-            // qfn_runtime.hpp:87 / load/prompt_split.cpp:315) reading `o.prefill_chunk`, which card 0's worker rewrites
-            // in relend (memory.cpp:35), reached from the round prologue's kv_fit (kv.cpp:414, batch.cpp:79) -
-            // card 0's round only, round_prologue answers for other cards at batch.cpp:26 - so it can change
-            // between this pick and `lend`.  The pick uses it as a cap and nothing else: `lend` reads it the same
-            // way, under card 1's hold only, which does not stop card 0's worker either (prompt.cpp:207,219), and
-            // re-prices its chunk from it there (prompt.cpp:249-258), so a moved figure costs this pick's choice
-            // and log, never `lend`'s correctness.  A hold would wait a card-1 round for none of it.
+            // no CardHold: card 1's worker writes nothing the fit reads.  The entry, its `dev` and its parts vector
+            // exist only from init_read_card (pool_cards.cpp:150/158/168); the part's `first` is set ONCE there
+            // (pool_cards.cpp:131): init_prompt and relend touch only card 0's `pf_parts`, never this part.  Its
+            // `own_bytes` is written only on this thread (prompt.cpp:325, :117, qfn_commands.cpp:338); g and
+            // o.vram_reserve_mib are load-time.  bytes_needed reads qsa_primary()/max_cells (layout.cpp:387) and,
+            // through take_stage, kv_mode/n_pages/kv_q4/kv_int8 (layout.cpp:55-65); qsa_primary() is qsa_ord0
+            // (session.cpp:88/278).  Session layout at load alone writes them (session.cpp:110/285 ->
+            // layer.cpp:485-499/584-585, :730-738/760-761).  Card 0's worker can rewrite `o.prefill_chunk` in
+            // relend (memory.cpp:35), but a card >= 1 read follows the cap fixed at
+            // pool_cards.cpp:181.  The `cand.card == 0` branch of `card0_cap` is only for the helper's shape: this
+            // block runs only for a card >= 1 candidate, and a hold would wait a card-1 round for none of it.
             // the beside figures are priced at the ring depth a beside read lays out with (kRingDecoding), passed as
             // an argument now: there is no depth window to open, and no log line waiting for one to close
             uint64_t need_mib = 0, free_mib = 0, reserve_mib = 0;
             int64_t fit_tokens = 0, biggest = 0;
+            const int64_t card0_cap = cand.card == 0 ? runtime_.read_cap() : 0;
+            const int64_t cap = read_cap_for(cand.card, card0_cap, cand.read_cap);
             // the chunk worth pricing: read_card.hpp's beside_fit_tokens - `lend`'s figure kBesideChunkFloor,
             // capped by the read cap and by the FULL prompt length rounded up to the 256 grid, never below 256
             // (n is set by parse before restore runs, request.cpp:25,27 / request_parse.cpp:148; how much of
             // it is reused is decided later, so it cannot be subtracted here)
-            fit_tokens = beside_fit_tokens(n, runtime_.kBesideChunkFloor, runtime_.read_cap());
+            fit_tokens = beside_fit_tokens(n, runtime_.kBesideChunkFloor, cap);
             beside_fits = own_chunk_fits((*cand.parts)[0], fit_tokens, cand.dev, runtime_.kRingDecoding,
                                          &need_mib, &free_mib, &reserve_mib);
-            // the largest chunk of the read's own that fits, as `lend` sizes one (prompt.cpp:254-256) but
+            // the largest chunk of the read's own that fits, as `lend` sizes one (prompt.cpp:255-257) but
             // floored at 0, not at its max(256, ...): 0 in the log means even the smallest chunk finds no
             // room
-            biggest = engine_local::biggest_chunk(runtime_.read_cap(), [&](int64_t t) {
+            biggest = engine_local::biggest_chunk(cap, [&](int64_t t) {
                 return own_chunk_fits((*cand.parts)[0], t, cand.dev, runtime_.kRingDecoding);
             });
             basalt::log::info("basalt serve", "card1 beside read: a %lld-token chunk needs %llu MiB, free %llu MiB, "

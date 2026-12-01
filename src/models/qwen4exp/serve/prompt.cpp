@@ -215,7 +215,8 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // with the chunk, so the rule is the fewest equal parts of at most this size, never a small tail.
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
-    int64_t cap = runtime_.read_cap();
+    const int64_t card0_cap = rc_->card == 0 ? runtime_.read_cap() : 0;
+    int64_t cap = read_cap_for(rc_->card, card0_cap, rc_->read_cap);
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait
@@ -365,14 +366,14 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!rc_->loan_fallback) {   // this card's read lends nothing: the chunk already shrank for its buffers,
                                          // and a card that cannot hold them ends the read instead of lending
                 // reached only by a card-1 read BESIDE its decode (`card1_beside=1`, A8c): the block above needs
-                // `beside_` (:305), and for card 1 that is `card_slot_active(1)` (qfn_state.hpp:633,
+                // `beside_` (:306), and for card 1 that is `card_slot_active(1)` (qfn_state.hpp:633,
                 // read_card.hpp:120-121).  Pre-A8c the pick sent a read to card 1 only while no card-1 slot was
                 // active (read_card.hpp:64) - and a slot turns active only later, in the request's own finish
                 // (program/serve/request_finish.cpp:166) - so a card-1 read never arrived here.  Card 1's entry
                 // sets `loan_fallback` false (init_read_card, pool_cards.cpp:180).  The pick screens this same
-                // fit before choosing the card (qfn_restore.cpp:113-115), so arriving here means the card lost
-                // the room before `lend` (the `oc` floor, :254), or its region malloc or relayout failed (:322,
-                // :343-348): this is that backstop, and it ends the read instead of lending - the pure verdict
+                // fit before choosing the card (qfn_restore.cpp:102-104), so arriving here means the card lost
+                // the room before `lend` (the `oc` floor, :255), or its region malloc or relayout failed (:323,
+                // :344-349): this is that backstop, and it ends the read instead of lending - the pure verdict
                 // is pinned by the `no_room_verdict` test (loan_moves_test.cpp:241).
                 if (no_room_verdict(rc_->loan_fallback) == NoRoom::end_request) own_no_room = true;
                 e = "prefill: no room on the card for the buffers of a read beside its decoding slots";
