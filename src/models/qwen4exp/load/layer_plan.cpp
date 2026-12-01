@@ -4,6 +4,9 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+// the ring depth prompt-buffer sizings price at: the full ring of an idle card
+constexpr int kFullRing = basalt::prefill::Prefill::kRingFullDepth;
+
 int layer_plan(Context& context) {
     auto& o = *context.o;
     auto& pack_files = *context.pack_files;
@@ -29,7 +32,7 @@ int layer_plan(Context& context) {
     // books here (without it the cards would fill and the draft head no longer fit).
     const int64_t split_ring_mib =
         (multi_gpu && !pf_borrow && o.prefill_chunk >= 1024)
-            ? (int64_t) (((uint64_t) basalt::prefill::Prefill::ring_slots_for(o.prefill_chunk) *
+            ? (int64_t) (((uint64_t) basalt::prefill::Prefill::ring_slots_for(o.prefill_chunk, kFullRing) *
                               (uint64_t) basalt::kernels::cpu::expert_layout().max_blob + (1ull << 20) - 1) >> 20)
             : 0;
     const int64_t split_pf_mib =

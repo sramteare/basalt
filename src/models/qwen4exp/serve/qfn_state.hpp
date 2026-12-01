@@ -691,7 +691,7 @@ private:
     std::function<bool ()> ov_post{};   // what the overlapped read's thread does right after its last chunk
     bool ov_post_done{};
 
-    int64_t part_slots(const PfPart& p, int64_t c);
+    int64_t part_slots(const PfPart& p, int64_t c, int depth);   // the slots a `c`-token chunk at ring `depth` borrows
     uint64_t part_bytes(const PfPart& p, int32_t first);
     int init_prompt_paths();
     bool split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at);

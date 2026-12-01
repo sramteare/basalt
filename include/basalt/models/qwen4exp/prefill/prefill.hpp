@@ -77,8 +77,9 @@ public:
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0);
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
-    /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
-    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
+    /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).  `depth`: the
+    /// streamed ring's cap the layout is laid out with (ring_slots_for, bytes_needed).
+    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int depth);
     int64_t chunk() const;
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
@@ -96,25 +97,27 @@ public:
     static constexpr int64_t kStreamAllMinDefault = 6144;
     static void set_stream_all_min(int64_t tokens);
 
-    /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
-    /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
-    static void set_ring_depth(int slots);
+    /// The ring cap a caller passes for a read that is not laid out beside decoding slots: `bytes_needed`,
+    /// `ring_slots_for`, `relayout` price and lay out the deepest ring a chunk takes.  Equal to the engine-internal
+    /// kPrefillRingDeep (asserted against it); values above it clamp to it anyway.
+    static constexpr int kRingFullDepth = 384;
     /// The ring depth of the current layout.
     int ring_depth() const;
     static double pinned_share();
 
-    /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    /// Device bytes `init` needs for a chunk of `chunk` tokens laid out with the ring cap `depth` (what a borrowed
+    /// region must hold).
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, int depth);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
-    /// experts.  For tests of the sizing.
+    /// experts.  `depth`: the streamed ring's cap.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity);
+                            uint64_t* used, uint64_t* capacity, int depth);
 
-    /// The streamed ring's slot count for a chunk of `chunk` tokens.
-    static int64_t ring_slots_for(int64_t chunk);
+    /// The streamed ring's slot count for a chunk of `chunk` tokens laid out with the ring cap `depth`.
+    static int64_t ring_slots_for(int64_t chunk, int depth);
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
@@ -230,7 +233,7 @@ private:
     std::future<bool> next_run_;
     int hand_buf_ = 0;
 
-    bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
+    bool carve(std::size_t T, void* alloc, int depth);   // the device buffers of a chunk (layout.hpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -27,7 +27,8 @@ int64_t cache_slots_for(const basalt::core::ExpertCache& xc, uint64_t need) {
 
 int64_t lend_slots(const basalt::core::ExpertCache& xc, const basalt::core::ModelGeometry& g,
                    const basalt::core::SessionState& ss, int64_t cells) {
-    return cache_slots_for(xc, basalt::prefill::Prefill::bytes_needed(g, ss, cells));
+    return cache_slots_for(xc, basalt::prefill::Prefill::bytes_needed(g, ss, cells,
+                                                                      basalt::prefill::Prefill::kRingFullDepth));
 }
 
 int64_t request_chunk(int64_t tokens, int64_t max_chunk) {

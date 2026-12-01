@@ -12,7 +12,7 @@ namespace basalt::models::qwen4exp::serve {
 int32_t QfnRuntime::loan_plan(int64_t live, int64_t& chunk) {
     PfPart& p = pf_parts[0];
     auto fits = [&](int64_t c) {
-        const int64_t k = part_slots(p, c);
+        const int64_t k = part_slots(p, c, basalt::prefill::Prefill::kRingFullDepth);
         return k > 0 && k + 128 <= live && !(o.prefill_auto && k * 100 > auto_lend_pct * live);
     };
     // auto: the largest chunk on the start-up's 256-token grid, so a few slots lent away cost a few tokens
@@ -24,7 +24,7 @@ int32_t QfnRuntime::loan_plan(int64_t live, int64_t& chunk) {
     }
     while (c > 256 && !fits(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
     chunk = c;
-    return (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
+    return (int32_t) std::max<int64_t>(0, live - part_slots(p, c, basalt::prefill::Prefill::kRingFullDepth));
 }
 
 void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots left, its chunk as large as fits
@@ -125,7 +125,8 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
-        128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0 : part_slots(pf_parts[0], 256)));
+        128 + (pf_parts.empty() || pf_parts[0].first < 0 ? 0
+                 : part_slots(pf_parts[0], 256, basalt::prefill::Prefill::kRingFullDepth)));
     std::string note;
     if ((int64_t) free_b < want_free) {
         const int64_t floor_b = xcache.bytes_of(floor_slots);

@@ -102,31 +102,23 @@ void QfnRequest::pick_read_card() {
             // way, under card 1's hold only, which does not stop card 0's worker either (prompt.cpp:207,219), and
             // re-prices its chunk from it there (prompt.cpp:249-258), so a moved figure costs this pick's choice
             // and log, never `lend`'s correctness.  A hold would wait a card-1 round for none of it.
-            // the figures are computed with the decoding ring depth set, and the log line waits until the scope
-            // below ends and the depth is restored: a log call must not sit inside the window that changes it
+            // the beside figures are priced at the ring depth a beside read lays out with (kRingDecoding), passed as
+            // an argument now: there is no depth window to open, and no log line waiting for one to close
             uint64_t need_mib = 0, free_mib = 0, reserve_mib = 0;
             int64_t fit_tokens = 0, biggest = 0;
-            {
-                basalt::prefill::Prefill::set_ring_depth(runtime_.kRingDecoding);
-                // RestoreRing takes the depth back to prompt.cpp's kFullRing (prompt.cpp:10, file-local there), the
-                // depth an idle-card layout wants - restored the moment the figures are computed
-                struct RestoreRing {
-                    ~RestoreRing() { basalt::prefill::Prefill::set_ring_depth(1 << 20); }
-                } restore_ring;
-                // the chunk worth pricing: read_card.hpp's beside_fit_tokens - `lend`'s figure kBesideChunkFloor,
-                // capped by the read cap and by the FULL prompt length rounded up to the 256 grid, never below 256
-                // (n is set by parse before restore runs, request.cpp:25,27 / request_parse.cpp:148; how much of
-                // it is reused is decided later, so it cannot be subtracted here)
-                fit_tokens = beside_fit_tokens(n, runtime_.kBesideChunkFloor, runtime_.read_cap());
-                beside_fits = own_chunk_fits((*cand.parts)[0], fit_tokens, cand.dev, &need_mib, &free_mib,
-                                             &reserve_mib);
-                // the largest chunk of the read's own that fits, as `lend` sizes one (prompt.cpp:254-256) but
-                // floored at 0, not at its max(256, ...): 0 in the log means even the smallest chunk finds no
-                // room
-                biggest = engine_local::biggest_chunk(runtime_.read_cap(), [&](int64_t t) {
-                    return own_chunk_fits((*cand.parts)[0], t, cand.dev);
-                });
-            }
+            // the chunk worth pricing: read_card.hpp's beside_fit_tokens - `lend`'s figure kBesideChunkFloor,
+            // capped by the read cap and by the FULL prompt length rounded up to the 256 grid, never below 256
+            // (n is set by parse before restore runs, request.cpp:25,27 / request_parse.cpp:148; how much of
+            // it is reused is decided later, so it cannot be subtracted here)
+            fit_tokens = beside_fit_tokens(n, runtime_.kBesideChunkFloor, runtime_.read_cap());
+            beside_fits = own_chunk_fits((*cand.parts)[0], fit_tokens, cand.dev, runtime_.kRingDecoding,
+                                         &need_mib, &free_mib, &reserve_mib);
+            // the largest chunk of the read's own that fits, as `lend` sizes one (prompt.cpp:254-256) but
+            // floored at 0, not at its max(256, ...): 0 in the log means even the smallest chunk finds no
+            // room
+            biggest = engine_local::biggest_chunk(runtime_.read_cap(), [&](int64_t t) {
+                return own_chunk_fits((*cand.parts)[0], t, cand.dev, runtime_.kRingDecoding);
+            });
             basalt::log::info("basalt serve", "card1 beside read: a %lld-token chunk needs %llu MiB, free %llu MiB, "
                                               "reserve+headroom %llu MiB, largest chunk that fits %lld -> %s",
                               (long long) fit_tokens, (unsigned long long) need_mib, (unsigned long long) free_mib,

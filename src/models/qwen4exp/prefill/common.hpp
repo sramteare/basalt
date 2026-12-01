@@ -32,21 +32,25 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
 inline int64_t stream_all_min() { return g_stream_all_min; }
-// The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
-// next layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower ring).
+// The streamed ring's slots (one whole expert blob each, the same for every pack).  The `depth` argument caps the
+// depth a layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower
+// ring); kPrefillRingFull is the depth of a read not beside decoding: the value the ring has always had.
 constexpr int kPrefillRing = 256;
 // From kDeepRingTokens tokens on, a layer's attention half outlasts the copies a kPrefillRing-slot ring holds: the copy
 // engine stops until the layer's experts start, and their walk then waits for the layer's last copies.  Such a chunk
 // streams through a deeper ring (its slots come out of the same loan).
 constexpr int kPrefillRingDeep = 384;
 constexpr int64_t kDeepRingTokens = 16384;
-extern int g_ring_depth;
+constexpr int kPrefillRingFull = kPrefillRingDeep;
+static_assert(kPrefillRingFull == Prefill::kRingFullDepth, "the caller-visible full depth must equal kPrefillRingDeep");
 bool fused_ring();
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
-inline int ring_slots(size_t T) {
-    if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
+// `depth` is clamped to [STAGE + 1, kPrefillRingDeep]: the range of the depth global this argument replaced.
+inline int ring_slots(size_t T, int depth) {
+    const int cap = std::max(STAGE + 1, std::min(depth, kPrefillRingDeep));
+    if ((int64_t) T < stream_all_min()) return std::min(cap, STAGE + 2 * ahead_slots(T));
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
-    return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
+    return std::min(cap, deep ? kPrefillRingDeep : kPrefillRing);
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
