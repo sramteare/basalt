@@ -536,16 +536,14 @@ void QfnRuntime::card_loop(int ci) {
                             if (ok) {
                                 if (rt) rt_ts = Clock::now();
                                 ok = commit_settle(c, round_err);
-                                // K17e v1: the card's verifier sits on its own session whenever this worker releases the
-                                // card's lock (pool_solo windows bind it to a slot view; a prompt read on the card runs
-                                // its run/commit on whatever is bound between iterations - prompt_windows.cpp).  Cards
-                                // with pool_solo views only: card 0's verifier is legitimately bound to an SGEN solo
-                                // request's rview between its holds (serve/qfn_restore.cpp slot_bind), and card 0 and
-                                // any card without captured views have `views` null (serve/batch.cpp:381,413).
-                                if (ok && c.views != nullptr && c.home != nullptr && c.ver->bound() != c.home)
+                                // The card's verifier sits on its home session whenever this worker releases the card's
+                                // lock (pool_solo windows bind it to a slot view; a prompt read on the card runs its
+                                // run/commit on whatever is bound between iterations - prompt_windows.cpp).  In pool,
+                                // only the worker's own view is ever unbound here.
+                                if (ok && c.home != nullptr && view_bound(c))
                                     ok = c.ver->bind_session(c.home, round_err);
                             }
-                            if (!ok && c.views != nullptr && c.home != nullptr && c.ver->bound() != c.home) {
+                            if (!ok && c.home != nullptr && view_bound(c)) {
                                 // the round or its settle failed: the verifier may sit on a slot view - put it home
                                 // best-effort before this worker releases the lock, its error in a string of its own
                                 // (the round's own error stays the reported one; a left view would only make a later

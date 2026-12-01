@@ -65,14 +65,14 @@ Result QfnSlotSession::decode_window(const basalt::model::DecodeRequest& r) {
     return {};
 }
 
-// pool_solo (K17d): the solo path serves this slot's lone windows when ALL hold: it is a replica card's slot (card 0
-// stays on the batch path in this step), the card's slot views are captured, this thread is the card's round worker
-// (it holds the card's lock, and run_solo must read none of the command thread's unlocked sampler state), every expert
-// is resident, the batch-spec path is on, and the request asks for no logprobs and has no grammar guard (a logprobs or
-// grammar round reads the last window's head through paths the solo window does not feed).
+// pool_solo: the solo path serves this slot's lone windows when ALL hold: the card's slot views are captured (card 1
+// with pool_solo=1, card 0 with pool_solo=2), this thread is the card's round worker (it holds the card's lock, and
+// run_solo must read none of the command thread's unlocked sampler state), every expert is resident, the batch-spec
+// path is on, and the request asks for no logprobs and has no grammar guard (a logprobs or grammar round reads the last
+// window's head through paths the solo window does not feed).
 bool QfnSlotSession::lone_solo() const {
     const SlotCard& c = card();
-    if (c_ == 0 || !c.solo_ready || c.views == nullptr) return false;
+    if (!c.solo_ready || c.views == nullptr) return false;
     if (!Runtime::on_round_worker) return false;
     return c.ver->ar_on() && rt_.batch_spec && rt_.bs[(size_t) b_].lp_top < 0 && rt_.bs[(size_t) b_].guard == nullptr;
 }
@@ -84,9 +84,9 @@ Result QfnSlotSession::decode_lone(const basalt::model::DecodeRequest& r) {
     SlotCard& c = card();
     std::string err;
     if (!rt_.commit_settle(c, err)) return {Status::Error, err};   // the last batch window's open commit lands first
-    // lone_solo() read ar_on() before the path was chosen, but only run_begin refreshes it: a card-1 read may have
-    // lent the card's cache tail since.  Re-read now; with ar off the solo run would find it inside run_begin and
-    // capture a doorbell graph for the view mid-round - fall back instead to exactly the window the driver takes
+    // lone_solo() read ar_on() before the path was chosen, but only run_begin refreshes it: another read on this card
+    // may have lent the card's cache tail since.  Re-read now; with ar off the solo run would find it inside run_begin
+    // and capture a doorbell graph for the view mid-round - fall back instead to exactly the window the driver takes
     // when lone_solo() is false (slot_windows clears solo_last_, so the kept commit that follows is the batch one)
     c.ver->refresh_ar();
     if (!c.ver->ar_on()) { ++c.times->bt_solo_fb; return decode_window(r); }
@@ -101,9 +101,9 @@ Result QfnSlotSession::decode_lone(const basalt::model::DecodeRequest& r) {
     const int pen_h = r.history != nullptr ? r.history_len : 0;
     if (pen_h > 0 && !rt_.stage_penalties(c, &self, &r, 1, pen_h, err)) return {Status::Error, err};
     // The view is the card's session carrying the slot's own state, built once at load (K17a): NOT rebuilt from home
-    // each window - on card 1 home is also the prompt-read session, which the command thread writes outside the card's
-    // lock (serve/prompt_read.cpp:293-295).  Its pointers never move; if this check ever fails the slot's state did,
-    // and the view points at a stale one: fail loud, never run a window on it
+    // each window - on a card with solo views home is also the prompt-read session, which the command thread writes
+    // outside the card's lock (serve/prompt_read.cpp:293-295).  Its pointers never move; if this check ever fails the
+    // slot's state did, and the view points at a stale one: fail loud, never run a window on it
     basalt::core::SessionState& view = c.views[(size_t) j_];
     const basalt::core::SessionState& slot = *c.states[(size_t) j_];
     if (view.gdn_state != slot.gdn_state || view.qsa_states != slot.qsa_states || view.ple_hist != slot.ple_hist)

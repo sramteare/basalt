@@ -4,6 +4,7 @@
 #include "qfn_state.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "solo_view.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -214,6 +215,33 @@ int QfnRuntime::capture_windows() {
         basalt::log::info("basalt serve", "solo windows of %d more slot sessions captured in %.0f ms (%.1f MiB of VRAM)",
                      o.batch - 1, std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
                      (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0);
+    }
+    // gpu-mode pool + pool_solo=2: card 0's slot views, captured the same way card 1's replica views are
+    // (init_pool_cards), so its lone active slot can use the solo verifier path.
+    if (o.serve && pool_mode && basalt::core::exp_flag("pool_solo", 0) >= 2 && o.batch >= 1) {
+        ver.refresh_ar();
+        if (!ver.ar_on()) {
+            basalt::log::info("basalt serve",
+                              "pool: CUDA0: solo windows not captured (card 0 not all-resident at load)");
+        } else {
+            const auto tw = Clock::now();
+            size_t free0 = 0, total0 = 0;
+            basalt::core::gpu_mem_info(&free0, &total0);
+            c0_views.resize((size_t) o.batch);
+            for (int j = 0; j < o.batch; ++j) {
+                make_card_view(ss, *bslot_ss[0][(size_t) j], c0_views[(size_t) j]);
+                if (!ver.warm_session(&c0_views[(size_t) j], err)) {
+                    basalt::log::error("basalt serve", "pool: CUDA0: capturing slot %d's solo windows failed: %s",
+                                       j, err.c_str());
+                    return 1;
+                }
+            }
+            size_t free1 = 0;
+            basalt::core::gpu_mem_info(&free1, &total0);
+            basalt::log::info("basalt serve", "pool: CUDA0: solo windows of %d slot views captured (%.1f MiB, %.0f ms)",
+                              o.batch, (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0,
+                              std::chrono::duration<double, std::milli>(Clock::now() - tw).count());
+        }
     }
     S = o.spec;
     S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S

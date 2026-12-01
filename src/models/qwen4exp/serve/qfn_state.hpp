@@ -216,6 +216,11 @@ struct SlotCard {
     BatchTimes* times = nullptr;                    ///< its card's round counters (card 0: the runtime's `bt`)
 };
 
+inline bool view_bound(const SlotCard& c) {   // the card's verifier is bound to one of its own solo views
+    const basalt::core::SessionState* b = c.ver != nullptr ? c.ver->bound() : nullptr;
+    return c.views != nullptr && b != nullptr && b >= c.views && b < c.views + c.n;
+}
+
 // ---- who borrows, and from whose cache.  One entry per prompt path: CUDA0's (layers [0, split_at[0]), which is
 // the whole model without a split) borrowing the tail of CUDA0's cache, then one per stage borrowing the tail
 // of its own cache.  A loan is sized by the exact `Prefill::bytes_needed` for the chunk, is laid out by
@@ -493,6 +498,7 @@ private:
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
+    std::vector<basalt::core::SessionState> c0_views;   // pool_solo=2: card 0's slot views, sized once at load
     basalt::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
     // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
