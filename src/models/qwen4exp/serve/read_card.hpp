@@ -5,6 +5,7 @@
 // is the single place that decides.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -41,6 +42,38 @@ inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card
     if (enabled && slot_card >= 1 && card_ready && !card_has_active_slot && copy_admission && !has_image &&
         !slots_on_command_thread && !split_read) return slot_card;
     return 0;
+}
+
+/// The lead card 0's book must hold over every other source to keep a read on card 0 (the default margin of
+/// `stays_on_card0` below): a re-read worth avoiding.  A GPU check's figures: the RAM conversation cache parks a
+/// read session a few tokens UNDER the prompt (47959 read, "parked 47958"; on return "47954 reused + 24 read"),
+/// so a lead of one to a few tokens against the cache is not a real reason to read beside card 0's decode.
+inline constexpr int64_t kCard0BookMargin = 1024;
+
+/// Keep a read that `read_card_for` sent to a card other than 0 back on card 0?  True when card 0's read session's
+/// book (`card0_book` > 0) beats EVERY other source - the chosen card's book (`card1_book`), the idle slots
+/// (`slots_best`), the RAM conversation cache (`cache_best`) and the disk tier (`disk_best`) - by MORE THAN
+/// `margin` tokens; a lead within `margin`, and a tie, stay on the chosen card: nothing is gained by moving, and
+/// the gap the margin covers stands for the re-read worth avoiding (kCard0BookMargin).  The margin applies ONLY to
+/// this final comparison; no source's count changes by it.  The book is the one source tied to a card: a slot's
+/// session is copied to whichever card reads (request_restore.cpp's slot source) - true of the pairs this ships
+/// with, every pair of the two cards being a pair slot_copy_plan serves (read_card.hpp:94-107); a THIRD card's slot
+/// into a read on another non-zero card is refused there (line :106, and copy_from_slot passes the refusal on,
+/// slots.cpp:486-490) - and the cache and the disk tier are restored into the read session on either card, so only
+/// a clearly longer start in card 0's book is a reason to read there.
+inline bool stays_on_card0(int64_t card0_book, int64_t card1_book, int64_t slots_best, int64_t cache_best,
+                           int64_t disk_best, int64_t margin) {
+    return card0_book > 0 && card0_book - std::max({card1_book, slots_best, cache_best, disk_best}) > margin;
+}
+
+/// Does the pick's held slot scan have room to change the stay, so the `other_card_holds` wait is worth taking
+/// (A7e r2 S1)? True when card 0's book beats the sources that need NO hold (the chosen card's book, the cache,
+/// the disk) by more than `margin` with the slot count still 0: `stays_on_card0` is monotone NON-increasing in
+/// `slots_best` (std::max grows with it, so the lead `card0_book - max(...)` can only shrink), so a false here is
+/// false for EVERY scanned count and the scan under the holds cannot produce a stay - skipping it changes no bit.
+inline bool slot_scan_needed(int64_t card0_book, int64_t card1_book, int64_t cache_best, int64_t disk_best,
+                             int64_t margin) {
+    return stays_on_card0(card0_book, card1_book, 0, cache_best, disk_best, margin);
 }
 
 /// Does a slot decode on the card a prompt is read on (so the read shares that card)?  Card 0 keeps its own rule
@@ -120,6 +153,29 @@ inline TailOverlap tail_overlap(const std::vector<int32_t>& a, const std::vector
 /// asked, no layer split is on, and the reading card has a deferral buffer: a card without one saves at once.
 inline bool defers_checkpoint(bool asked, bool no_stages, bool has_deferral) {
     return asked && no_stages && has_deferral;
+}
+
+/// Consecutive chunks grouped into Prefill runs, each the fewest whole chunks whose sum reaches `step` (at least one
+/// chunk), the last run whatever is left.  The Prefill restarts its chunk grid at each run, so a run must be whole
+/// chunks of the grid: cutting a chunk would change its rounding and re-apply the head in the middle of the read.
+inline std::vector<int64_t> group_runs(const std::vector<int64_t>& chunks, int64_t step) {
+    std::vector<int64_t> runs;
+    int64_t sum = 0;
+    for (const int64_t c : chunks) {
+        sum += c;
+        if (sum >= step) {
+            runs.push_back(sum);
+            sum = 0;
+        }
+    }
+    if (sum > 0) runs.push_back(sum);
+    return runs;
+}
+
+/// May this prompt read take the CPU expert pool?  Its base condition must hold, and a read on a card other than
+/// card 0 gives the pool to card 0 whenever a card 0 slot is active.
+inline bool lend_cpu_pool(bool base_ok, int read_card, bool card0_slot_active) {
+    return base_ok && (read_card == 0 || !card0_slot_active);
 }
 
 }  // namespace basalt::models::qwen4exp::serve

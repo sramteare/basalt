@@ -5,20 +5,27 @@
 // card 0 keeps its own rule, any other card asks whether one of its slots is active.  And the book shelf swap
 // (load_book): making another card the loaded one puts the loaded card's book on the shelf and takes the wanted
 // card's off it, losslessly.  And the slot copy plan (`slot_copy_plan`): card 0 own branch, host-staged pairs,
-// refused pairs, both directions.  Host only.
+// refused pairs, both directions.  And the stay rule (`stays_on_card0`): a read sent to another card comes back to
+// card 0 only when card 0's read session's book leads the chosen card's book, the idle slots, the conversation cache
+// and the disk tier by MORE than the margin.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <initializer_list>
 #include <vector>
 
 using basalt::models::qwen4exp::serve::defers_checkpoint;
+using basalt::models::qwen4exp::serve::group_runs;
+using basalt::models::qwen4exp::serve::lend_cpu_pool;
 using basalt::models::qwen4exp::serve::load_book;
 using basalt::models::qwen4exp::serve::read_beside_for;
 using basalt::models::qwen4exp::serve::read_card_for;
 using basalt::models::qwen4exp::serve::read_loan_first;
 using basalt::models::qwen4exp::serve::SlotCopy;
 using basalt::models::qwen4exp::serve::slot_copy_plan;
+using basalt::models::qwen4exp::serve::slot_scan_needed;
+using basalt::models::qwen4exp::serve::stays_on_card0;
 using basalt::models::qwen4exp::serve::tail_experts;
 using basalt::models::qwen4exp::serve::tail_overlap;
 
@@ -261,6 +268,129 @@ int main() {
             std::snprintf(msg, sizeof(msg), "slot_copy_plan(%d, %d, to_slot %d) -> %s", t.read_card, t.slot_card,
                           t.to_slot ? 1 : 0, name(t.want));
             check(slot_copy_plan(t.read_card, t.slot_card, t.to_slot) == t.want, msg);
+        }
+    }
+    // ---- group_runs: the card-1 read steps are whole chunks of the Prefill's own chunk grid
+    {
+        const struct { std::vector<int64_t> chunks; int64_t step; std::vector<int64_t> want; } rows[] = {
+            {{7168, 7168, 7168, 7168, 7168, 7168, 848}, 8192, {14336, 14336, 14336, 848}},
+            {{16384, 16896, 16720}, 8192, {16384, 16896, 16720}},
+            {{16384, 16896, 16720}, 32768, {33280, 16720}},
+            {{16384, 16896, 16720}, 1, {16384, 16896, 16720}},
+            {{}, 8192, {}},
+        };
+        for (const auto& t : rows) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "group_runs(%zu chunks, step %lld) -> %zu runs", t.chunks.size(),
+                          (long long) t.step, t.want.size());
+            check(group_runs(t.chunks, t.step) == t.want, msg);
+        }
+        const auto boundaries = [](const std::vector<int64_t>& runs, const std::vector<int64_t>& chunks) {
+            int64_t chunk_sum = 0;
+            for (const int64_t c : chunks) chunk_sum += c;
+            std::vector<int64_t> valid;
+            int64_t at = 0;
+            for (const int64_t c : chunks) valid.push_back(at += c);
+            int64_t run_sum = 0;
+            for (const int64_t r : runs) {
+                run_sum += r;
+                if (std::find(valid.begin(), valid.end(), run_sum) == valid.end()) return false;
+            }
+            return run_sum == chunk_sum;
+        };
+        for (const auto& t : rows) {
+            const auto runs = group_runs(t.chunks, t.step);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "group_runs(%zu chunks, step %lld) preserves chunk boundaries",
+                          t.chunks.size(), (long long) t.step);
+            check(boundaries(runs, t.chunks), msg);
+        }
+        const std::vector<int64_t> odd = {700, 700, 3, 4000, 1};
+        for (const int64_t step : {1, 500, 1000, 4000, 9999}) {
+            const auto runs = group_runs(odd, step);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "group_runs(odd, step %lld) preserves chunk boundaries",
+                          (long long) step);
+            check(boundaries(runs, odd), msg);
+        }
+    }
+    // ---- lend_cpu_pool: all eight combinations; a card-1 read lends only while card 0 has no active slot
+    {
+        const struct { bool base_ok; int read_card; bool card0_slot_active; bool want; } rows[] = {
+            {false, 0, false, false},
+            {false, 0, true, false},
+            {false, 1, false, false},
+            {false, 1, true, false},
+            {true, 0, false, true},
+            {true, 0, true, true},
+            {true, 1, false, true},
+            {true, 1, true, false},
+        };
+        for (const auto& t : rows) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "lend_cpu_pool(%d, %d, %d) -> %d", t.base_ok ? 1 : 0, t.read_card,
+                          t.card0_slot_active ? 1 : 0, t.want ? 1 : 0);
+            check(lend_cpu_pool(t.base_ok, t.read_card, t.card0_slot_active) == t.want, msg);
+        }
+    }
+    // ---- stays_on_card0: a read sent to another card comes back only when card 0's book leads EVERY other source
+    // by MORE than `margin` (a tie or a lead within the margin stays; the idle slots, the conversation cache and
+    // the disk tier compete; an empty card 0 book never keeps anything)
+    {
+        const struct { int64_t c0, c1, slots, cache, disk, margin; bool want; } rows[] = {
+            // margin 0 keeps the A7d rows' exact meaning (A7e Part 1 added the parameter)
+            {0, 0, 0, 0, 0, 0, false},
+            {5000, 0, 0, 0, 0, 0, true},
+            {5000, 5000, 0, 0, 0, 0, false},      // tie with the chosen card's book: it stays
+            {5000, 0, 6000, 0, 0, 0, false},      // a longer idle slot beats the book
+            {5000, 0, 0, 6000, 0, 0, false},      // a longer cache entry beats the book
+            {5000, 0, 0, 0, 6000, 0, false},      // a longer disk entry beats the book
+            {5000, 0, 0, 0, 4999, 0, true},       // longer than the disk entry, by one token
+            {5000, 4000, 4999, 4999, 4999, 0, true},  // longer than every other source, by one token
+            // the ties pin (A7e nit N4, review A7d-r3): card 0's book matching ONE competing source is still a tie -
+            // the rule asks for a STRICT lead over every source, so matching any single one must not keep the read
+            {5000, 0, 5000, 0, 0, 0, false},      // tie with the idle slots
+            {5000, 0, 0, 5000, 0, 0, false},      // tie with the cache
+            {5000, 0, 0, 0, 5000, 0, false},      // tie with the disk tier
+            {5000, 0, 5000, 5000, 5000, 0, false},  // tied with every source at once
+            // the margin pins (A7e Part 1): other sources' best 5000, margin 1024 - a lead within the margin stays
+            {6023, 0, 0, 5000, 0, 1024, false},   // +1023: inside the margin
+            {6024, 0, 0, 5000, 0, 1024, false},   // +1024: AT the margin, still no stay
+            {6025, 0, 0, 5000, 0, 1024, true},    // +1025: beyond it, the read comes back
+            {5000, 0, 0, 4998, 0, 1024, false},   // the GPU check's case: cache 2 tokens under the book
+            {5001, 0, 0, 5000, 0, 0, true},       // a margin that is NOT the default still applies (m3 pins this:
+                                                  // a constant margin inside stays_on_card0 flips this row)
+            // the card0_book > 0 guard pinned: token counts are never negative in the engine, but without the guard
+            // this row would answer 0 > -1 = true for an EMPTY card 0 book
+            {0, -1, -1, -1, -1, 0, false},
+        };
+        for (const auto& t : rows) {
+            char msg[200];
+            std::snprintf(msg, sizeof(msg), "stays_on_card0(%lld, %lld, %lld, %lld, %lld, %lld) -> %d",
+                          (long long) t.c0, (long long) t.c1, (long long) t.slots, (long long) t.cache,
+                          (long long) t.disk, (long long) t.margin, t.want ? 1 : 0);
+            check(stays_on_card0(t.c0, t.c1, t.slots, t.cache, t.disk, t.margin) == t.want, msg);
+        }
+    }
+    // ---- slot_scan_needed: is the pick's held slot scan (and with it card 0's other_card_holds wait) worth
+    // taking (A7e r2 S1)? Card 0's book must beat the sources that need NO hold by more than the margin with the
+    // slot count 0; monotone in the scanned count, so a false here is false for every slot the scan could find
+    {
+        const struct { int64_t c0, c1, cache, disk, margin; bool want; } rows[] = {
+            {0, 0, 0, 0, 0, false},               // an empty card 0 book never scans (the > 0 guard)
+            {0, 5000, 5000, 5000, 1024, false},   // a new conversation while card 0 decodes: no wait at all
+            {6024, 0, 5000, 0, 1024, false},      // a lead AT the margin: within it, no scan
+            {6024, 5990, 0, 5990, 1024, false},   // a lead of 34 over the best hold-free source: inside the margin
+            {6025, 0, 5000, 0, 1024, true},       // a lead beyond the margin: the scan is taken
+            {5001, 0, 5000, 0, 0, true},          // margin 0: a one-token lead scans
+            {5000, 5000, 0, 0, 0, false},         // a tie with card 1's book never scans
+        };
+        for (const auto& t : rows) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "slot_scan_needed(%lld, %lld, %lld, %lld, %lld) -> %d",
+                          (long long) t.c0, (long long) t.c1, (long long) t.cache, (long long) t.disk,
+                          (long long) t.margin, t.want ? 1 : 0);
+            check(slot_scan_needed(t.c0, t.c1, t.cache, t.disk, t.margin) == t.want, msg);
         }
     }
     return failures == 0 ? 0 : 1;

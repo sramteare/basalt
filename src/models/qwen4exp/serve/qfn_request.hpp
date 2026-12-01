@@ -206,6 +206,7 @@ private:
     int64_t req_hits{};
     int64_t req_look{};
     int64_t req_offload{};
+    int64_t read_head_{0};   // the chunk head lend() set on the read Prefill: read_part() restores it after its runs
     bool windows_ok(int64_t a, int64_t b);
     /// the read decisions a worker on the reading card forces: true with a worker on that card, or with --exp
     /// read_as_worker0=1 (a debug switch that measures that path while the reading card has none; the card holds
@@ -217,6 +218,8 @@ private:
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);   // the memory a read beside the decoding slots holds its buffers in, given back
     void loan_out_recompute();   // F2: `*rc_->loan_out` set to what `any_loan_out` says, the worker woken when it lifts
+    int drain_stops_and_yield(int* stops = nullptr);   // serve queued BSTOP lines (counting them into `stops` when
+                                                       // non-null) and return a queued BYIELD slot, or -1
     bool refill(std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);
