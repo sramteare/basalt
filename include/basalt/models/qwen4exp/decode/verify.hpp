@@ -182,6 +182,15 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// A solo window whose sampling is the caller's (K17b): `sp` samples its head, `hist_d`/`hist_len` are its
+    /// penalty-history rows (as set_history) and its head sampling is ON: no logit bias, no draft probe, head_from 0.
+    /// Nothing else differs from run() (the same args otherwise).  Nobody calls this yet: it is the future card
+    /// worker's entry for a lone slot's window - the command thread writes sampling_, logit_bias_device_,
+    /// hist_d_/hist_len_ and draft_probe_ with no lock and read_windows toggles head_sampling_, so a worker's window
+    /// must read none of them.  The caller keeps `sp` alive for the call and the `hist_len` rows of int32 in `hist_d`
+    /// alive until the NEXT window on this verifier: resample_row redraws the last window's rows from them.
+    bool run_solo(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
+                  const basalt::kernels::SamplerParams& sp, const int32_t* hist_d, int hist_len, std::string& err);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
@@ -532,6 +541,15 @@ private:
     }();   ///< greedy by default; per-request via set_sampling
     const int32_t* hist_d_ = nullptr;   // penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
+    /// The caller's sampling of one run_solo window (see run_solo): set on every stage for its duration.
+    struct SoloDraw {
+        basalt::kernels::SamplerParams sp;
+        const int32_t* hist_d = nullptr;
+        int hist_len = 0;
+    };
+    const SoloDraw* draw_ovr_ = nullptr;   ///< a run_solo window is running: the window's head reads this, not the members
+    bool last_solo_ = false;               ///< the last window was a run_solo one (run_begin; every other window clears it)
+    SoloDraw last_solo_draw_;              ///< its caller sampling: what resample_row's non-batch branch draws with
     int head_from_ = 0;
     int32_t* h_head_from_ = nullptr; int32_t* m_head_from_ = nullptr;
     bool head_sampling_ = true;          ///< set_head_sampling

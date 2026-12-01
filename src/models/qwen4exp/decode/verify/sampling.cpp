@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/decode/head_keep.hpp"
 #include <exception>
 #include <string>
 #include <vector>
@@ -42,15 +43,7 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
 }
 
 int Verifier::head_keep() const {
-    using namespace basalt::kernels;
-    if (!head_sampling_) return 1;   // the recorded greedy pick only
-    if (sampling_.logit_bias != nullptr) return 0;
-    if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
-        (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
-        return 0;
-    if (sampling_.greedy || sampling_.temperature <= 0.0f) return 1;
-    const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);
-    return n <= kQ80pKeepMax ? n : 0;
+    return head_keep_for(sampling_, hist_d_ != nullptr, head_sampling_, (int) n_vocab_);
 }
 
 void Verifier::set_head_keep(int keep) {
@@ -125,6 +118,13 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
         sp.counter = (uint64_t) last_pos_b_[t];
         if (bh_d_ != nullptr && sp.penalty_last_n > 0) { hist = bh_d_ + (size_t) t * (size_t) bh_len_; hist_n = bh_len_; }
         else sp.penalty_last_n = 0;
+    } else if (last_solo_) {   // a run_solo window's row redraws with the CALLER's sampling, never the members
+        sp = last_solo_draw_.sp;
+        sp.counter = (uint64_t) pos0 + (uint64_t) t;
+        if (last_solo_draw_.hist_d != nullptr) {
+            hist = last_solo_draw_.hist_d + (size_t) t * (size_t) last_solo_draw_.hist_len;
+            hist_n = last_solo_draw_.hist_len;
+        }
     } else {
         sp = sampling_;
         sp.counter = (uint64_t) pos0 + (uint64_t) t;
