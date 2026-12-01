@@ -12,12 +12,30 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+/// How a prompt read lays out beside a decoding card: the pure rule of c334eaf2 ("a prompt read beside decoding
+/// slots keeps its buffers in memory of its own").  NOT beside (the read has the card to itself): `alone_loan`, it
+/// lends cache slots as an idle engine does.  Beside and the card has room for the read's own buffers
+/// (`arena_fits`): `beside_own_arena`, the layout sits in that region and lends no cache slot.  Beside with no room:
+/// the fall-through to lending needs card 0 AND `loan_allowed_beside` - the card's `ReadCard::loan_fallback`, what
+/// `lend`'s no-room path checks, prompt.cpp:364): card 0 (`true`) falls through to `alone_loan`, any other card
+/// (`card != 0`, `loan_fallback = false`, pool_cards.cpp:177) REFUSES: a loan beside card 1's decode would evict
+/// experts its own decoding slots use, so that read ends rather than lends.  (`keep_loan`, the `beside_loan` exp at
+/// prompt.cpp:295, is the other use of `loan_fallback`: it lets the ARENA-FITS path lend instead, and is ignored
+/// where `loan_fallback` is false, prompt.cpp:304 - it is not this no-room gate.)  A8c uses it at the pick: a card-1
+/// `refuse` there means "do not choose card 1 beside its decode"; `lend`'s own refusal remains only the backstop.
+enum class ReadForm { alone_loan, beside_own_arena, refuse };
+inline ReadForm read_form_for(int card, bool beside, bool arena_fits, bool loan_allowed_beside) {
+    if (!beside) return ReadForm::alone_loan;
+    if (arena_fits) return ReadForm::beside_own_arena;
+    return card == 0 && loan_allowed_beside ? ReadForm::alone_loan : ReadForm::refuse;
+}
+
 /// Which card reads the prompt of a request admitted to a slot on card `slot_card` (-1: no slot, a plain GEN).
 /// Card 0 unless ALL of: the per-card reads are enabled, the slot is on another card (slot_card >= 1), that card's
-/// read side is built (`card_ready`), no slot of that card is decoding (`card_has_active_slot` false), the request
-/// is the pool's copy admission (`copy_admission`), it carries no pictures (`has_image` false), no slot decodes on
-/// the command thread (`slots_on_command_thread` false) and its read is not split over peer stages (`split_read`
-/// false).
+/// read side is built (`card_ready`), no slot of that card is decoding (`card_has_active_slot` false) or that card's
+/// beside mode is on and its own buffers fit, the request is the pool's copy admission (`copy_admission`), it carries
+/// no pictures (`has_image` false), no slot decodes on the command thread (`slots_on_command_thread` false) and its
+/// read is not split over peer stages (`split_read` false).
 /// Why each condition:
 /// - `enabled` is the `card1_reads` experiment flag AND the build having the slot copies and gates a card-1 read
 ///   needs (`QfnRuntime::kCard1ReadsBuilt`, true since A7b): with the flag off the engine reads every prompt on
@@ -26,8 +44,9 @@ namespace basalt::models::qwen4exp::serve {
 ///   negative `slot_card` must never be returned.
 /// - `card_ready`: a read can only run on a card whose read side (its `ReadCard` entry) exists; until a replica
 ///   card's read side is built only card 0 has one.
-/// - `card_has_active_slot`: a read on a card whose slot decodes would take that card's experts out of VRAM beside
-///   the decode, so such a read stays on card 0 for now.
+/// - `card_has_active_slot`: without `beside_enabled`, a read on a card whose slot decodes would take that card's
+///   experts out of VRAM beside the decode, so such a read stays on card 0.  With `beside_enabled`, card >= 1 may read
+///   beside its own decode only when `beside_fits` says its own buffers fit, so it keeps its experts and lends none.
 /// - `copy_admission`: only the pool's copy admission (`admits_first_in_batch`, src/program/serve/admission.hpp)
 ///   reads in a read session and copies the prompt into the slot; any other request decodes where its read ran, so
 ///   its read is not a copy to move onto another card.
@@ -38,10 +57,21 @@ namespace basalt::models::qwen4exp::serve {
 /// - `split_read`: a prompt read split over peer stages (`split_ready`) starts on card 0's Prefill as the head
 ///   stage; whether pool can have one is not established, so such a read stays on card 0.
 inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card_has_active_slot, bool copy_admission,
-                         bool has_image, bool slots_on_command_thread, bool split_read) {
-    if (enabled && slot_card >= 1 && card_ready && !card_has_active_slot && copy_admission && !has_image &&
-        !slots_on_command_thread && !split_read) return slot_card;
-    return 0;
+                         bool has_image, bool slots_on_command_thread, bool split_read,
+                         bool beside_enabled = false, bool beside_fits = false) {
+    if (!enabled || slot_card < 1 || !card_ready || !copy_admission || has_image || slots_on_command_thread ||
+        split_read) return 0;
+    if (!card_has_active_slot) return slot_card;
+    return beside_enabled &&
+           read_form_for(slot_card, true, beside_fits, false) == ReadForm::beside_own_arena ? slot_card : 0;
+}
+
+/// The chunk a card-1 beside read is PRICED at in the pick (A8c): `min(floor, cap, n rounded up to the 256 grid)`,
+/// never below 256 - `lend`'s own floor (its `max(256, ...)` of the biggest fitting chunk, prompt.cpp:254).  The pick
+/// passes its own `kBesideChunkFloor` and `read_cap()`; the cap floors at 256 as `lend`'s chunk does, and an
+/// empty prompt (n 0) is priced at the floor chunk too.
+inline int64_t beside_fit_tokens(int64_t n, int64_t floor, int64_t cap) {
+    return std::max<int64_t>(256, std::min({floor, cap, (n + 255) / 256 * 256}));
 }
 
 /// The lead card 0's book must hold over every other source to keep a read on card 0 (the default margin of
@@ -64,8 +94,8 @@ inline int64_t stay_margin(bool card0_decoding, int64_t margin) { return card0_d
 /// the gap the margin covers stands for the re-read worth avoiding (kCard0BookMargin).  The margin applies ONLY to
 /// this final comparison; no source's count changes by it.  The book is the one source tied to a card: a slot's
 /// session is copied to whichever card reads (request_restore.cpp's slot source) - true of the pairs this ships
-/// with, every pair of the two cards being a pair slot_copy_plan serves (read_card.hpp:101-114); a THIRD card's slot
-/// into a read on another non-zero card is refused there (line :113, and copy_from_slot passes the refusal on,
+/// with, every pair of the two cards being a pair slot_copy_plan serves (read_card.hpp:131-144); a THIRD card's slot
+/// into a read on another non-zero card is refused there (line :143, and copy_from_slot passes the refusal on,
 /// slots.cpp:486-490) - and the cache and the disk tier are restored into the read session on either card, so only
 /// a clearly longer start in card 0's book is a reason to read there.
 inline bool stays_on_card0(int64_t card0_book, int64_t card1_book, int64_t slots_best, int64_t cache_best,

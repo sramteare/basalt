@@ -114,7 +114,7 @@ int QfnRuntime::init_read_card(size_t ci) {
                            c, read_cards.size(), read_cards.capacity());
         return 1;
     }
-    // (c) the plan, from card 1's OWN cache and its own field order (compare prompt.cpp:489): its cache holds every
+    // (c) the plan, from card 1's OWN cache and its own field order (compare prompt.cpp:506): its cache holds every
     // layer, so lb 0 .. g.n_layers; first/first_now stay -1 until a loan is planned
     PfPart p{&r.st.cache, &r.st.ss, &r.st.sp, r.st.dev, 0, g.n_layers, -1, -1, 0, {}};
     const int64_t need = part_slots(p, o.prefill_chunk);

@@ -119,6 +119,29 @@ void QfnRequest::free_own(PfPart& p) {
     p.first_now = -1;   // laid out again at the next loan
 }
 
+// The own-buffer fit test for a read beside decoding slots.  A held region counts as free: a bigger one is
+// allocated only after the held one has gone back.  `lend` and the pick call this exact test.
+bool QfnRequest::own_chunk_fits(const PfPart& p, int64_t t, int dev, uint64_t* need_mib, uint64_t* free_mib,
+                                uint64_t* reserve_mib) const {
+    const uint64_t need = basalt::prefill::Prefill::bytes_needed(runtime_.g, *p.ses, t);
+    const uint64_t reserve = (uint64_t) std::max<int64_t>(0, runtime_.o.vram_reserve_mib) << 20;
+    const uint64_t own_floor = reserve + runtime_.kOwnHeadroom;
+    if (need_mib) *need_mib = need >> 20;
+    if (reserve_mib) *reserve_mib = own_floor >> 20;
+    if (need <= p.own_bytes) {   // the held region already holds this chunk
+        if (free_mib) *free_mib = p.own_bytes >> 20;
+        return true;
+    }
+    const basalt::core::OnDevice on(dev);
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();   // a refused read of the free memory: no chunk passes, the floor takes it
+        return false;
+    }
+    if (free_mib) *free_mib = ((uint64_t) free_b + p.own_bytes) >> 20;
+    return own_buffers_fit((uint64_t) free_b + p.own_bytes, own_floor, need);
+}
+
 // F2: a loan given back or a layout leaving its own region changes what card 0's round prologue blocks the
 // elastic-KV shrink on, exactly as `refill` leaves it: the flag is what `any_loan_out` says now, and a lift of
 // the shrink block wakes the worker (the K8b log stays with `refill`, which the read's end still runs)
@@ -212,18 +235,6 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // A read that never lends (`ReadCard::loan_fallback` = false): does the part's layout for `t` tokens still leave
     // the card's reserve and its headroom free?  The held region counts as free: a bigger one is allocated only
     // after the held one has gone back.
-    auto own_chunk_fits = [this](const PfPart& p, int64_t t) {
-        const uint64_t need = basalt::prefill::Prefill::bytes_needed(runtime_.g, *p.ses, t);
-        if (need <= p.own_bytes) return true;   // the held region already holds this chunk
-        const basalt::core::OnDevice on(rc_->dev);
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            (void) cudaGetLastError();   // a refused read of the free memory: no chunk passes, the floor takes it
-            return false;
-        }
-        const uint64_t reserve = (uint64_t) std::max<int64_t>(0, runtime_.o.vram_reserve_mib) << 20;
-        return own_buffers_fit((uint64_t) free_b + p.own_bytes, reserve + runtime_.kOwnHeadroom, need);
-    };
     // this card's read lends no cache slot: its chunk is the loan cap's, then it shrinks only until its buffers fit
     const bool never_lends = !rc_->loan_fallback && rc_->parts->size() == 1;
     if (loan_lim != std::numeric_limits<int64_t>::max() && !rc_->parts->empty() && (*rc_->parts)[0].first >= 0) {
@@ -241,7 +252,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             cap = std::min(cap, lc);
             if (never_lends) {   // it shrinks further only until its own buffers fit
                 const int64_t oc = std::max<int64_t>(256, engine_local::biggest_chunk(cap, [&](int64_t t) {
-                    return own_chunk_fits((*rc_->parts)[0], t);
+                    return own_chunk_fits((*rc_->parts)[0], t, rc_->dev);
                 }));
                 cap = std::min(cap, oc);
             }
@@ -352,10 +363,16 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
             if (!rc_->loan_fallback) {   // this card's read lends nothing: the chunk already shrank for its buffers,
                                          // and a card that cannot hold them ends the read instead of lending
-                // no read runs on a card that sets `loan_fallback` false yet (card 1's entry in `init_read_card`,
-                // pool_cards.cpp, does set it): this path is checked by reading and by the `no_room_verdict` test only
-                // the helper only names the two endings: nothing about the engine is pinned by its test until a
-                // card sets `loan_fallback` false
+                // reached only by a card-1 read BESIDE its decode (`card1_beside=1`, A8c): the block above needs
+                // `beside_` (:304), and for card 1 that is `card_slot_active(1)` (qfn_state.hpp:633,
+                // read_card.hpp:120-121).  Pre-A8c the pick sent a read to card 1 only while no card-1 slot was
+                // active (read_card.hpp:64) - and a slot turns active only later, in the request's own finish
+                // (program/serve/request_finish.cpp:166) - so a card-1 read never arrived here.  Card 1's entry
+                // sets `loan_fallback` false (init_read_card, pool_cards.cpp:177).  The pick screens this same
+                // fit before choosing the card (qfn_restore.cpp:120-122), so arriving here means the card lost
+                // the room before `lend` (the `oc` floor, :254), or its region malloc or relayout failed (:321,
+                // :342-347): this is that backstop, and it ends the read instead of lending - the pure verdict
+                // is pinned by the `no_room_verdict` test (loan_moves_test.cpp:241).
                 if (no_room_verdict(rc_->loan_fallback) == NoRoom::end_request) own_no_room = true;
                 e = "prefill: no room on the card for the buffers of a read beside its decoding slots";
                 return false;

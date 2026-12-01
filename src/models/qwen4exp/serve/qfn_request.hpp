@@ -217,6 +217,10 @@ private:
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);   // the memory a read beside the decoding slots holds its buffers in, given back
+    /// The own-buffer fit test a read beside decoding slots uses.  `t` is the chunk to price; `dev` the card to read
+    /// free memory from; optional out params report MiB values for the pick's log line.
+    bool own_chunk_fits(const PfPart& p, int64_t t, int dev, uint64_t* need_mib = nullptr,
+                        uint64_t* free_mib = nullptr, uint64_t* reserve_mib = nullptr) const;
     void loan_out_recompute();   // F2: `*rc_->loan_out` set to what `any_loan_out` says, the worker woken when it lifts
     int drain_stops_and_yield(int* stops = nullptr);   // serve queued BSTOP lines (counting them into `stops` when
                                                        // non-null) and return a queued BYIELD slot, or -1
