@@ -348,7 +348,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
             }
         }
         if (runtime_.logit_hash)   // the accepted rows' logits, per position (equality of the batch rows with these)
-            for (int t = 0; t <= a; ++t) basalt::log::raw("LH -1 %lld %016llx\n", (long long) (p + t), (unsigned long long) runtime_.row_hash(t));
+            for (int t = 0; t <= a; ++t) basalt::log::raw("LH -1 %lld %016llx\n", (long long) (p + t), (unsigned long long) runtime_.row_hash(runtime_.ver, t));
         if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
         if (tk_log != nullptr && tk_valid && !from_sfx && ppl == nullptr && req_temperature > 0.0) {
             std::vector<float> lg((size_t) runtime_.n_vocab);

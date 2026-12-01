@@ -172,7 +172,7 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
         card().times->bt_dr_acc += a;
         if (rt.logit_hash)
             for (int e = 0; e < kept[i]; ++e)
-                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
+                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(*card().ver, s.r0_ + e));
     }
     std::string err;
     const Clock::time_point c0 = Clock::now();

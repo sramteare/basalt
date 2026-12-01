@@ -687,7 +687,6 @@ private:
     bool commit_settle(SlotCard& c, std::string& e);
     BatchTimes bt{};   // card 0's round counters (a replica's are its PoolCardState's)
     bool logit_hash{};
-    std::vector<float> lh_buf{};
     bool batch_adapt{};
     int64_t ba_win{};
     int64_t ba_swaps{};
@@ -774,7 +773,8 @@ private:
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1,
                 bool may_park = true, int slot = -1, bool no_park = false);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e);
-    uint64_t row_hash(int t);
+    /// the FNV-1a hash of one row of head logits, read from the verifier `v` that ran the window holding row `t`
+    uint64_t row_hash(const basalt::core::Verifier& v, int t);
     bool kv_give_back(int64_t ss_keep, const basalt::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);
     std::vector<std::pair<double, int>> idle_list(const basalt::core::SessionState* s, bool any);
     int64_t park_idle(const basalt::core::SessionState* s, int64_t need, bool any, std::string& e);

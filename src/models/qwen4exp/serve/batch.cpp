@@ -8,12 +8,15 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-uint64_t QfnRuntime::row_hash(int t) {
-    lh_buf.resize((size_t) n_vocab);
-    if (!ver.copy_logits(t, lh_buf.data())) return 0;
+uint64_t QfnRuntime::row_hash(const basalt::core::Verifier& v, int t) {
+    // a card's slot rows are hashed on its worker, card 0's solo rows on the command thread: a thread_local buffer
+    // means two card workers never share one (in gpu-mode pool they read their own card's verifier)
+    thread_local std::vector<float> buf{};
+    buf.resize((size_t) n_vocab);
+    if (!v.copy_logits(t, buf.data())) return 0;
     uint64_t h = 1469598103934665603ull;
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(lh_buf.data());
-    for (size_t i = 0; i < lh_buf.size(); ++i) { h ^= w[i]; h *= 1099511628211ull; }
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(buf.data());
+    for (size_t i = 0; i < buf.size(); ++i) { h ^= w[i]; h *= 1099511628211ull; }
     return h;
 }
 
@@ -440,8 +443,8 @@ int QfnRuntime::init_batch() {
     }
     bt.reset();
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr (solo and batch alike); row_hash
-    // reads card 0's verifier, so pool mode keeps it off
-    logit_hash = !pool_mode && basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+    // reads the verifier of the row's own card, so gpu-mode pool is correct too (each card worker hashes its own card)
+    logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
 
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
