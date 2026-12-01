@@ -445,6 +445,176 @@ int warm_rows_check(const std::string& dir) {
     return g_fail ? 1 : 0;
 }
 
+// The pool's two card workers share ONE host PleTable. Two threads hammer that shared Direct table the way the
+// workers do - prefetch_rows then gather_batch on their own disjoint key ranges - so one thread's gather_batch
+// can be collecting and decoding from the ring's prefetch_raw outside the lock while the other's prefetch_rows
+// tries to take a ring slot (the ring_busy guard is what stops it). cache_rows = 0 makes every prefetch a
+// real read into prefetch_raw; the injected delay widens the claim-to-decode window. The mapped table is the
+// byte-exact reference: its gather_rows takes the Mmap branch (read_row only), which reads the mapped file and
+// writes nothing in the Impl, so calling it from both threads on one table is safe.
+int ring_race_check(const std::string& dir) {
+    constexpr uint32_t N = 20000;
+    constexpr int kIters = 2000;
+    const std::string path = dir + "/ple_ring_race_selftest.gguf";
+    std::mt19937 rng(5);
+    {
+        std::vector<uint8_t> b;
+        put<uint32_t>(b, 0x46554747u);   // "GGUF"
+        put<uint32_t>(b, 3);
+        put<uint64_t>(b, 1);             // tensors
+        put<uint64_t>(b, 0);             // metadata
+        const std::string name = "per_layer_token_embd.weight";
+        put<uint64_t>(b, name.size());
+        b.insert(b.end(), name.begin(), name.end());
+        put<uint32_t>(b, 2);
+        put<uint64_t>(b, k::PLE_HEAD_DIM);
+        put<uint64_t>(b, N);
+        put<uint32_t>(b, 8);             // Q8_0
+        put<uint64_t>(b, 0);
+        b.resize((b.size() + 31) / 32 * 32);
+        for (uint32_t r = 0; r < N; ++r)
+            for (int blk = 0; blk < k::PLE_HEAD_DIM / 32; ++blk) {
+                put<uint16_t>(b, (uint16_t) (0x2800 + rng() % 0x800));   // a finite scale
+                for (int i = 0; i < 32; ++i) put<uint8_t>(b, (uint8_t) rng());
+            }
+        std::ofstream(path, std::ios::binary).write((const char*) b.data(), (std::streamsize) b.size());
+    }
+    std::string err;
+    k::PleTable mm, direct;
+    k::PleIoOptions mo, dopt;
+    mo.mode = k::PleIo::Mmap;
+    dopt.cache_rows = 0;                               // every prefetch issues a real read into prefetch_raw
+    CHECK(mm.open(path, err, mo), "mmap open: %s", err.c_str());
+    CHECK(direct.open(path, err, dopt), "direct open: %s", err.c_str());
+    direct.set_injected_delay_us(200);                 // widens the window between claim and decode
+    std::atomic<int> mismatches{0};
+    const auto worker = [&](int t) {
+        std::mt19937 trng(t + 11);                     // disjoint key range per thread
+        std::string terr;
+        std::vector<uint32_t> rows(4 * k::PLE_N_HEADS);
+        std::vector<float> got(4 * k::NG_N_EMBD), want(4 * k::NG_N_EMBD);
+        for (int iter = 0; iter < kIters; ++iter) {
+            const size_t T = 1 + (size_t) (iter % 4);
+            for (size_t i = 0; i < T * k::PLE_N_HEADS; ++i)
+                rows[i] = t == 0 ? trng() % (N / 2) : N / 2 + trng() % (N / 2);
+            for (size_t j = 0; j < T; ++j) direct.prefetch_rows(rows.data() + j * k::PLE_N_HEADS);
+            if (!direct.gather_batch(rows.data(), T, got.data(), terr)) { ++mismatches; continue; }
+            if (!mm.gather_rows(rows.data(), T, want.data(), terr)) { ++mismatches; continue; }
+            if (std::memcmp(got.data(), want.data(), T * (size_t) k::NG_N_EMBD * sizeof(float)) != 0) ++mismatches;
+        }
+    };
+    std::thread th0(worker, 0), th1(worker, 1);
+    th0.join();
+    th1.join();
+    const int bad = mismatches.load();
+    mm.close();
+    direct.close();
+    std::filesystem::remove(path);
+    if (bad == 0) std::printf("PleTable ring race: OK (%d windows)\n", 2 * kIters);
+    else std::printf("PleTable ring race: FAILED (%d mismatches in %d windows)\n", bad, 2 * kIters);
+    return bad == 0 ? 0 : 1;
+}
+
+// The wait_prefetches variant of the hole: gather_batch's slow path (and prefetch_rows when the ring is full,
+// and issue()) claims EVERY ring ticket under ring_mu, sets n_prefetch = 0, and collects outside the lock.
+// Without marking the ring busy there too, another thread's prefetch_rows sees the empty ring, takes slot 0
+// and issues a fresh read into prefetch_raw[0] while the old claimed read into the same buffer is still in
+// flight - two reads, one buffer, and a stale one that lands last would overwrite the fresh row. Thread 0
+// works as in ring_race_check (prefetch + gather the same keys); thread 1 alternates prefetching 1..16 keys
+// with a gather_batch of DIFFERENT keys, which never matches the ring prefix and so always runs
+// wait_prefetches + gather_rows on the shared table.
+// This variant CANNOT fail on the unfixed code: the injected delay holds every completion until its own
+// issue time + delay and the reader's single worker releases them in that issue order, so a stale claimed
+// read always lands before a newer read into the same slot (measured: 0 mismatches in 3 x 4000 windows
+// without the ring_busy marking in wait_prefetches). It is kept as a concurrency stress test - ring_busy
+// stays balanced, and the gather_batch slow path + wait_prefetches on a shared table neither deadlock nor
+// hang - not as a regression test of the stale-write race.
+int ring_wait_race_check(const std::string& dir) {
+    constexpr uint32_t N = 20000;
+    constexpr int kIters = 2000;
+    const std::string path = dir + "/ple_ring_wait_race_selftest.gguf";
+    std::mt19937 rng(5);
+    {
+        std::vector<uint8_t> b;
+        put<uint32_t>(b, 0x46554747u);   // "GGUF"
+        put<uint32_t>(b, 3);
+        put<uint64_t>(b, 1);             // tensors
+        put<uint64_t>(b, 0);             // metadata
+        const std::string name = "per_layer_token_embd.weight";
+        put<uint64_t>(b, name.size());
+        b.insert(b.end(), name.begin(), name.end());
+        put<uint32_t>(b, 2);
+        put<uint64_t>(b, k::PLE_HEAD_DIM);
+        put<uint64_t>(b, N);
+        put<uint32_t>(b, 8);             // Q8_0
+        put<uint64_t>(b, 0);
+        b.resize((b.size() + 31) / 32 * 32);
+        for (uint32_t r = 0; r < N; ++r)
+            for (int blk = 0; blk < k::PLE_HEAD_DIM / 32; ++blk) {
+                put<uint16_t>(b, (uint16_t) (0x2800 + rng() % 0x800));   // a finite scale
+                for (int i = 0; i < 32; ++i) put<uint8_t>(b, (uint8_t) rng());
+            }
+        std::ofstream(path, std::ios::binary).write((const char*) b.data(), (std::streamsize) b.size());
+    }
+    std::string err;
+    k::PleTable mm, direct;
+    k::PleIoOptions mo, dopt;
+    mo.mode = k::PleIo::Mmap;
+    dopt.cache_rows = 0;
+    dopt.max_inflight = 16;                              // PleIoOptions::max_inflight >= 4: several reads outstanding at once (the injected delay still releases them in issue order)
+    CHECK(mm.open(path, err, mo), "mmap open: %s", err.c_str());
+    CHECK(direct.open(path, err, dopt), "direct open: %s", err.c_str());
+    direct.set_injected_delay_us(200);
+    std::atomic<int> mismatches{0};
+    const auto gather_and_compare = [&](std::mt19937& trng, bool low_half, std::string& terr) {
+        std::vector<uint32_t> rows(4 * k::PLE_N_HEADS);
+        std::vector<float> got(4 * k::NG_N_EMBD), want(4 * k::NG_N_EMBD);
+        const size_t T = 1 + (size_t) (trng() % 4);
+        for (size_t i = 0; i < T * k::PLE_N_HEADS; ++i)
+            rows[i] = low_half ? trng() % (N / 2) : N / 2 + trng() % (N / 2);
+        if (!direct.gather_batch(rows.data(), T, got.data(), terr)) { ++mismatches; return; }
+        if (!mm.gather_rows(rows.data(), T, want.data(), terr)) { ++mismatches; return; }
+        if (std::memcmp(got.data(), want.data(), T * (size_t) k::NG_N_EMBD * sizeof(float)) != 0) ++mismatches;
+    };
+    const auto worker0 = [&]() {                            // the step-2 worker: prefetch, then gather the SAME keys (fast path)
+        std::mt19937 trng(11);
+        std::string terr;
+        std::vector<uint32_t> rows(4 * k::PLE_N_HEADS);
+        std::vector<float> got(4 * k::NG_N_EMBD), want(4 * k::NG_N_EMBD);
+        for (int iter = 0; iter < kIters; ++iter) {
+            const size_t T = 1 + (size_t) (iter % 4);
+            for (size_t i = 0; i < T * k::PLE_N_HEADS; ++i) rows[i] = trng() % (N / 2);
+            for (size_t j = 0; j < T; ++j) direct.prefetch_rows(rows.data() + j * k::PLE_N_HEADS);
+            if (!direct.gather_batch(rows.data(), T, got.data(), terr)) { ++mismatches; continue; }
+            if (!mm.gather_rows(rows.data(), T, want.data(), terr)) { ++mismatches; continue; }
+            if (std::memcmp(got.data(), want.data(), T * (size_t) k::NG_N_EMBD * sizeof(float)) != 0) ++mismatches;
+        }
+    };
+    const auto worker1 = [&]() {                            // drives wait_prefetches: gather keys DIFFERENT from the prefetched
+        std::mt19937 trng(12);
+        std::string terr;
+        std::vector<uint32_t> key(k::PLE_N_HEADS);
+        for (int iter = 0; iter < kIters; ++iter) {
+            const int P = 1 + (int) (trng() % 16);          // 1..16 prefetched keys, up to a full ring
+            for (int p = 0; p < P; ++p) {
+                for (int h = 0; h < k::PLE_N_HEADS; ++h) key[h] = N / 2 + trng() % (N / 2);
+                direct.prefetch_rows(key.data());
+            }
+            gather_and_compare(trng, false, terr);          // fresh random keys: no ring prefix can match
+        }
+    };
+    std::thread th0(worker0), th1(worker1);
+    th0.join();
+    th1.join();
+    const int bad = mismatches.load();
+    mm.close();
+    direct.close();
+    std::filesystem::remove(path);
+    if (bad == 0) std::printf("PleTable ring wait race: OK (%d windows)\n", 2 * kIters);
+    else std::printf("PleTable ring wait race: FAILED (%d mismatches in %d windows)\n", bad, 2 * kIters);
+    return bad == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -479,8 +649,10 @@ int main(int argc, char** argv) {
         const int q8 = q8_decode_check();
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
+        const int ring = ring_race_check(dir);
+        const int ringw = ring_wait_race_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r170 != 0 ? r170 : r320 != 0 ? r320 : r176 != 0 ? r176
-               : q8 != 0 ? q8 : bf16 != 0 ? bf16 : warm;
+               : q8 != 0 ? q8 : bf16 != 0 ? bf16 : warm != 0 ? warm : ring != 0 ? ring : ringw;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

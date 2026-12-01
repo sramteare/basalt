@@ -126,10 +126,22 @@ struct PleTable::Impl {
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     static constexpr size_t kMaxPrefetch = 16;
     size_t n_prefetch = 0;
+    int ring_busy = 0;   // the number of callers that claimed ring tickets and are collecting them (and, for gather_batch, decoding prefetch_raw) outside the lock; prefetch_rows takes no slot while it is > 0, since a claimed ticket's read may still write its prefetch_raw slot (the pool's two card workers share this table)
     basalt::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
+    // RAII for ring_busy, shared by gather_batch and wait_prefetches: each increments it under ring_mu next to
+    // its ticket claim; the destructor decrements it under ring_mu on every path out, throws included.
+    struct RingBusyGuard {
+        Impl* impl;
+        bool armed;
+        ~RingBusyGuard() {
+            if (!armed) return;
+            std::lock_guard<std::mutex> lk(impl->ring_mu);
+            --impl->ring_busy;
+        }
+    };
     void decode(const uint8_t* row, float* out160) const {
         switch (fmt) {
         case PleFormat::Q5_0:
@@ -273,7 +285,9 @@ void PleTable::wait_prefetches() {
         n = impl_->n_prefetch;
         std::memcpy(claimed, impl_->prefetch_tickets, n * sizeof(claimed[0]));
         impl_->n_prefetch = 0;
+        if (n > 0) ++impl_->ring_busy;    // the claimed tickets' reads may still land in their prefetch_raw slots
     }
+    const Impl::RingBusyGuard busy_guard{impl_, n > 0};
     std::string dummy;
     for (size_t i = 0; i < n; ++i) (void) impl_->reader.collect(claimed[i], dummy);
 }
@@ -283,6 +297,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
     for (;;) {
         {
             std::lock_guard<std::mutex> lk(impl_->ring_mu);
+            if (impl_->ring_busy > 0) return;    // a gather_batch or wait_prefetches is collecting claimed tickets outside the lock; their reads may still write prefetch_raw; this is only a hint
             for (size_t i = 0; i < impl_->n_prefetch; ++i)
                 if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
             if (impl_->n_prefetch < Impl::kMaxPrefetch) {
@@ -407,8 +422,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     }
     // Fast path: the requested tokens are exactly the in-flight prefetches, so collect those instead of issuing
     // a second request. The tickets are claimed under the lock and collected outside it.
+    // Scope guard: once the ring is claimed, the collect + decode below touch prefetch_raw outside the lock, so
+    // the ring_busy increment made next to the claim is undone under ring_mu on every path out (both the
+    // collect-failure return and the decode return, and any throw).
     basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
     size_t n_claimed = 0;
+    bool ring_claimed = false;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
@@ -420,9 +439,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 n_claimed = impl_->n_prefetch;
                 std::memcpy(claimed, impl_->prefetch_tickets, n_claimed * sizeof(claimed[0]));
                 impl_->n_prefetch = 0;
+                ++impl_->ring_busy;
+                ring_claimed = true;
             }
         }
     }
+    const Impl::RingBusyGuard ring_guard{impl_, ring_claimed};
     if (n_claimed > 0) {
         bool ok = true;
         for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err) && ok;
