@@ -73,8 +73,69 @@ void QfnRequest::pick_read_card() {
                                 // workers clear it, batch_round.cpp:315, batch.cpp:95): no hold needed to read it (a
                                 // hold would wait for a card-1 round only to choose card 0)
     if (enabled && card_ready && slot_cd >= 1) active_slot = runtime_.card_slot_active(slot_cd);
+    const bool beside_enabled = enabled && basalt::core::exp_flag("card1_beside", 0) == 1;
+    bool beside_fits = false;
+    if (beside_enabled && card_ready && slot_cd >= 1 && copy_admission && !geni && !runtime_.batch_on_here() &&
+        !runtime_.split_ready && active_slot) {   // card_ready already implies slot_cd is a read_cards index
+        ReadCard& cand = runtime_.read_cards[(size_t) slot_cd];
+        if (cand.parts != nullptr && !cand.parts->empty() && (*cand.parts)[0].first >= 0) {
+            // no CardHold: card 1's worker writes nothing the fit reads, and the only figure card 0's worker can
+            // move here is `read_cap` (below) - a cap `lend` re-reads, so a moved figure never reaches correctness.
+            // The part's `ses`/`dev`, the entry's `dev` too (the pick passes `cand.dev`) and the parts vector exist
+            // only from init_read_card (pool_cards.cpp:119/149/157/165); the part's `first` is set ONCE there
+            // (pool_cards.cpp:128): init_prompt (prompt.cpp:572/590/690) and relend (memory.cpp:34) write only
+            // card 0's `pf_parts`, never this part.  Its `own_bytes` only on this very thread (lend
+            // prompt.cpp:323, free_own prompt.cpp:117, at_exit qfn_commands.cpp:338); g and o.vram_reserve_mib are
+            // load-time (qfn_runtime.hpp:40, cache_size.cpp:183).  What Prefill::bytes_needed reads of the
+            // session is start-only too: `qsa_primary()` (-> `qsa_ord0`, decode/session.cpp:88/278) and the
+            // primary QsaState's `max_cells` (prefill/layout.cpp:389) plus the staged-pool fields
+            // `kv_mode`/`n_pages`/`kv_q4`/`kv_int8` (prefill/layout.cpp:56-66), written only by a session layout -
+            // `qsa_state_init` (decode/layer.cpp:485-499/584-585, called at decode/session.cpp:110) or the
+            // prompt carve (decode/layer.cpp:730-738/760-761, decode/session.cpp:285) - and this part's session
+            // (`r.st.ss`, pool_cards.cpp:119) is laid out once at load (sessions.cpp:339);  Prefill's init and
+            // relayout only READ them (carve, prefill/layout.cpp:260).  The ONE figure here that can move is
+            // `read_cap`: it is the load-time lambda (load/prompt_split.cpp:138-140, kept as runtime_.read_cap,
+            // qfn_runtime.hpp:87 / load/prompt_split.cpp:315) reading `o.prefill_chunk`, which card 0's worker rewrites
+            // in relend (memory.cpp:35), reached from the round prologue's kv_fit (kv.cpp:414, batch.cpp:79) -
+            // card 0's round only, round_prologue answers for other cards at batch.cpp:26 - so it can change
+            // between this pick and `lend`.  The pick uses it as a cap and nothing else: `lend` reads it the same
+            // way, under card 1's hold only, which does not stop card 0's worker either (prompt.cpp:207,219), and
+            // re-prices its chunk from it there (prompt.cpp:249-258), so a moved figure costs this pick's choice
+            // and log, never `lend`'s correctness.  A hold would wait a card-1 round for none of it.
+            // the figures are computed with the decoding ring depth set, and the log line waits until the scope
+            // below ends and the depth is restored: a log call must not sit inside the window that changes it
+            uint64_t need_mib = 0, free_mib = 0, reserve_mib = 0;
+            int64_t fit_tokens = 0, biggest = 0;
+            {
+                basalt::prefill::Prefill::set_ring_depth(runtime_.kRingDecoding);
+                // RestoreRing takes the depth back to prompt.cpp's kFullRing (prompt.cpp:10, file-local there), the
+                // depth an idle-card layout wants - restored the moment the figures are computed
+                struct RestoreRing {
+                    ~RestoreRing() { basalt::prefill::Prefill::set_ring_depth(1 << 20); }
+                } restore_ring;
+                // the chunk worth pricing: read_card.hpp's beside_fit_tokens - `lend`'s figure kBesideChunkFloor,
+                // capped by the read cap and by the FULL prompt length rounded up to the 256 grid, never below 256
+                // (n is set by parse before restore runs, request.cpp:25,27 / request_parse.cpp:148; how much of
+                // it is reused is decided later, so it cannot be subtracted here)
+                fit_tokens = beside_fit_tokens(n, runtime_.kBesideChunkFloor, runtime_.read_cap());
+                beside_fits = own_chunk_fits((*cand.parts)[0], fit_tokens, cand.dev, &need_mib, &free_mib,
+                                             &reserve_mib);
+                // the largest chunk of the read's own that fits, as `lend` sizes one (prompt.cpp:254-256) but
+                // floored at 0, not at its max(256, ...): 0 in the log means even the smallest chunk finds no
+                // room
+                biggest = engine_local::biggest_chunk(runtime_.read_cap(), [&](int64_t t) {
+                    return own_chunk_fits((*cand.parts)[0], t, cand.dev);
+                });
+            }
+            basalt::log::info("basalt serve", "card1 beside read: a %lld-token chunk needs %llu MiB, free %llu MiB, "
+                                              "reserve+headroom %llu MiB, largest chunk that fits %lld -> %s",
+                              (long long) fit_tokens, (unsigned long long) need_mib, (unsigned long long) free_mib,
+                              (unsigned long long) reserve_mib, (long long) biggest,
+                              beside_fits ? "reads on CUDA1" : "does not fit: reads on CUDA0");
+        }
+    }
     const int chosen = read_card_for(slot_cd, enabled, card_ready, active_slot, copy_admission, geni,
-                                     runtime_.batch_on_here(), runtime_.split_ready);
+                                     runtime_.batch_on_here(), runtime_.split_ready, beside_enabled, beside_fits);
     rc_ = &runtime_.read_cards[(size_t) chosen];
     if (chosen != 0) {
         // A conversation read on card 0 lives in CARD 0's book: if only that book holds this prompt's start, the read
@@ -103,7 +164,7 @@ void QfnRequest::pick_read_card() {
                     card0_book = (int64_t) c.ids.size();
         }
         // card 1's book on the shelf, read WITHOUT loading it (D1): while book_card is 0 its entry holds it
-        // (read_books, qfn_state.hpp:608; load_book leaves the loaded card's slot empty, read_card.hpp:109-120)
+        // (read_books, qfn_state.hpp:608; load_book, read_card.hpp:151-157, leaves the loaded card's slot empty)
         const int64_t card1_book = shelf_best(runtime_.read_books[(size_t) chosen]);
         // the RAM tier: reachable from either card, so it never keeps the read on card 0; it only competes.  best()
         // is const and scans without side effects (conversation_cache.hpp:382-396), so a second call is safe (D3)
@@ -114,8 +175,8 @@ void QfnRequest::pick_read_card() {
         const int64_t disk_best = runtime_.disk.enabled()
             ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec).tokens
             : 0;   // :201-202
-        // the stay margin: card 0's book must lead every other source by MORE than this (read_card.hpp:47-80;
-        // read once like prompt_read.cpp:39's card1_read_chunk)
+        // the stay margin (read_card.hpp:77-104, kCard0BookMargin and stays_on_card0): card 0's book must lead
+        // every other source by MORE than this (read once like prompt_read.cpp:39's card1_read_chunk)
         static const int64_t margin = (int64_t) basalt::core::exp_flag("card0_book_margin", kCard0BookMargin);
         // A7f (percard-g1 review S1): the margin is the price of reading BESIDE card 0's decode (read_card.hpp's
         // stay_margin): while no card 0 slot is active there is no decode to avoid and the price is 0 - card 0's
@@ -137,7 +198,7 @@ void QfnRequest::pick_read_card() {
         int64_t slots_best = 0;   // EVERY slot's start this read could copy, counted as request_restore.cpp:168-186
         // counts it: the same conditions, the same hold.  Not only the chosen card's: a card-1 read can take a
         // card-0 slot's start by a staged copy - slot_copy_plan(read 1, slot 0, slot -> read) is staged
-        // (read_card.hpp:101-114, refusing return :113) and copy_from_slot serves it (slots.cpp:481-490, the plan at
+        // (read_card.hpp:131-144, refusing return :143) and copy_from_slot serves it (slots.cpp:481-490, the plan at
         // :485) - and a DECODING slot's checkpoints count too: the K/V before a checkpoint never changes
         // (request_restore.cpp:166-167), restore captures a decoding slot under its card's hold (:303, ck_local
         // at :312) and copies up to the checkpoint (hold_slot saves the K/V `upto` its ids, slots.cpp:455 and

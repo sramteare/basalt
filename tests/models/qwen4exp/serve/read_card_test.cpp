@@ -8,7 +8,8 @@
 // refused pairs, both directions.  And the stay rule (`stays_on_card0`): a read sent to another card comes back to
 // card 0 only when card 0's read session's book leads the chosen card's book, the idle slots, the conversation cache
 // and the disk tier by MORE than the margin, and the stay margin (`stay_margin`): that margin is paid only while
-// card 0 decodes.  Host only.
+// card 0 decodes.  And the beside fit size (`beside_fit_tokens`): min(floor, cap, n rounded up to 256), never below
+// 256.  Host only.
 #include "models/qwen4exp/serve/read_card.hpp"
 
 #include <algorithm>
@@ -16,13 +17,16 @@
 #include <initializer_list>
 #include <vector>
 
+using basalt::models::qwen4exp::serve::beside_fit_tokens;
 using basalt::models::qwen4exp::serve::defers_checkpoint;
 using basalt::models::qwen4exp::serve::group_runs;
 using basalt::models::qwen4exp::serve::lend_cpu_pool;
 using basalt::models::qwen4exp::serve::load_book;
 using basalt::models::qwen4exp::serve::read_beside_for;
 using basalt::models::qwen4exp::serve::read_card_for;
+using basalt::models::qwen4exp::serve::read_form_for;
 using basalt::models::qwen4exp::serve::read_loan_first;
+using basalt::models::qwen4exp::serve::ReadForm;
 using basalt::models::qwen4exp::serve::SlotCopy;
 using basalt::models::qwen4exp::serve::slot_copy_plan;
 using basalt::models::qwen4exp::serve::slot_scan_needed;
@@ -84,6 +88,79 @@ int main() {
                   msg);
         }
     }
+    // A8c beside pick: an active slot is refused unless card1_beside is on AND its own buffers fit; every other
+    // condition stays exactly as strong as it was for a card without an active slot
+    {
+        struct BesideRow {
+            int slot_card;
+            bool enabled, card_ready, card_has_active_slot, copy_admission, has_image;
+            bool slots_on_command_thread, split_read, beside_enabled, beside_fits;
+            int want;
+            const char* why;
+        };
+        const BesideRow rows[] = {
+            {1, true, true, true, true, false, false, false, true, true, 1,
+             "active card-1 slot, beside on, fits: card 1 reads it"},
+            {2, true, true, true, true, false, false, false, true, true, 2,
+             "active card-2 slot, beside on, fits: that card reads it"},
+            {1, true, true, true, true, false, false, false, false, true, 0,
+             "active card-1 slot, beside off: card 0 reads it"},
+            {1, true, true, true, true, false, false, false, true, false, 0,
+             "active card-1 slot, beside on, no fit: card 0 reads it"},
+            {1, true, true, false, true, false, false, false, false, false, 1,
+             "inactive card-1 slot, beside off: unchanged card-1 read"},
+            {1, true, true, false, true, false, false, false, true, false, 1,
+             "inactive card-1 slot, beside on, no fit: still card 1 reads it (the fit only prices an ACTIVE slot)"},
+            {1, false, true, false, true, false, false, false, true, true, 0,
+             "card1_reads off: card 0 reads it even beside with fit"},
+            {1, true, false, false, true, false, false, false, true, true, 0,
+             "read card absent: card 0 reads it even beside with fit"},
+            {1, true, true, true, false, false, false, false, true, true, 0,
+             "not copy admission: card 0 reads it even beside with fit"},
+            {1, true, true, true, true, true, false, false, true, true, 0,
+             "images: card 0 reads it even beside with fit"},
+            {1, true, true, true, true, false, true, false, true, true, 0,
+             "slots on command thread: card 0 reads it even beside with fit"},
+            {1, true, true, true, true, false, false, true, true, true, 0,
+             "split read: card 0 reads it even beside with fit"},
+            {0, true, true, true, true, false, false, false, true, true, 0,
+             "slot already on card 0: card 0 reads it beside or not"},
+            {-1, true, true, false, true, false, false, false, true, true, 0,
+             "no slot (-1): card 0 reads it beside or not"},
+        };
+        for (const BesideRow& r : rows) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "slot_card %d, active %d, beside %d, fit %d -> %d: %s", r.slot_card,
+                          r.card_has_active_slot ? 1 : 0, r.beside_enabled ? 1 : 0, r.beside_fits ? 1 : 0, r.want,
+                          r.why);
+            check(read_card_for(r.slot_card, r.enabled, r.card_ready, r.card_has_active_slot, r.copy_admission,
+                                 r.has_image, r.slots_on_command_thread, r.split_read, r.beside_enabled,
+                                 r.beside_fits) == r.want,
+                  msg);
+        }
+    }
+    // ---- beside_fit_tokens (A8c): the chunk the pick prices - min(floor, cap, n rounded up to 256), never below
+    // 256 (lend's own floor, prompt.cpp:254)
+    {
+        const int64_t big_cap = (int64_t) 1 << 40;
+        const struct { int64_t n, floor, cap, want; const char* why; } rows[] = {
+            {0, 4096, big_cap, 256, "n 0: priced at 256, lend's floor, not 0"},
+            {1, 4096, big_cap, 256, "n 1: rounds up to the 256 grid"},
+            {256, 4096, big_cap, 256, "n 256: already on the grid"},
+            {257, 4096, big_cap, 512, "n 257: rounds up to 512"},
+            {4096, 4096, big_cap, 4096, "n 4096: the floor itself"},
+            {5000, 4096, big_cap, 4096, "n 5000: the floor caps it below the rounded 5120"},
+            {5000, 4096, 2048, 2048, "n 5000, cap 2048: the read cap cuts under the floor"},
+            {5000, 4096, 100, 256, "cap 100: still never below 256"},
+        };
+        for (const auto& t : rows) {
+            char msg[200];
+            std::snprintf(msg, sizeof(msg), "beside_fit_tokens(%lld, floor %lld, cap %lld) -> %lld: %s",
+                          (long long) t.n, (long long) t.floor, (long long) t.cap, (long long) t.want, t.why);
+            check(beside_fit_tokens(t.n, t.floor, t.cap) == t.want, msg);
+        }
+    }
     // the beside rule: card 0 answers with its own rule for both values of `card_active`; cards 1 and 2 answer with
     // `card_active` for both values of `card0_rule`
     for (const bool card0_rule : {false, true}) {
@@ -102,6 +179,39 @@ int main() {
                               card0_rule ? 1 : 0, card_active ? 1 : 0, card_active ? 1 : 0);
                 check(read_beside_for(card, card0_rule, card_active) == card_active, msg);
             }
+        }
+    }
+    // ---- read_form_for: c334eaf2's pure layout rule - alone_loan not beside; beside_own_arena beside with room;
+    // beside with no room card 0 may fall through to a loan only when allowed, card 1 refuses.  All card 0/1 combos.
+    {
+        const auto name = [](ReadForm f) {
+            return f == ReadForm::alone_loan
+                       ? "alone_loan"
+                       : f == ReadForm::beside_own_arena ? "beside_own_arena" : "refuse";
+        };
+        const struct { int card; bool beside, arena_fits, loan_allowed_beside; ReadForm want; } rows[] = {
+            {0, false, false, false, ReadForm::alone_loan},
+            {0, false, false, true, ReadForm::alone_loan},
+            {0, false, true, false, ReadForm::alone_loan},
+            {0, false, true, true, ReadForm::alone_loan},
+            {0, true, false, false, ReadForm::refuse},
+            {0, true, false, true, ReadForm::alone_loan},
+            {0, true, true, false, ReadForm::beside_own_arena},
+            {0, true, true, true, ReadForm::beside_own_arena},
+            {1, false, false, false, ReadForm::alone_loan},
+            {1, false, false, true, ReadForm::alone_loan},
+            {1, false, true, false, ReadForm::alone_loan},
+            {1, false, true, true, ReadForm::alone_loan},
+            {1, true, false, false, ReadForm::refuse},
+            {1, true, false, true, ReadForm::refuse},
+            {1, true, true, false, ReadForm::beside_own_arena},
+            {1, true, true, true, ReadForm::beside_own_arena},
+        };
+        for (const auto& t : rows) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "read_form_for(%d, beside %d, fit %d, loan %d) -> %s", t.card,
+                          t.beside ? 1 : 0, t.arena_fits ? 1 : 0, t.loan_allowed_beside ? 1 : 0, name(t.want));
+            check(read_form_for(t.card, t.beside, t.arena_fits, t.loan_allowed_beside) == t.want, msg);
         }
     }
     // ---- load_book: the read cards' conversation books, one per card on a shelf, `current` the loaded card's
