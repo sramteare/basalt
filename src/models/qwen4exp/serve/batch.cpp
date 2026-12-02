@@ -496,6 +496,16 @@ int QfnRuntime::init_batch() {
             basalt::log::info("basalt serve", "pool: card 0 worker off: %s", why0);
         }
     }
+    // pool_solo=1: name once at start-up the card conditions lone_solo (serve/slot_session.cpp:73) would miss;
+    // card 0's skipped capture is already logged where it happens (serve/verify.cpp:222-226). Nothing on when all hold.
+    if (pool_mode && basalt::core::exp_flag("pool_solo", 0) >= 1)
+        for (const SlotCard& c : cards) {
+            const char* why = c.views == nullptr || !c.solo_ready ? "views not captured"
+                              : !batch_spec ? "batch_spec off" : nullptr;
+            if (why != nullptr)
+                basalt::log::info("basalt serve", "pool: CUDA%d: pool_solo: the solo path cannot run on this card (%s)",
+                                  c.dev, why);
+        }
     return 0;
 }
 

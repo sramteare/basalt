@@ -512,7 +512,7 @@ int ring_race_check(const std::string& dir) {
     std::filesystem::remove(path);
     if (bad == 0) std::printf("PleTable ring race: OK (%d windows)\n", 2 * kIters);
     else std::printf("PleTable ring race: FAILED (%d mismatches in %d windows)\n", bad, 2 * kIters);
-    return bad == 0 ? 0 : 1;
+    return bad == 0 && g_fail == 0 ? 0 : 1;   // a failed CHECK (g_fail) must not return 0 either
 }
 
 // The wait_prefetches variant of the hole: gather_batch's slow path (and prefetch_rows when the ring is full,
@@ -612,7 +612,7 @@ int ring_wait_race_check(const std::string& dir) {
     std::filesystem::remove(path);
     if (bad == 0) std::printf("PleTable ring wait race: OK (%d windows)\n", 2 * kIters);
     else std::printf("PleTable ring wait race: FAILED (%d mismatches in %d windows)\n", bad, 2 * kIters);
-    return bad == 0 ? 0 : 1;
+    return bad == 0 && g_fail == 0 ? 0 : 1;   // a failed CHECK (g_fail) must not return 0 either
 }
 
 }  // namespace

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <stdexcept>
 #include "basalt/log.hpp"
@@ -120,6 +121,10 @@ struct PleTable::Impl {
     // wait or an SSD read. The ring and the slot belong to the decode path; the prompt path uses `gather_rows`.
     std::mutex ring_mu;
     basalt::ngram::PleReader::Ticket ticket;
+    // the single-token slot's owner: the thread of the first `issue` caller, recorded under ring_mu. The slot
+    // (ticket, pending, rows, raw) is not safe for two threads (collect decodes `raw` outside ring_mu; Mmap mode
+    // overwrites `rows`), so issue/collect from another thread log an error and return false (loud check, not a guard).
+    std::thread::id slot_owner{};   // the default id: no thread, never returned by get_id()
     bool pending = false;
     bool locked = false;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -359,6 +364,12 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 bool PleTable::issue(const uint32_t* rows16) {
     wait_prefetches();
     std::lock_guard<std::mutex> lk(impl_->ring_mu);
+    const std::thread::id me = std::this_thread::get_id();
+    if (impl_->slot_owner == std::thread::id()) impl_->slot_owner = me;   // the first issue's caller owns the slot
+    else if (impl_->slot_owner != me) {
+        basalt::log::error("basalt", "PleTable::issue: the single-token slot belongs to another thread");
+        return false;
+    }
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
         if (impl_->pending) return false;              // one token in flight per table
@@ -374,6 +385,11 @@ bool PleTable::collect(float* out2560, std::string& err) {
     basalt::ngram::PleReader::Ticket t;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
+        if (impl_->slot_owner != std::thread::id() && impl_->slot_owner != std::this_thread::get_id()) {
+            err = "PleTable::collect: the single-token slot belongs to another thread";
+            basalt::log::error("basalt", "PleTable::collect: the single-token slot belongs to another thread");
+            return false;
+        }
         if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
         impl_->pending = false;
         t = impl_->ticket;
