@@ -1594,6 +1594,13 @@ foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file
   set_tests_properties(platform_${_t} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# the gpu-mode pool fallback's CPU-testable parts: the argv rewrite, the target choice and the start-env restore.
+add_executable(pool_fallback_test tests/platform/pool_fallback_test.cpp)
+target_link_libraries(pool_fallback_test PRIVATE platform)
+basalt_embed_manifest(pool_fallback_test)
+basalt_cpu_test(NAME pool_fallback_test COMMAND pool_fallback_test)
+set_tests_properties(pool_fallback_test PROPERTIES TIMEOUT 60)
+
 # the engine's load lines condensed for basalt-bench: lines, throttling, terminal mode (CPU only)
 add_executable(load_summary_test tests/program/load_summary_test.cpp)
 target_link_libraries(load_summary_test PRIVATE engine_session warnings)

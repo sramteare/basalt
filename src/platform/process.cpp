@@ -9,7 +9,9 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <string>
 #include <vector>
@@ -556,6 +558,103 @@ int exec_replacing(const std::vector<std::string>& argv) {
     std::vector<char*> av = c_argv(args);
     execvp(args[0].c_str(), av.data());
     return -1;   // errno says why, and it is the caller's message
+#endif
+}
+
+namespace {
+// the start state a re-exec has to restore: which cards the process was given, in which order, with which CUDA
+// loader, as they were before the run overwrote them. An unset entry stays unset, since a variable the user did
+// not set must not appear in the new image either.
+struct StartState {
+    std::vector<std::string> argv;
+    std::string val[3];
+    bool was_set[3] = {false, false, false};
+    bool saved = false;
+};
+StartState g_start;
+const char* const k_start_env[3] = {"CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "CUDA_MODULE_LOADING"};
+}  // namespace
+
+void unset_env(const char* name) {
+#if defined(_WIN32)
+    _putenv((std::string(name) + "=").c_str());
+#else
+    unsetenv(name);
+#endif
+}
+
+void save_start(int argc, char** argv) {
+    g_start.argv.assign(argv, argv + (argc > 0 ? argc : 0));
+    for (int i = 0; i < 3; ++i) {
+        const char* v = std::getenv(k_start_env[i]);
+        g_start.was_set[i] = v != nullptr;
+        g_start.val[i] = v ? v : "";
+    }
+    g_start.saved = true;
+}
+
+const std::vector<std::string>& start_argv() { return g_start.argv; }
+
+void restore_start_env() {
+    if (!g_start.saved) return;
+    for (int i = 0; i < 3; ++i)
+        if (g_start.was_set[i]) set_env(k_start_env[i], g_start.val[i]);
+        else unset_env(k_start_env[i]);
+}
+
+std::vector<std::string> replace_arg_value(std::vector<std::string> argv, const std::string& flag,
+                                           const std::string& value) {
+    for (size_t i = 0; i + 1 < argv.size(); ++i)
+        if (argv[i] == flag) argv[i + 1] = value;
+    return argv;
+}
+
+const char* pool_fallback_decide(const PoolFit& f) {
+    if (!f.eligible) return nullptr;   // the gate fails for reasons a fallback cannot fix
+    if (f.held0 == f.all && f.held1 == f.all) return nullptr;   // the gate passes as it is
+    if (f.held0 == f.all) return "split";   // peer would refuse a card that holds nothing
+    // near fit: pool's card 0 reserves room peer's card 0 does not, so peer's card 0 would likely hold every
+    // expert and refuse anyway - go to split right away rather than pay for a third load
+    if (f.missing0_bytes <= f.pool_only0_bytes + (int64_t(256) << 20)) return "split";
+    return "peer";
+}
+
+bool reexec_self(const std::vector<std::string>& argv, std::string& err) {
+#if defined(__linux__)
+    // the three variables as they are RIGHT NOW: a failed execv must leave the process exactly as the caller
+    // found it, not as save_start saw it - the run may have set its own values since (select_gpus, startup)
+    std::string cur[3];
+    bool cur_set[3];
+    for (int i = 0; i < 3; ++i) {
+        const char* v = std::getenv(k_start_env[i]);
+        cur_set[i] = v != nullptr;
+        cur[i] = v ? v : "";
+    }
+    restore_start_env();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::vector<std::string> args = argv;
+    std::vector<char*> av = c_argv(args);
+    ::execv("/proc/self/exe", av.data());
+    const int e = errno;
+    for (int i = 0; i < 3; ++i)
+        if (cur_set[i]) set_env(k_start_env[i], cur[i]);
+        else unset_env(k_start_env[i]);
+    err = std::strerror(e);
+    return false;
+#else
+    (void) argv;
+    (void) err;
+    err = "not supported on this platform";
+    return false;
+#endif
+}
+
+bool can_reexec() {
+#if defined(__linux__)
+    return true;
+#else
+    return false;
 #endif
 }
 

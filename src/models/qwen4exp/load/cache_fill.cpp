@@ -1,6 +1,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/process.hpp"
 #include "context.hpp"
+
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -214,6 +217,83 @@ int cache_fill(Context& context) {
     // only splits it into `profile_all` (whole) + `profile` (CUDA0's share) when multi_gpu, never for the pool.
     // The replica's experts are NOT added to `cache_fill_bytes`: card 0's CPU path still needs every expert card 0
     // does not hold in RAM.
+    // gpu-mode pool: the card workers run only when every expert is resident on BOTH cards (pool_worker_gate,
+    // serve/pool_cards.cpp).  When the gate would fail the cards take turns, several times slower than gpu-mode
+    // peer - warn and hand the start to the mode that fits (brief FB2).  `held1` is the UNIQUE pairs resident on
+    // the replica's card: the pairs its cache admitted once it is filled, 0 on the paths where it opened no cache
+    // or admitted nothing.  Card 0's residency is `slot_of`, exactly what token_path mirrors into host_res
+    // (load/token_path.cpp:285-286: the device hit path needs `!o.no_pool`, `!o.no_capture` and a PROFILE-filled
+    // cache; token_path.cpp:48 additionally `o.expert_cache > 0`), and a profile may repeat a pair, so both cards
+    // are counted UNIQUE over 0..all-1.  The decision itself is the pure, CPU-tested platform::pool_fallback_decide.
+    const auto pool_fallback_try = [&](int64_t held1) {
+        const int64_t all = g.n_layers * g.n_expert;
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        std::vector<uint8_t> seen0((size_t) all, 0);
+        int64_t held0 = 0;
+        for (const auto& pr : profile)
+            if (xcache.slot_of(pr.first, pr.second) >= 0) {
+                const size_t idx = (size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second;
+                if (!seen0[idx]) { seen0[idx] = 1; ++held0; }
+            }
+        // the bytes CUDA0 does not hold: every (layer, expert), not only the profiled ones - a pair it never
+        // profiled was never admitted, so it counts as missing
+        int64_t missing0_bytes = 0;
+        for (int64_t i = 0; i < all; ++i)
+            if (!seen0[(size_t) i]) missing0_bytes += (int64_t) lay.blob_bytes(i / g.n_expert);
+        // the card-0 room pool reserves that peer would not (cache_size.cpp:105-106, the pool_solo view room)
+        const int64_t pool_only0_bytes = o.serve && basalt::core::exp_flag("pool_solo", 0) >= 1 && o.batch >= 1
+            ? ((int64_t) o.batch * 24) << 20 : 0;
+        basalt::platform::PoolFit fit;
+        fit.all = all;
+        fit.held0 = held0;
+        fit.held1 = held1;
+        fit.missing0_bytes = missing0_bytes;
+        fit.pool_only0_bytes = pool_only0_bytes;
+        // a fallback cannot fix these: without a batch slot, an expert cache, the pool or the captures there are
+        // no card workers to gate at all, and pool_worker=0 says so outright (pool_cards.cpp:277,284)
+        fit.eligible = o.batch >= 1 && o.expert_cache > 0 && !o.no_pool && !o.no_capture &&
+                       basalt::core::exp_flag("pool_worker", 1) != 0;
+        const char* target = basalt::platform::pool_fallback_decide(fit);
+        if (target == nullptr) return;   // the gate passes, or a fallback cannot help: stay in pool, say nothing
+        const std::vector<std::string> saved = basalt::platform::start_argv();
+        const std::vector<std::string> next_argv = basalt::platform::replace_arg_value(saved, "--gpu-mode",
+                                                                                        std::string(target));
+        const bool can_restart = next_argv != saved;   // --gpu-mode was there to rewrite
+        // "Restarting" only when the branch below will actually re-exec: the platform can, pool_fallback is on,
+        // and no guard is set yet
+        const bool will_restart = can_restart && basalt::platform::can_reexec() &&
+                                  basalt::core::exp_flag("pool_fallback", 1) != 0 &&
+                                  std::getenv("BASALT_POOL_FALLBACK") == nullptr;
+        const std::string again = will_restart ? std::string("Restarting as gpu-mode ") + target + "."
+                                               : std::string("Start with --gpu-mode ") + target + ".";
+        basalt::log::warn("basalt generate", "pool: CUDA0 holds %lld and CUDA1 %lld of %lld experts; pool's "
+                             "card workers need every expert on both cards, so its cards would take turns "
+                             "(several times slower). %s A shorter --max-context, fewer --parallel slots or a "
+                             "smaller quant keeps pool; --exp pool_fallback=0 keeps pool as it is.",
+                     (long long) held0, (long long) held1, (long long) all, again.c_str());
+        if (basalt::core::exp_flag("pool_fallback", 1) == 0) {
+            basalt::log::warn("basalt generate", "pool: --exp pool_fallback=0: staying in gpu-mode pool");
+        } else if (const char* guard = std::getenv("BASALT_POOL_FALLBACK")) {
+            basalt::log::warn("basalt generate", "pool: BASALT_POOL_FALLBACK=%s is already set: staying in "
+                                 "gpu-mode pool", guard);
+        } else if (can_restart && basalt::platform::can_reexec()) {
+            // the guard travels in the environment, not in argv, so a start that lands in pool again from
+            // elsewhere cannot re-exec twice, and the new image can say what it replaced.  It goes in right
+            // before the call that can exec, and comes back out when exec did not happen: either way the
+            // process is exactly as it was before the attempt
+            basalt::platform::set_env("BASALT_POOL_FALLBACK", target);
+            std::string rerr;
+            if (!basalt::platform::reexec_self(next_argv, rerr)) {
+                basalt::platform::unset_env("BASALT_POOL_FALLBACK");
+                basalt::log::warn("basalt generate", "pool: could not restart as gpu-mode %s: %s; staying in "
+                                     "gpu-mode pool", target, rerr.c_str());
+            }
+        }
+        // else (--gpu-mode not in argv, or this platform cannot re-exec): the warning above said "Start with
+        // --gpu-mode X.", nothing was set or exec'd; every branch ends here and the load continues as
+        // gpu-mode pool exactly as it does today
+    };
+    int64_t pool_held1 = -1;   // the least any replica holds UNIQUE profile pairs (-1: no replica)
     if (*context.pool_mode)
         for (auto& rp : *context.replicas) {
             engine_local::Replica& r = *rp;
@@ -244,6 +324,10 @@ int cache_fill(Context& context) {
             }
             if (sized.empty() ||
                 !r.st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
+                // no room at all for the replica's cache (not an open_sized failure, which stays as today): the
+                // card workers cannot run, so try the same fallback the filled-caches path tries, with the
+                // replica holding nothing; if it does not re-exec, the error and return 1 below are today's
+                if (sized.empty()) pool_fallback_try(0);
                 basalt::log::error("basalt generate", "pool, CUDA1 expert cache: %s",
                              sized.empty() ? "no room" : err.c_str());
                 return 1;
@@ -265,6 +349,9 @@ int cache_fill(Context& context) {
                 return 1;
             }
             if (filled == 0) {
+                // the replica admitted nothing: same fallback attempt with held1 = 0 as the "no room" path;
+                // without a re-exec the error and return 1 below are today's
+                pool_fallback_try(0);
                 basalt::log::error("basalt generate", "pool, CUDA1 expert cache: nothing filled");
                 return 1;
             }
@@ -280,7 +367,21 @@ int cache_fill(Context& context) {
             basalt::log::info("basalt generate", "pool: CUDA1 expert cache %lld slots (%.2f GiB), %lld of %zu profiled "
                                  "pairs; slot 0 verified",
                          (long long) r.st.cache.slots(), r.st.cache.gib(), (long long) filled, profile.size());
+            // the UNIQUE pairs this replica holds: the profile may repeat a pair, and `admit` of a repeated pair
+            // returns its slot again, so `filled` can count one pair more than once
+            int64_t held1 = 0;
+            {
+                std::vector<uint8_t> seen1((size_t) g.n_layers * (size_t) g.n_expert, 0);
+                for (const auto& pr : pool_pairs) {
+                    const size_t idx = (size_t) pr.first * (size_t) g.n_expert + (size_t) pr.second;
+                    if (!seen1[idx]) { seen1[idx] = 1; ++held1; }
+                }
+            }
+            pool_held1 = pool_held1 < 0 ? held1 : std::min(pool_held1, held1);
         }
+    // both caches are filled here, so the gate's condition is decidable now (answers-fb1 Q1); a profile that does
+    // not cover every expert leaves that many pairs missing from both UNIQUE counts, so the decision below sees it
+    if (*context.pool_mode) pool_fallback_try(pool_held1 < 0 ? 0 : pool_held1);
     if (multi_gpu)
         basalt::log::info("basalt generate", "layer split: CUDA0 runs layers 0-%lld", (long long) (split_at[0] - 1));
     // the experts the stages' caches hold are on a GPU, so the RAM copy leaves them out

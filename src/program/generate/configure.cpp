@@ -5,6 +5,7 @@
 
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 
@@ -17,6 +18,8 @@ namespace basalt::program::generate {
 namespace cli = basalt::program::cli;
 
 int run(int argc, char** argv) {
+    // argv and the CUDA variables as they came in, for a gpu-mode pool fallback restart (platform::reexec_self)
+    basalt::platform::save_start(argc, argv);
     basalt::models::register_builtin_models();
     std::unique_ptr<basalt::program::CommonOptions> options;
     const basalt::model::ModelAdapter* adapter = nullptr;

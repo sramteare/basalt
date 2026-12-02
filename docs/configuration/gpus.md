@@ -36,7 +36,10 @@ the shares, and checks the model's modes without loading it.
   experts of a mixture of experts, read the last layers of a long prompt, or both.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
-- **pool:** a full copy of the model on each card; each session runs on one card, placed by load. No shares.
+- **pool:** a full copy of the model on each card; each session runs on one card, placed by load. No shares. pool needs
+  every expert of the model on each card; when the start sees they do not all fit, on Linux it warns and restarts the
+  same process as gpu-mode peer (gpu-mode split when the main card holds every expert and peer would refuse). Elsewhere,
+  or when `--gpu-mode` is not on the command line, it warns and stays in pool. `--exp pool_fallback=0` keeps pool.
 - **tensor:** every layer sharded across the cards. The name is reserved; no model runs it yet.
 
 | Model | peer | split | pool | tensor |

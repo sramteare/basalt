@@ -1,6 +1,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/platform/process.hpp"
 #include "context.hpp"
+
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -102,6 +105,24 @@ int resident_plan(Context& context) {
         in.stages = context.split_want != nullptr && *context.split_want && context.pstages != nullptr && !context.pstages->empty();
         context.peers->set_open(in);
         if (!context.peers->peer_open(o.gpus, err)) {
+            // a pool start that fell back to peer (cache_fill's FB2 branch) can be REFUSED here: pool's card 0
+            // reserves room peer's card 0 does not (cache_size.cpp's pool_solo view room), so on a near-fit start
+            // peer's card 0 ends up holding every expert and peer refuses a card that would hold nothing.  Restart
+            // once as gpu-mode split rather than fail a start the user asked for as pool; the guard var now reads
+            // "split", so this branch cannot run again and cache_fill's FB2 branch sees it set and never re-execs.
+            // A REFUSAL only (`gpu-mode peer: ...`, the same test as the return code below): any other peer_open
+            // failure is unchanged - log the error, return, exactly as today
+            if (const char* fb = std::getenv("BASALT_POOL_FALLBACK");
+                fb && std::string(fb) == "peer" && err.rfind("gpu-mode peer:", 0) == 0) {
+                basalt::log::warn("basalt", "gpu-mode peer (fallback from pool): %s; restarting as gpu-mode split",
+                                  err.c_str());
+                basalt::platform::set_env("BASALT_POOL_FALLBACK", "split");
+                std::string rerr;
+                if (!basalt::platform::reexec_self(basalt::platform::replace_arg_value(basalt::platform::start_argv(),
+                                                                                       "--gpu-mode", "split"),
+                                                   rerr))
+                    basalt::log::warn("basalt", "could not restart as gpu-mode split: %s", rerr.c_str());
+            }
             basalt::log::error("basalt", "%s", err.c_str());
             return err.rfind("gpu-mode peer:", 0) == 0 ? 2 : 1;   // a refusal, or a failure
         }

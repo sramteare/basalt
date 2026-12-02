@@ -91,6 +91,10 @@ void install_crash_handler();
 /// `getenv` first.
 void set_env(const std::string& name, const std::string& value);
 
+/// Removes an environment variable of this process (the counterpart of `set_env`): a caller that tried to hand
+/// something to a child through the environment and failed takes the process back to exactly what it was.
+void unset_env(const char* name);
+
 /// Runs `argv` (argv[0] is the program, found on PATH as execvp finds it) to completion in a child process and
 /// returns the child's exit code. -1 when the child could not be started, with errno set: ENOENT for a program that
 /// is not there, EINVAL for an empty argv.
@@ -101,5 +105,49 @@ int spawn_and_wait(const std::vector<std::string>& argv);
 /// waited on, and this process ends with the child's exit code - which is what makes a wrapper's exit status mean
 /// what the child's did.
 int exec_replacing(const std::vector<std::string>& argv);
+
+/// Remembers `argv` and the values `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER` and `CUDA_MODULE_LOADING` have right
+/// now (or that they are unset). The engine calls this at the start of `run`, before `cli::start`: `select_gpus`
+/// overwrites CUDA_VISIBLE_DEVICES (program/gpu_select.cpp:346-347) and program/cli/startup.cpp sets
+/// CUDA_MODULE_LOADING, so a `reexec_self` that inherited the later values would see renumbered cards.
+void save_start(int argc, char** argv);
+
+/// The `argv` `save_start` kept; empty when it has not run.
+const std::vector<std::string>& start_argv();
+
+/// Puts the three saved variables back as `save_start` found them: set to the saved value where it was set, unset
+/// where it was unset. A no-op before `save_start`; callable on its own so the restore can be tested without exec.
+void restore_start_env();
+
+/// Replaces the value token that follows every exact `flag` token - the two-token form the parser takes, e.g.
+/// `--gpu-mode pool`. The vector comes back unchanged when the flag is absent or stands as the last token.
+std::vector<std::string> replace_arg_value(std::vector<std::string> argv, const std::string& flag,
+                                           const std::string& value);
+
+/// What a gpu-mode pool start sees about its two cards' expert residency, for `pool_fallback_decide`.
+struct PoolFit {
+    int64_t all = 0;              ///< n_layers * n_expert
+    int64_t held0 = 0;            ///< the UNIQUE (layer, expert) pairs resident on CUDA0
+    int64_t held1 = 0;            ///< the UNIQUE (layer, expert) pairs resident on CUDA1 (the replica)
+    int64_t missing0_bytes = 0;   ///< bytes of the experts CUDA0 does not hold (sum of blob sizes)
+    int64_t pool_only0_bytes = 0; ///< the card-0 room pool reserves that gpu-mode peer would not
+    bool eligible = true;         ///< false: the gate fails for reasons a fallback cannot fix
+};
+
+/// The gpu-mode a gpu-mode pool start whose experts do not all fit on both cards should restart as: nullptr when
+/// the gate fails for reasons a fallback cannot fix (`!eligible`) or every expert is resident on both cards,
+/// "split" when CUDA0 holds every one of them (peer would refuse a card that holds nothing) or CUDA0's missing
+/// experts still fit the room pool's card 0 reserves beyond peer's plus 256 MiB (a near fit: peer's card 0 would
+/// likely hold every expert and refuse, costing a third load), and "peer" otherwise.
+const char* pool_fallback_decide(const PoolFit& f);
+
+/// Replaces this process with its own executable running `argv`: the saved CUDA variables go back first, stdout and
+/// stderr are flushed, and `/proc/self/exe` is execv'd. Linux only; elsewhere false with `err` saying so, and on a
+/// failed execv false with `err` from errno - in both cases the caller carries on where it was.
+bool reexec_self(const std::vector<std::string>& argv, std::string& err);
+
+/// True on platforms where `reexec_self` can actually replace this process (Linux). False means a caller must
+/// not set up for a restart (no guard variable, no attempt) and should tell the user to restart itself.
+bool can_reexec();
 
 }  // namespace basalt::platform

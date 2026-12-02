@@ -9,10 +9,15 @@
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
+    if (const char* fb = std::getenv("BASALT_POOL_FALLBACK"))
+        basalt::log::warn("basalt generate", "gpu-mode %s: started in place of gpu-mode pool (see the warning above)",
+                          fb);
     Context context;
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;
