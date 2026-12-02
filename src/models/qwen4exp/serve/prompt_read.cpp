@@ -9,6 +9,10 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+// Card 0 or not: a raw `BSTOP <target>` that lands while its slot's admission read is running sets bs[target].stop
+// here, and nothing ends the slot on it: when the read finishes, BADM's admission takes a fresh slot (`sl = BSlot{}`,
+// request_finish.cpp:159) and the flag is gone.  The server never sends one mid-read: its consumer only sends BSTOP
+// in the slot phase, after BADM is consumed - the admit-phase finally drains to BADM first (process.py:1804-1805).
 int QfnRequest::drain_stops_and_yield(int* stops) {
     int ys = -1;
     int n_stop = 0;   // the BSTOP lines this drain took
@@ -34,7 +38,10 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
     // A7c: card 0 decodes on its worker while this thread reads another card, so this branch serves card 0's queued
     // BSTOP and BYIELD lines and its park asks at whole-chunk boundaries.  It is taken for every read on another
     // card; when card 0 is idle the rest is read in one run.  The pool is lent per run only while no card-0 slot
-    // decodes.  A reader thread per card (a later phase) is the real fix; this is the interim.
+    // decodes.  A reader thread per card (a later phase) is the real fix; this is the interim.  A stop or park that
+    // is queued when a run has begun waits up to one run: whole Prefill chunks totalling at least `card1_read_chunk`
+    // (group_runs takes the fewest whole chunks reaching it), so with the grid chunk at 16384 and the 8192 default
+    // every run is one chunk (16-20k tokens, 2.0-2.4 s measured).
     if (rc_->card != 0 && runtime_.o.batch > 0 && runtime_.stages.empty() && !beside_) {
         static const int64_t step = (int64_t) basalt::core::exp_flag("card1_read_chunk", 8192);
         const bool base_lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;

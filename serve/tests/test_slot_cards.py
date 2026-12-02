@@ -42,7 +42,9 @@ def pick_engine(n, cards):
 
 
 def ref_pick_slot(e, meet, size, session=None):
-    """Today's pick_slot verbatim (no card in its tie-break): the reference a single-card engine must match."""
+    """Today's pick_slot rule, hard-coded (no card in its tie-break): what a one-GPU engine's default-mode
+    `pick_slot` must match (the one-GPU guard makes place behave as "owner_first"); with the engine's default
+    "load_first" on more than one GPU it is NOT verbatim any more (g3 F2)."""
     free = [b for b in e.slot_order if not e.slot_busy[b]]
     if not free:
         return None

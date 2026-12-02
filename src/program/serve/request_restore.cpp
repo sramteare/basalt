@@ -83,7 +83,13 @@ Flow Request::restore() {
     // and for a max_new of 1 (its solo window makes the one token and BADM says 0: no copy).
     first_in_batch = admits_first_in_batch(runtime_.admit_slot, in_slot, runtime_.replica_pool(),
                                            runtime_.layer_split(), runtime_.admit_max_new);
-    // pick_read_card (first in restore_begin) computed the same predicate to pick the card: the two must agree
+    // pick_read_card (first in restore_begin) computed the same predicate to pick the card: the two must agree.
+    // This check cannot fire: `pick_read_card` runs at qfn_restore.cpp:235, the first statement of the
+    // restore_begin() called at :69, and reads its inputs (solo_slot, admit_slot, replica_pool, layer_split,
+    // admit_max_new) as locals - :76-78 derive slot_b, in_slot, solo_req for the call below from the SAME fields.
+    // No write to those fields happens in restore_begin after the pick, nor between :69 and this check
+    // (grep-verified over both ranges), so it is a CONSISTENCY check against future drift between the two copies
+    // of the predicate, not a safety net for a race.
     if (read_card() != 0 && !first_in_batch) {
         runtime_.err = "a prompt read on card " + std::to_string(read_card()) + " is not a pool copy admission";
         std::printf("ERR %s\n", runtime_.err.c_str());

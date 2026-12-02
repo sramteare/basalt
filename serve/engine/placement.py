@@ -2,7 +2,8 @@
 
 One pure function: `place` reads the per-GPU load handed to it and never changes it, knows no engine object and
 no fixed card count (it iterates over what is passed in), and imports nothing from `serve.engine.process`.  The
-caller (`ProcessEngine.pick_slot` today, a router over several models later) builds the candidates and the load.
+caller (`ProcessEngine.pick_placement` today - `pick_slot` is only its slot-number wrapper for the tests - a router
+over several models later) builds the candidates and the load.
 The rule is the `OWNERSHIP` constant (or `place`'s `mode`).  "load_first" (the user's rule, the load decides
 first): a request goes to a free GPU and takes a slot there whoever used it last - a conversation whose own GPU
 is busy MOVES to a free GPU (any owner's slot may be taken), a fresh prompt goes to the GPU with the fewest busy
@@ -11,7 +12,11 @@ unowned one still comes before another session's, so ownership never changes WHI
 earlier rule): a slot of another session is never taken while an unowned or own one exists.  Both modes keep: a
 continuing conversation stays on its card while that card is free; both cards free, a fresh prompt goes round
 robin; a lone session is never rotated between cards.  With ONE GPU in play every mode behaves as "owner_first".
-Never borrow a GPU for the read only."""
+Never borrow a GPU for the read only.
+
+One qualifier of the rule text (g3 F3; it bites only on MORE than two GPUs): a move takes the LOWEST free GPU
+even when another free GPU holds a longer start of the prompt - with two cards home is busy and the other GPU is
+the only choice, so it never shows."""
 from dataclasses import dataclass
 
 # Which rule decides when load and ownership disagree (place's `mode`):
@@ -24,8 +29,10 @@ OWNERSHIP = "load_first"
 @dataclass(frozen=True)
 class Candidate:
     """One free slot: its physical GPU ("the GPU of its card", not the card index), the tokens of THIS prompt's
-    start it holds (`held_prefix` in pick_slot; 0: none), whether it holds some conversation (`slot_held > 0`),
-    when it was last used (`slot_used`), and who owns it as the requester sees it: "mine" | "none" | "other"."""
+    start it holds (`held_prefix` in pick_placement; 0: none), whether it holds some conversation (`slot_held > 0`),
+    when it was last used (`slot_used`), and who owns it as the requester sees it: "mine" | "none" | "other".
+    `occupied` comes from the server's own `slot_held` bookkeeping and can be one PMATCH stale (pre-existing,
+    before the GPU rules): it only orders slots on one GPU, never picks a GPU."""
     slot: int
     gpu: int
     held: int
@@ -145,6 +152,9 @@ def place(cands: list[Candidate], load: CardLoad, mode: str | None = None) -> Pl
         if not gpus:
             return Placement(home.slot, home.gpu, move=False, fresh=False)      # no free GPU may be moved to
         on_gpu = [c for c in allowed if c.gpu == gpus[0]]
+        # gpus[0]: the LOWEST free GPU takes the move even when a higher free GPU holds a longer start of the
+        # prompt - invisible with two cards (home busy leaves exactly one other), a deliberate simplification
+        # past two (g3 F3)
         slot = _move_slot_load(on_gpu) if mode == "load_first" else _slot_on_gpu(on_gpu)
         return Placement(slot.slot, slot.gpu, move=True, fresh=False)
     if mode == "load_first":

@@ -16,7 +16,8 @@ using basalt::program::serve::card_round;
 using basalt::program::serve::kCardCategory0;
 using basalt::program::serve::name_card_sites;
 
-// the ring depth this file's prompt-buffer sizings price: the full ring of a card that is not decoding
+// the ring depth this file's prompt-buffer sizings price: the full ring of a card that is not decoding - this
+// file-local `kFullRing` IS `Prefill::kRingFullDepth` (prefill.hpp:103; common.hpp's `kPrefillRingFull` equals it)
 constexpr int kFullRing = basalt::prefill::Prefill::kRingFullDepth;
 
 int QfnRuntime::init_pool_cards() {

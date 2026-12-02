@@ -456,7 +456,11 @@ bool QfnRuntime::hold_slot(int b, const ConvCheckpoint* at, std::string& e) {
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
         basalt::core::SessionState& from = *bslot_ss[k][(size_t) b];
         const basalt::core::SessionState& to = k == 0 ? *rsp : stages[k - 1]->ss;
-        if (from.gdn_state == to.gdn_state) continue;
+        // In pool this never fires: every bslot_ss[0][b] is its own allocation (load/sessions.cpp:472, every b
+        // unless the `&ss` alias at :459 takes slot0_is_solo (sessions.cpp:448), false in pool) and runtime_.rsp is
+        // &ss (qfn_finish.cpp:113), so no card-0 slot shares a gdn_state with the read session.  The skip is for
+        // one-GPU mode, where slot 0 IS `ss` and an in_slot read runs in a view holding the slot's state.
+        if (from.gdn_state == to.gdn_state) continue;   // the same state (slot 0, or the request's own slot)
         const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
         if (!sync_device("batch slot hold: device sync failed", e)) return false;
         if (at == nullptr) {

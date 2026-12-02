@@ -17,8 +17,8 @@ namespace basalt::models::qwen4exp::serve {
 /// lends cache slots as an idle engine does.  Beside and the card has room for the read's own buffers
 /// (`arena_fits`): `beside_own_arena`, the layout sits in that region and lends no cache slot.  Beside with no room:
 /// the fall-through to lending needs card 0 AND `loan_allowed_beside` - the card's `ReadCard::loan_fallback`, what
-/// `lend`'s no-room path checks, prompt.cpp:364): card 0 (`true`) falls through to `alone_loan`, any other card
-/// (`card != 0`, `loan_fallback = false`, pool_cards.cpp:177) REFUSES: a loan beside card 1's decode would evict
+/// `lend`'s no-room path checks (prompt.cpp:368): card 0 (`true`) falls through to `alone_loan`, any other card
+/// (`card != 0`, `loan_fallback = false`, pool_cards.cpp:181) REFUSES: a loan beside card 1's decode would evict
 /// experts its own decoding slots use, so that read ends rather than lends.  (`keep_loan`, the `beside_loan` exp at
 /// prompt.cpp:295, is the other use of `loan_fallback`: it lets the ARENA-FITS path lend instead, and is ignored
 /// where `loan_fallback` is false, prompt.cpp:304 - it is not this no-room gate.)  A8c uses it at the pick: a card-1
@@ -67,9 +67,10 @@ inline int read_card_for(int slot_card, bool enabled, bool card_ready, bool card
 }
 
 /// The chunk a card-1 beside read is PRICED at in the pick (A8c): `min(floor, cap, n rounded up to the 256 grid)`,
-/// never below 256 - `lend`'s own floor (its `max(256, ...)` of the biggest fitting chunk, prompt.cpp:255).  The
-/// pick passes its own `kBesideChunkFloor` and the per-card cap from `read_cap_for`; the cap floors at 256 as
-/// `lend`'s chunk does, and an empty prompt (n 0) is priced at the floor chunk too.
+/// never below 256 - `lend`'s own floor (its `max(256, ...)` of the biggest fitting chunk, prompt.cpp:252).  The
+/// pick passes its own `kBesideChunkFloor` and the per-card cap from `read_cap_for`; the whole result is floored
+/// at 256 by the `max` (`lend` floors only its `lc`/`oc` terms, prompt.cpp:252/:257, not the cap), and an empty
+/// prompt (n 0) is priced at the floor chunk too.
 inline int64_t beside_fit_tokens(int64_t n, int64_t floor, int64_t cap) {
     return std::max<int64_t>(256, std::min({floor, cap, (n + 255) / 256 * 256}));
 }
