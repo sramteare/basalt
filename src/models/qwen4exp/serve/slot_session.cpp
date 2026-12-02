@@ -65,8 +65,8 @@ Result QfnSlotSession::decode_window(const basalt::model::DecodeRequest& r) {
     return {};
 }
 
-// pool_solo: the solo path serves this slot's lone windows when ALL hold: the card's slot views are captured (card 1
-// with pool_solo=1, card 0 with pool_solo=2), this thread is the card's round worker (it holds the card's lock, and
+// pool_solo: the solo path serves this slot's lone windows when ALL hold: the card's slot views are captured (both
+// cards with pool_solo=1), this thread is the card's round worker (it holds the card's lock, and
 // run_solo must read none of the command thread's unlocked sampler state), every expert is resident, the batch-spec
 // path is on, and the request asks for no logprobs and has no grammar guard (a logprobs or grammar round reads the last
 // window's head through paths the solo window does not feed).

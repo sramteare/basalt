@@ -498,7 +498,7 @@ private:
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
-    std::vector<basalt::core::SessionState> c0_views;   // pool_solo=2: card 0's slot views, sized once at load
+    std::vector<basalt::core::SessionState> c0_views;   // pool_solo=1: card 0's slot views, sized once at load
     basalt::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
     // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:

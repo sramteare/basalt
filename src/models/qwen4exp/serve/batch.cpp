@@ -382,7 +382,7 @@ int QfnRuntime::init_batch() {
     c0.hist_stage = &hist_stage;
     c0.hist_dev = &hist_dev;
     c0.times = &bt;
-    c0.home = &ss;   // card 0's home; pool_solo=2 may bind its windows to `c0_views`
+    c0.home = &ss;   // card 0's home; pool_solo=1 may bind its windows to `c0_views`
     c0.views = c0_views.empty() ? nullptr : c0_views.data();
     c0.solo_ready = !c0_views.empty();
     // gpu-mode pool: each replica's slot side: its verifier, drafter and dispatch, its last window's state (held in

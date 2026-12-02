@@ -216,9 +216,9 @@ int QfnRuntime::capture_windows() {
                      o.batch - 1, std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
                      (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0);
     }
-    // gpu-mode pool + pool_solo=2: card 0's slot views, captured the same way card 1's replica views are
+    // gpu-mode pool + pool_solo=1: card 0's slot views too, captured the same way card 1's replica views are
     // (init_pool_cards), so its lone active slot can use the solo verifier path.
-    if (o.serve && pool_mode && basalt::core::exp_flag("pool_solo", 0) >= 2 && o.batch >= 1) {
+    if (o.serve && pool_mode && basalt::core::exp_flag("pool_solo", 0) >= 1 && o.batch >= 1) {
         ver.refresh_ar();
         if (!ver.ar_on()) {
             basalt::log::info("basalt serve",
