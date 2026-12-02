@@ -108,6 +108,13 @@ Result QfnSlotSession::decode_lone(const basalt::model::DecodeRequest& r) {
     const basalt::core::SessionState& slot = *c.states[(size_t) j_];
     if (view.gdn_state != slot.gdn_state || view.qsa_states != slot.qsa_states || view.ple_hist != slot.ple_hist)
         return {Status::Error, "pool_solo: slot " + std::to_string(j_) + "'s state moved since its view was captured"};
+    // The view's OWN state pointer moved is one thing; the template's pointers it copied are the other: every one
+    // of them is written only at load (solo_view.hpp `view_template_ok` lists them and the exclusions), so reading
+    // home here races nothing the command thread does (its prompt read writes home's data, never these pointers)
+    std::string moved;
+    if (!view_template_ok(view, *c.home, moved))
+        return {Status::Error, "pool_solo: slot " + std::to_string(j_) + "'s view: " + moved +
+                                   " moved since the view was captured"};
     view_ple_in(view, slot);   // the PLE window the batch path advanced in the slot (this worker owns it)
     if (!c.ver->bind_session(&view, err)) return {Status::Error, err};
     c.drive->d.layers = 0;
