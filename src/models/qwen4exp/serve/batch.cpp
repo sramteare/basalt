@@ -126,7 +126,9 @@ void QfnRuntime::print_card0_round_summary() {
     if (bt.bt_windows == 0) return;
     const double w = (double) bt.bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
     const double L = (double) g.n_layers;
-    // card 0's ver.ms_* read here: on the pool path this runs on card 0's worker thread with its w.mu held (the idle summary, pool_cards.cpp:276); otherwise on the command thread, safe because solo decoding and the slot rounds never overlap on card 0 (solo holds it over the whole generation, qfn_decode.cpp:481-490)
+    // card 0's ver.ms_* read here: on the pool path this runs on card 0's worker thread with its w.mu held
+    // (the idle summary, pool_cards.cpp card_loop); otherwise on the command thread, safe because solo decoding
+    // and the slot rounds never overlap on card 0 (solo holds it over the whole generation, qfn_decode.cpp:481-490)
     basalt::log::info("basalt batch", "%lld windows, avg %.2f rows, run %.2f ms/window (CUDA0 GPU-reach wait %.2f + "
                          "CPU experts %.2f) + commit %.2f + draft %.2f; per layer-window: CPU experts %.2f, VRAM hits "
                          "%.2f, PCIe %.2f; %.1f rows/s over %.0f ms of wall time (admissions included)",
@@ -151,7 +153,9 @@ void QfnRuntime::print_card0_round_summary() {
                      bt.bt_rows / w, (long long) bt.bt_dr_acc, (long long) bt.bt_dr_off, bt.bt_draft / w,
                      bt.bt_draft / (double) bt.bt_slotwin, 1000.0 * (double) bt.bt_tokens / std::max(wall, 1e-9));
     for (size_t k = 0; k <= stages.size(); ++k) {
-        // card 0's ver profile read here: under card 0's worker lock on the pool path (print_card0_round_summary, pool_cards.cpp:276), otherwise safe because solo decoding and the slot rounds never overlap on card 0 (qfn_decode.cpp:481-490)
+        // card 0's ver profile read here: under card 0's worker lock on the pool path (print_card0_round_summary,
+        // pool_cards.cpp card_loop), otherwise safe because solo decoding and the slot rounds never overlap on
+        // card 0 (qfn_decode.cpp:481-490)
         const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
     }

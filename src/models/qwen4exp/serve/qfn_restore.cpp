@@ -80,15 +80,17 @@ void QfnRequest::pick_read_card() {
         ReadCard& cand = runtime_.read_cards[(size_t) slot_cd];
         if (cand.parts != nullptr && !cand.parts->empty() && (*cand.parts)[0].first >= 0) {
             // no CardHold: card 1's worker writes nothing the fit reads.  The entry, its `dev` and its parts vector
-            // exist only from init_read_card (pool_cards.cpp:150/158/168); the part's `first` is set ONCE there
-            // (pool_cards.cpp:131): init_prompt and relend touch only card 0's `pf_parts`, never this part.  Its
+            // exist only from init_read_card (pool_cards.cpp init_read_card); the part's `first` is set ONCE there
+            // (pool_cards.cpp init_read_card): init_prompt and relend touch only card 0's `pf_parts`,
+            // never this part.  Its
             // `own_bytes` is written only on this thread (prompt.cpp:325, :117, qfn_commands.cpp:338); g and
             // o.vram_reserve_mib are load-time.  bytes_needed reads qsa_primary()/max_cells (layout.cpp:387) and,
             // through take_stage, kv_mode/n_pages/kv_q4/kv_int8 (layout.cpp:55-65); qsa_primary() is qsa_ord0
             // (session.cpp:88/278).  Session layout at load alone writes them (session.cpp:110/285 ->
             // layer.cpp:485-499/584-585, :730-738/760-761).  Card 0's worker can rewrite `o.prefill_chunk` in
             // relend (memory.cpp:35), but a card >= 1 read follows the cap fixed at
-            // pool_cards.cpp:181.  The `cand.card == 0` branch of `card0_cap` is only for the helper's shape: this
+            // pool_cards.cpp init_read_card.  The `cand.card == 0` branch of `card0_cap` is only for the
+            // helper's shape: this
             // block runs only for a card >= 1 candidate, and a hold would wait a card-1 round for none of it.
             // the beside figures are priced at the ring depth a beside read lays out with (kRingDecoding), passed as
             // an argument now: there is no depth window to open, and no log line waiting for one to close
@@ -201,10 +203,10 @@ void QfnRequest::pick_read_card() {
             // be mid-ending while this scans: the worker emits BDONE, then clears `active` and writes the plain
             // `cached` under its card lock (batch_round.cpp:312-317; batch.cpp:92-96 the same order at the KV
             // floor), and commands.cpp:297 holds the same slot's card for the same reason.  What each hold
-            // waits for: that card's worker keeps its lock from the acquire (pool_cards.cpp:382-392) through the
-            // elastic-KV prologue, run under the same lock (pool_cards.cpp:443-447), and the round until the
-            // scoped block ends (:617), standing aside between rounds only while a CardHold waits
-            // (pool_cards.cpp:622-626); and the outermost CardHold gives way once to a worker that just
+            // waits for: that card's worker keeps its lock from the acquire (pool_cards.cpp card_loop) through the
+            // elastic-KV prologue, run under the same lock (pool_cards.cpp card_loop), and the round until the
+            // scoped block ends (pool_cards.cpp card_loop), standing aside between rounds only while a CardHold waits
+            // (pool_cards.cpp card_loop); and the outermost CardHold gives way once to a worker that just
             // released, bounded by card_fair_ms (state.hpp:705-706, :713-738; skipped for the later cards of one
             // other_card_holds, state.hpp:710-713).  The cost vs restore's own :169 wait: .answersA7e.md
             // Part 0(c).  Leaving a mid-ending slot out could only keep a read on card 0 more often, never lose

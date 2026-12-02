@@ -128,7 +128,8 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             // card 0's cache and residency: the drains before the overlapped read take the loan's slots away and
             // upload the table; the scope ends before the side thread and the windows loop.  A read on another card
             // skips them (read_card.hpp): that card's worker runs only with every expert resident on both cards
-            // (pool_cards.cpp:242-264), so there is no tier to drain, and these drains would take card 0's lock for
+            // (pool_cards.cpp pool_worker_gate), so there is no tier to drain,
+            // and these drains would take card 0's lock for
             // nothing while its slots decode (A8b).
             const basalt::program::serve::CardHold hold(runtime_, 0);
             if (!runtime_.xq_drain()) { e = "an adaptive refill failed"; return false; }

@@ -18,7 +18,8 @@ namespace basalt::models::qwen4exp::serve {
 /// (`arena_fits`): `beside_own_arena`, the layout sits in that region and lends no cache slot.  Beside with no room:
 /// the fall-through to lending needs card 0 AND `loan_allowed_beside` - the card's `ReadCard::loan_fallback`, what
 /// `lend`'s no-room path checks (prompt.cpp:368): card 0 (`true`) falls through to `alone_loan`, any other card
-/// (`card != 0`, `loan_fallback = false`, pool_cards.cpp:181) REFUSES: a loan beside card 1's decode would evict
+/// (`card != 0`, `loan_fallback = false`, pool_cards.cpp init_read_card) REFUSES: a loan beside
+/// card 1's decode would evict
 /// experts its own decoding slots use, so that read ends rather than lends.  (`keep_loan`, the `beside_loan` exp at
 /// prompt.cpp:295, is the other use of `loan_fallback`: it lets the ARENA-FITS path lend instead, and is ignored
 /// where `loan_fallback` is false, prompt.cpp:304 - it is not this no-room gate.)  A8c uses it at the pick: a card-1
@@ -225,7 +226,8 @@ inline bool lend_cpu_pool(bool base_ok, int read_card, bool card0_slot_active) {
 
 /// Does a read that runs beside its card's decoding slots start with card 0's pre-read drains (its adaptive tier's
 /// swaps in flight land, under card 0's hold)?  Only a read on card 0 (A8b): another card's worker runs only with
-/// every expert resident on both cards (pool_cards.cpp:242-264), so that read has no tier to drain, and `lend()`
+/// every expert resident on both cards (pool_cards.cpp pool_worker_gate),
+/// so that read has no tier to drain, and `lend()`
 /// drains what its own-buffer layout needs (prompt.cpp:323-324).
 inline bool beside_predrain(int read_card) { return read_card == 0; }
 

@@ -525,7 +525,8 @@ bool QfnRuntime::window_parts(basalt::core::WindowParts& p) const { return card_
 bool QfnRuntime::card_window_parts(int ci, basalt::core::WindowParts& p) const {
     // card 0 is the runtime's own verifier, so the solo path answers before init_batch built `cards` too; a replica card
     // runs its slots' windows on its own verifier and has no second chain (a replica's `ver_b` is never initialized or
-    // linked: pool_cards.cpp:33-40 (its verifier init there covers only `ver`), and pipe_on needs a batch of 0,
+    // linked: pool_cards.cpp init_pool_cards (its verifier init there covers only `ver`),
+    // and pipe_on needs a batch of 0,
     // load/qfn_run.cpp:132)
     const basalt::core::Verifier* head =
         ci == 0 ? &ver : (ci > 0 && ci < (int) cards.size() ? cards[(size_t) ci].ver : nullptr);

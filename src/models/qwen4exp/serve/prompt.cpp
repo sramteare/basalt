@@ -372,7 +372,8 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 // read_card.hpp:120-121).  Pre-A8c the pick sent a read to card 1 only while no card-1 slot was
                 // active (read_card.hpp:64) - and a slot turns active only later, in the request's own finish
                 // (program/serve/request_finish.cpp:166) - so a card-1 read never arrived here.  Card 1's entry
-                // sets `loan_fallback` false (init_read_card, pool_cards.cpp:181).  The pick screens this same
+                // sets `loan_fallback` false
+                // (init_read_card, pool_cards.cpp init_read_card).  The pick screens this same
                 // fit before choosing the card (qfn_restore.cpp:102-104), so arriving here means the card lost
                 // the room before `lend` (the `oc` floor, :255), or its region malloc or relayout failed (:323,
                 // :344-349): this is that backstop, and it ends the read instead of lending - the pure verdict

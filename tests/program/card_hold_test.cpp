@@ -31,7 +31,7 @@ static int g_fail = 0;
 namespace {
 
 // The card's shared data: touched only under that card's worker mutex on both sides - the worker under its
-// `unique_lock` (pool_cards.cpp:199-202), the command thread inside a CardHold of the same mutex.
+// `unique_lock` (pool_cards.cpp card_loop), the command thread inside a CardHold of the same mutex.
 struct CardData {
     int64_t rounds = 0;
     std::vector<int> touched;   // worker pushes card (>=0), the command thread -card-1 (<0)
@@ -101,23 +101,26 @@ public:
     basalt::model::ModelSession& slot_session(int) override { std::abort(); }
 };
 
-// The fake card worker: the real card_loop's lock dance (pool_cards.cpp:197-202, 405, 409) and nothing else -
+// The fake card worker: the real card_loop's lock dance (pool_cards.cpp card_loop) and nothing else -
 // its "round" only touches the card's shared data under the lock it just took. Stops on the flag; `waiting`'s
 // author is the CardHold that set it (state.hpp:650-652), never this thread's own value to clear.
 void fake_card_worker(const FakeRuntime& rt, int card, CardData& d, const std::atomic<bool>& stop) {
-    Runtime::on_round_worker = true;   // as card_loop marks its thread (pool_cards.cpp:167): a CardHold here aborts
+    Runtime::on_round_worker = true;   // as card_loop marks its thread (pool_cards.cpp card_loop): a CardHold
+                                       // here aborts
     FakeWorker& w = rt.fw[(size_t) card];
     while (!stop.load(std::memory_order_relaxed)) {
-        w.wants.fetch_add(1, std::memory_order_relaxed);            // pool_cards.cpp:197 (card_fair on by default)
+        w.wants.fetch_add(1, std::memory_order_relaxed);            // pool_cards.cpp card_loop (card_fair on
+                                                                    // by default)
         {
-            const std::unique_lock<std::mutex> lk(w.mu);            // pool_cards.cpp:199
-            w.wants.fetch_sub(1, std::memory_order_relaxed);        // pool_cards.cpp:201
-            w.taken.fetch_add(1, std::memory_order_relaxed);        // pool_cards.cpp:202
+            const std::unique_lock<std::mutex> lk(w.mu);            // pool_cards.cpp card_loop
+            w.wants.fetch_sub(1, std::memory_order_relaxed);        // pool_cards.cpp card_loop
+            w.taken.fetch_add(1, std::memory_order_relaxed);        // pool_cards.cpp card_loop
             ++d.rounds;                                             // the round's only "work", under the lock
             d.touched.push_back(card);
             if (d.touched.size() >= 256) d.touched.clear();         // bounded, still under the lock
-        }                                                           // unlocks (pool_cards.cpp:405)
-        while (w.waiting.load(std::memory_order_relaxed) > 0)       // pool_cards.cpp:409: hand the lock to a holder
+        }                                                           // unlocks (pool_cards.cpp card_loop)
+        while (w.waiting.load(std::memory_order_relaxed) > 0)       // pool_cards.cpp card_loop: hand the lock
+                                                                    // to a holder
             std::this_thread::yield();
     }
 }
