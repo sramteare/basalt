@@ -41,10 +41,18 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
         }
         {   // card 0 per window: run → commit → prefill in one hold - a round between the holds overwrites final_R_all()
             const basalt::program::serve::CardHold hold(runtime_, rc_->card, "read_win");
-            // The bound() check runs on cards with solo views only: a verifier left bound to one of its card's own views
+            // The bound() checks run on cards with solo views only: a verifier left bound to one of its card's own views
             // is not the session this prompt read must run on.
-            if (rc_->card >= 0 && rc_->card < (int) runtime_.cards.size() && view_bound(runtime_.cards[(size_t) rc_->card])) {
-                e = "read_windows: the card's verifier is bound to a slot view"; return false;
+            if (rc_->card >= 0 && rc_->card < (int) runtime_.cards.size()) {
+                const SlotCard& vc = runtime_.cards[(size_t) rc_->card];
+                if (view_bound(vc)) {
+                    e = "read_windows: the card's verifier is bound to a slot view"; return false;
+                }
+                // a pool card's verifier sits on its home session at every release, and home is the read's rsp session;
+                // cards without views (card 0 outside pool, which may hold an SGEN rview between holds) are unchecked
+                if (vc.views != nullptr && rc_->ver->bound() != *rc_->rsp) {
+                    e = "read_windows: the card's verifier is not bound to the read's session"; return false;
+                }
             }
             const NoHeadSampling no_head_sampling(*rc_->ver);   // switched only while held, restored before releasing
             if (runtime_.mtp_on && !rc_->mtp->use_main(e)) return false;   // a round leaves the last slot's drafter store current

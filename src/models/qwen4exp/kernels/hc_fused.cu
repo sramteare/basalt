@@ -1151,7 +1151,7 @@ constexpr KernelFn kKernels[2][MAXT] = {
      hc_fused_kernel<5, true>, hc_fused_kernel<6, true>, hc_fused_kernel<7, true>, hc_fused_kernel<8, true>}};
 
 unsigned long long* g_dbg = nullptr;
-int g_slot = 0;
+thread_local unsigned g_slot = 0;  // one graph is captured by one thread: each capture thread cycles the sets
 #endif
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -1498,8 +1498,7 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     HcLaunch L{};
     L.a = a;
     L.nb = d.sms;
-    L.slot = g_slot;
-    g_slot = (g_slot + 1) % NSLOT;
+    L.slot = static_cast<int>(g_slot++ % NSLOT);
     L.dbg = g_dbg;
     L.t10_dummy = d.t10;
     L.t10_scratch = d.t10 + NE;
