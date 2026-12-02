@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -36,7 +37,10 @@ inline void make_card_view(const basalt::core::SessionState& tmpl, const basalt:
 /// The sizes below are the field INVENTORY the comparison rests on: a struct that grows has a new pointer the
 /// comparison must grow to cover, and a test that only hand-picks fields will not notice.  When one of these
 /// fires, list the new fields in `view_template_ok` and the test's fill/move-table, and refresh the number.
-static_assert(sizeof(basalt::core::SessionState) == 1040, "SessionState changed: update view_template_ok (K17l)");
+// SessionState's assert subtracts the `kv_extra` vector: a debug STL's vector (MSVC _ITERATOR_DEBUG_LEVEL=2,
+// libstdc++ _GLIBCXX_DEBUG) is larger, and the tripwire must not blame that for a real field change.
+static_assert(sizeof(basalt::core::SessionState) - sizeof(std::vector<basalt::core::KvArena*>) == 1016,
+              "SessionState changed: update view_template_ok (K17l)");
 static_assert(sizeof(basalt::core::GdnBuffers) == 128, "GdnBuffers changed: update view_template_ok (K17l)");
 static_assert(sizeof(basalt::core::QsaBuffers) == 144, "QsaBuffers changed: update view_template_ok (K17l)");
 static_assert(sizeof(basalt::core::MoEBuffers) == 72, "MoEBuffers changed: update view_template_ok (K17l)");
@@ -52,8 +56,8 @@ static_assert(sizeof(basalt::kernels::PleWeights) == 88, "PleWeights changed: up
 /// writes its DATA and the Prefill's own buffers, never these pointers.  Deliberately NOT compared: the slot's
 /// three (`gdn_state`, `qsa_states`, `ple_hist` - `decode_lone` checks those against the SLOT), `ple.hist`
 /// (= the slot's `ple_hist`), `ple.token`/`ple.prev` (they point INTO the view by design) and
-/// `gdn.state`/`gdn.conv_state` (`gdn_point_at` re-points them every layer of every token/capture call - a stale
-/// leftover, never read on the serve path, which derives per-layer GDN rows from `gdn_state` itself).
+/// `gdn.state`/`gdn.conv_state` (the verify/solo path never READS them - it derives each layer's GDN row from
+/// `gdn_state` itself; only the token/capture paths re-point them, via `gdn_point_at`, and read them).
 inline bool view_template_ok(const basalt::core::SessionState& view, const basalt::core::SessionState& home,
                              std::string& what) {
     auto eq = [&what](const char* name, const void* v, const void* h) {

@@ -111,6 +111,7 @@ Result QfnSlotSession::decode_lone(const basalt::model::DecodeRequest& r) {
     // The view's OWN state pointer moved is one thing; the template's pointers it copied are the other: every one
     // of them is written only at load (solo_view.hpp `view_template_ok` lists them and the exclusions), so reading
     // home here races nothing the command thread does (its prompt read writes home's data, never these pointers)
+    if (c.home == nullptr) return {Status::Error, "pool_solo: card has no home session"};   // pool_cards guards the same way
     std::string moved;
     if (!view_template_ok(view, *c.home, moved))
         return {Status::Error, "pool_solo: slot " + std::to_string(j_) + "'s view: " + moved +
