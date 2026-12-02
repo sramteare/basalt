@@ -10,7 +10,8 @@ namespace basalt::models::qwen4exp::serve {
 
 uint64_t QfnRuntime::row_hash(const basalt::core::Verifier& v, int t) {
     // a card's slot rows are hashed on its worker, card 0's solo rows on the command thread: a thread_local buffer
-    // means two card workers never share one (in gpu-mode pool they read their own card's verifier)
+    // means two card workers never share one (in gpu-mode pool they read their own card's verifier; card 0's pool solo
+    // rows run on card 0's worker, decode_lone - the command-thread solo path is the non-pool QfnRequest decode)
     thread_local std::vector<float> buf{};
     buf.resize((size_t) n_vocab);
     if (!v.copy_logits(t, buf.data())) return 0;

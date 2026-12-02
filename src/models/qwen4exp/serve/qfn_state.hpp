@@ -158,7 +158,7 @@ struct BatchTimes {
     double bt_run{}, bt_commit{}, bt_draft{};
     int64_t bt_windows{}, bt_rows{}, bt_tokens{}, bt_slotwin{}, bt_dr_off{}, bt_dr_acc{};
     double bt_solo_run{};                          // ms of bt_run spent in solo windows
-    int64_t bt_solo{}, bt_solo_fb{}, bt_to_batch{};   // solo windows; decode_lone fell back (ar off); solo->batch switches
+    int64_t bt_solo{}, bt_solo_fb{}, bt_to_batch{};   // solo windows; decode_lone fell back (ar off); bt_to_batch: one per slot segment whose last window was a solo one, counted when its next window runs batch (batch.cpp:279) - the solo->batch switches
     void reset() { bt_run = bt_commit = bt_draft = 0; bt_windows = bt_rows = bt_tokens = bt_slotwin = bt_dr_off = bt_dr_acc = 0; bt_solo_run = 0; bt_solo = bt_solo_fb = bt_to_batch = 0; }
 };
 

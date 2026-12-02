@@ -99,6 +99,8 @@ int cache_size(Context& context) {
             constexpr int64_t kSlotWindowsMib = 24;   // one session's solo windows, or the batch windows
             if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
             if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
+            // card 0's view room is reserved whenever pool_solo is on, even when capture_windows skips the capture
+            // (ar off at load, serve/verify.cpp:222-226): a deliberate over-reserve of batch x 24 MiB.
             if (o.serve && *context.pool_mode && basalt::core::exp_flag("pool_solo", 0) >= 1 && o.batch >= 1)
                 late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
         }
