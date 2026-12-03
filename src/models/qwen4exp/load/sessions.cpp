@@ -322,8 +322,10 @@ int sessions(Context& context) {
         basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
                      (unsigned long long) ple_table.rows(), o.model.c_str());
     }
-    // gpu-mode pool: the replica's session, head and logits.  Its K/V is FIXED, not elastic: the elastic tail is the
-    // main card's expert cache's, and this copy is not part of that sizing (CUDA0's session above is elastic).
+    // gpu-mode pool: the replica's session, head and logits.  With a floor (kv_floor > 0) its K/V is ELASTIC like
+    // CUDA0's session above: the pools are carved as arenas backed to the floor and grown on demand, but a card 1
+    // grow maps only CUDA1's free VRAM above the reserve and never shrinks this card's expert cache
+    // (serve/kv.cpp's kv_fit_card1), so its experts stay.  Without a floor its K/V is FIXED whole, as before.
     if (pool_mode) {
         engine_local::Replica& r = *replicas.front();
         GpuStage& st = r.st;
@@ -331,8 +333,9 @@ int sessions(Context& context) {
         st.lb = 0;
         st.le = g.n_layers;
         // `session_bytes` shrinks the buffer when a floor is set (the elastic pools then live in their own ranges),
-        // so the floor goes to 0 BEFORE the sizing: bytes_r, the malloc, the carve and the reported figure all see 0
-        basalt::core::qsa_set_kv_elastic(0);   // whole, not elastic
+        // so without a floor it goes to 0 BEFORE the sizing: bytes_r, the malloc, the carve and the reported figure
+        // all see 0.  With a floor they all see the floor, and the carve comes out elastic, backed to the floor.
+        if (kv_floor <= 0) basalt::core::qsa_set_kv_elastic(0);   // whole, not elastic
         const uint64_t bytes_r = basalt::core::session_bytes(g, o.max_context, K, 0, -1);
         void* sbuf_r = nullptr;
         const uint64_t cells_r = cudaMalloc(&sbuf_r, bytes_r) == cudaSuccess
@@ -342,6 +345,9 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "pool, CUDA1: the session state failed");
             return 1;
         }
+        if (kv_floor > 0)
+            basalt::log::info("basalt generate", "pool: CUDA1 K/V elastic: floor %lld cells per session, grows into "
+                                 "free VRAM only (its experts stay)", (long long) kv_floor);
         // the PLE block above wired everything but the history, which session_init has just carved (as on CUDA0)
         st.ss.ple.hist = st.ss.ple_hist;
         if (!st.ss.ple.ready()) {
@@ -374,9 +380,10 @@ int sessions(Context& context) {
         }
         size_t fb = 0, tb = 0;
         basalt::core::gpu_mem_info(&fb, &tb);
-        basalt::log::info("basalt generate", "pool: CUDA1 replica: session of %lld tokens (%.2f GiB, fixed K/V), the "
+        basalt::log::info("basalt generate", "pool: CUDA1 replica: session of %lld tokens (%.2f GiB, %s K/V), the "
                              "head, logits and PLE run; %.2f GiB free; it serves nothing yet",
-                     (long long) o.max_context, (double) bytes_r / 1073741824.0, (double) fb / 1073741824.0);
+                     (long long) o.max_context, (double) bytes_r / 1073741824.0,
+                     kv_floor > 0 ? "elastic" : "fixed", (double) fb / 1073741824.0);
     }
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
@@ -521,16 +528,17 @@ int sessions(Context& context) {
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
                          (double) kept / 1073741824.0);
             // gpu-mode pool: card 1's own batch-slot sessions: the engine's slots N..2N-1.  Load only, nothing serves
-            // from them yet.  Fixed K/V like the replica's solo session, so the elastic floor goes to 0 BEFORE the
-            // sizing and back to the floor after the last carve (the ordering that session uses: `session_bytes` and
-            // `session_init` both read the floor global).
+            // from them yet.  Elastic K/V like the replica's solo session: with a floor the global stays at the floor
+            // so these carves are backed to it; without one it goes to 0 BEFORE the sizing and back to the floor
+            // after the last carve (the ordering that session uses: `session_bytes` and `session_init` both read the
+            // floor global).
             if (pool_mode) {
                 engine_local::Replica& r = *replicas.front();
                 const basalt::core::OnDevice on(r.st.dev);
-                basalt::core::qsa_set_kv_elastic(0);   // whole, not elastic
+                if (kv_floor <= 0) basalt::core::qsa_set_kv_elastic(0);   // whole, not elastic
                 int fit_r = o.batch;   // the slots CUDA1 could carve
                 uint64_t total_r = 0;
-                std::vector<uint64_t> bytes_r;   // each carved slot's session bytes (priced with the floor at 0)
+                std::vector<uint64_t> bytes_r;   // each carved slot's session bytes (priced with the floor as set)
                 for (int b = 0; b < o.batch; ++b) {
                     const uint64_t bytes = basalt::core::session_bytes(g, slot_cap[(size_t) b], K, 0, -1);
                     SlotSession u(new basalt::core::SessionState());
@@ -581,9 +589,9 @@ int sessions(Context& context) {
                 }
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
-                basalt::log::info("basalt generate", "pool: %d slot sessions on CUDA1 (%.2f GiB in all, fixed K/V); "
+                basalt::log::info("basalt generate", "pool: %d slot sessions on CUDA1 (%.2f GiB in all, %s K/V); "
                                      "%.2f GiB free", (int) r.slot_ss.size(), (double) total_r / 1073741824.0,
-                             (double) fb / 1073741824.0);
+                             kv_floor > 0 ? "elastic" : "fixed", (double) fb / 1073741824.0);
             }
         }
     }
@@ -617,7 +625,9 @@ int sessions(Context& context) {
         if (pool_mode && !o.mtp.empty()) {
             engine_local::Replica& r = *replicas.front();
             const basalt::core::OnDevice on(r.st.dev);
-            basalt::core::qsa_set_kv_elastic(0);   // its draft K/V is fixed, like its session's
+            basalt::core::qsa_set_kv_elastic(0);   // its draft K/V stays fixed, whole per-slot stores: its
+                                                   // sessions went elastic with EK3, the drafter's did not (and
+                                                   // kv_fit_card1 never grows it)
             r.mtp.set_prompt_len((int64_t) o.tokens.size());
             if (o.batch > 0) r.mtp.set_stores(o.batch, slot_cap);   // card 1 gets card 0's slot count and contexts later
             r.mtp.set_stream_priority(o.batch > 0 && basalt::core::exp_flag("mtp_prio", 1) != 0);

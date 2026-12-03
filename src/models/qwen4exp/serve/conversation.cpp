@@ -393,7 +393,8 @@ std::vector<std::pair<double, int>> QfnRuntime::idle_list(const basalt::core::Se
     };
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        // gpu-mode pool: a replica slot's K/V is fixed: it holds nothing the elastic KV can take back
+        // gpu-mode pool: card 0's slots only: a replica slot's cells pay only its own card's grows (kv.cpp's
+        // kv_fit_card1), so they are nothing this elastic KV can take back (and parking one would need its card's lock)
         if (slot_card(b) == 0 && sl.cached && !sl.active && !sl.partial && b != park_keep &&
             holds(*bslot_ss[0][(size_t) b], sl.idle_busy))
             idle.emplace_back(sl.idle_busy, b);

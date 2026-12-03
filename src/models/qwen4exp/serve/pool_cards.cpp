@@ -486,8 +486,8 @@ void QfnRuntime::card_loop(int ci) {
                 gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - idle_t0).count();
             } else {
                 // the elastic K/V prologue for this card's slots, under the same lock as the round: it ends the slots
-                // the expert cache's floor stops (BDONE) and marks the ones that must wait; today's replica cards have
-                // fixed K/V, so it returns true at once and drops nothing
+                // whose grow is refused (BDONE "length"): card 0's at the expert cache's floor, this card's at its
+                // free VRAM above the reserve (kv.cpp's kv_fit_card1, which never gives up an expert)
                 const Clock::time_point tp = Clock::now();
                 bool ok = round_prologue(ci, round_err);
                 const double rt_pro = std::chrono::duration<double, std::milli>(Clock::now() - tp).count();   // the existing sample

@@ -22,14 +22,17 @@ uint64_t QfnRuntime::row_hash(const basalt::core::Verifier& v, int t) {
 }
 
 // the round's elastic K/V prologue: each active slot of `card` gets its next cells backed ahead of its windows; beside
-// a prompt read only from free VRAM, and a slot that needs more than that waits for the read to end.  Only card 0 has
-// elastic K/V (gpu-mode pool: a replica's slots have fixed K/V), so for any other card this returns true at once.
+// a prompt read only from free VRAM, and a slot that needs more than that waits for the read to end.  Card 0 pays for
+// its cells with its expert cache's tail; a gpu-mode pool card's slots (EK3) are elastic too, but their grow maps only
+// that card's free VRAM (kv.cpp's kv_fit_card1): no shrink, no park, no wait - its refusal is the floor one, and the
+// slot's reply ends "length" at the stop block below.  Card 0's wait machinery (wait_log, kv_wait, park_ask_served,
+// the ba join, the (L)/(P) marks and the fit's flags) lives under card 0's lock and runs for card 0 only.
 // kv_wait takes each active slot's fresh mark for this round (0 or 1); the caller clears its card's other entries.
 // A card worker will run this too: the BDONE goes through the protocol writer, under the caller's round lock.
 bool QfnRuntime::round_prologue(int card, std::string& e) {
-    if (card != 0) return true;
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     if (kv_floor > 0) {
+        const bool c0 = card == 0;   // card 0's machinery: the shrink, the park, the prompt read's wait and its flags
         const int64_t wnow = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  Clock::now().time_since_epoch()).count();   // the prologue's timestamp
         // one prologue visit of slot b's wait log (kv_wait_stat.hpp): attribute the time since its previous visit to
@@ -69,23 +72,29 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (!bs[(size_t) b].active) continue;
             if (slot_card(b) != card) continue;
-            const bool was_waiting = kv_wait[(size_t) b] != 0;   // waiting already last round: the wait is one
-            kv_wait[(size_t) b] = 0;   // fresh for this round: a slot that no longer must wait clears its mark
-            if (!was_waiting) park_ask_served[(size_t) b] = -1;   // a fresh wait asks fresh (kv.cpp)
-            basalt::core::SessionState& u = *bslot_ss[0][(size_t) b];
+            if (c0) {
+                const bool was_waiting = kv_wait[(size_t) b] != 0;   // waiting already last round: the wait is one
+                kv_wait[(size_t) b] = 0;   // fresh for this round: a slot that no longer must wait clears its mark
+                if (!was_waiting) park_ask_served[(size_t) b] = -1;   // a fresh wait asks fresh (kv.cpp)
+            }
+            basalt::core::SessionState& u = c0 ? *bslot_ss[0][(size_t) b] : slot_state(b);
             const int64_t backed = basalt::core::session_kv_cells(u), at = bs[(size_t) b].p;
-            if (at + 2 * MR + 64 <= backed) { wait_log(b, false, true); continue; }   // enough cells: no wait (an
-                                                                                      // old one ended without a visit)
+            if (at + 2 * MR + 64 <= backed) { if (c0) wait_log(b, false, true); continue; }   // enough cells: no wait
+                                                                                              // (an old one ended there)
             std::string ke;
-            if (!ov_active && ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
+            if (c0 && !ov_active && ba_job) { ba_thr.join(); ba_job = false; }   // its copies land before the drain
             // on a card's round worker (6d8) nothing parks: the fit asks the command thread instead (park_want)
             // F2: no shrink while a prompt or encoder loan holds the cache's tail either: the drain would take those slots
-            const bool fit_ok = kv_fit(u, at + kKvGrowCells, ke, !ov_active && !card0_loan_out, at + 2 * MR + 64, !on_round_worker, b);
-            if (park_futile && park_asked == 0)   // once per wait: its park was asked, the service gave nothing, going on
+            // (a card-1 fit ignores the shrink and park arguments and honours `min_cells` as its partial-fit floor
+            // (EK4): kv.cpp routes it to kv_fit_card1 at once)
+            const bool fit_ok = kv_fit(u, at + kKvGrowCells, ke, c0 && !ov_active && !card0_loan_out, at + 2 * MR + 64, !on_round_worker, b);
+            if (c0 && park_futile && park_asked == 0)   // once per wait: its park was asked, the service gave nothing, going on
                 basalt::log::info("basalt batch", "slot %d: the command thread's park gave nothing back; going on without it",
                                   b);
-            if (fit_ok) { wait_log(b, false, true); continue; }   // the wait ended: the grow went through
-            if (!ke.empty() && kv_short) {   // the expert cache's floor: this slot's reply ends here
+            if (fit_ok) { if (c0) wait_log(b, false, true); continue; }   // the wait ended: the grow went through
+            if (!ke.empty() && (c0 ? kv_short : kv_short1.load())) {   // card 0's cache floor, card 1's free-VRAM wall
+                                                                       // (its own flag, EK4): this slot's reply ends
+                                                                       // here
                 BSlot& sl = bs[(size_t) b];
                 basalt::log::warn("basalt batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
                 for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
@@ -100,13 +109,16 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
                 sl.cached = o.prompt_cache > 0;   // its sessions hold sl.ids
                 sl.idle_busy = busy_now();
                 sl.guard.reset();
-                kv_wait[(size_t) b] = 1;
-                park_ask_served[(size_t) b] = -1;   // its wait ended here: the next conversation's asks fresh
-                wait_log(b, false, true);   // its wait ends at the floor: log the split line
+                if (c0) {   // card 1 has no wait marks: its refusal ends the reply, it never waits
+                    kv_wait[(size_t) b] = 1;
+                    park_ask_served[(size_t) b] = -1;   // its wait ended here: the next conversation's asks fresh
+                    wait_log(b, false, true);   // its wait ends at the floor: log the split line
+                }
                 continue;
             }
             if (!ke.empty()) { e = ke; return false; }   // the caller prints its ERR line, as today
             if (at + 2 * MR > backed) {
+                if (!c0) continue;   // card 1 has no silent refusal: kv_fit_card1's refusals always carry `e`
                 kv_wait[(size_t) b] = 1;
                 wait_log(b, true, false);   // (L), (P) or (O), once per reason per wait (kv_wait_stat.hpp)
             } else {

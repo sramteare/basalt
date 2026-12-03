@@ -196,7 +196,8 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
     }
     if (plan == SlotCopy::staged) {
         // gpu-mode pool: the slot is not card 0's (today: always another card than the read's; later also a read
-        // on the slot's own card): its K/V is fixed and the state copies through host memory.
+        // on the slot's own card): the state copies through host memory, and (C2) below backs the target's cells
+        // first (EK3).
         // Save from the request's session on the reading card, then restore on the slot's card.
         SlotCard& c = card_of(b);
         const int j = b - c.first;
@@ -280,9 +281,10 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
                               (unsigned long long) dh, (unsigned long long) dt);
         }
         // (C) the slot's card, in three phases the way copy_from_slot's (1a)/(1b)/(3) does it: (C1) the card's
-        // lock held short for the producer waits and the inactive check, (C2) the checkpoint and K/V restores
-        // unlocked on this thread's copy stream - an inactive slot is none of its worker's and card 1's K/V is
-        // fixed, so nothing writes slot_state(b) under them -, (C3) the drafter rebind under the kept hold,
+        // lock held short for the producer waits and the inactive check, (C2) the target's cells backed under the
+        // card's lock (EK3, as card 0's path below) and the checkpoint and K/V restores unlocked on this thread's
+        // copy stream - an inactive slot is none of its worker's, so nothing writes slot_state(b) under them -,
+        // (C3) the drafter rebind under the kept hold,
         // held through activation and the BADM line. The card-to-card path stays host-staged in this step:
         // card 0 -> host images -> card 1; peer access is enabled on both ordered pairs, and cudaMemcpyPeerAsync
         // is a later, measured change.
@@ -312,15 +314,60 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
         }   // the hold and the device close here: card 1's worker may round its OTHER active slots while (C2) moves the bytes
         {
             // (C2) unlocked: the target slot stays inactive until BADM activates it, and its worker rounds
-            // active slots only, so no round reads or writes slot_state(b) under these copies; card 1's K/V is
-            // fixed: no map or unmap. They issue on this thread's own stream and sync only it: the one
-            // sync_stream in place of the old device sync waits for no card's round, and lands the session
-            // before (C3) and before the images go out of scope.
+            // active slots only, so no round reads or writes slot_state(b) under these copies; the target's
+            // cells are backed first, under the card's own lock (EK3). They issue on this thread's own stream
+            // and sync only it: the one sync_stream in place of the old device sync waits for no card's round,
+            // and lands the session before (C3) and before the images go out of scope.
             const Clock::time_point t0 = Clock::now();
             const basalt::core::OnDevice on_c(c.dev);
+            basalt::core::SessionState& to = slot_state(b);
+            {   // (EK3) like card 0's path below at its `copy_to_slot_kv` hold: back the copied cells and the
+                // room past them first, under the card's lock: a card-1 grow maps only the card's own free VRAM
+                // (kv.cpp's kv_fit_card1 - no shrink, no park, no cache); on false the admission fails here,
+                // the same handling that path has.  (EK4) the release is card 0's too: the target's cells past
+                // `upto + kKvGrowCells` (a former conversation's surplus) go back to the card's free VRAM -
+                // card 1 has no other give-back path (conversation.cpp's idle_list excludes it)
+                const basalt::program::serve::CardHold hold(*this, slot_card(b), "copy_to_slot_kv");
+                // (EK7) (EK4)+(EK5), moved here from after (C3): the read session (the replica's `st.ss`,
+                // ReadCardState::rsp) no longer needs its prompt's cells - (A) saved them to the host images this
+                // phase restores (slots.cpp above) - and while it still held them, the C2 fit below had to grow the
+                // target to `upto + kKvGrowCells` with the WHOLE prompt still mapped in the read session: a long
+                // card-1 prompt needed free VRAM for TWO copies at once.  Given back to the card's free VRAM down
+                // to the floor BEFORE the fit, under this same hold (the read ran on the slot's card, else the
+                // (C1)-(C3) holds cover another card's lock, not this session's; the session is a replica one), the
+                // fit can buy those cells back.  (A) succeeded: every (A)/(B) failure returned before this point.
+                // Card 0's equivalent is the request's release_room (qfn_restore.cpp: `rsp` down to the next
+                // request's room under CardHold(0) when the next restore mounts) plus kv_give_back and the idle
+                // parking, neither of which a card-1 session can use.  A failed give-back costs VRAM, never the
+                // admission: the copy restores from the host images either way.
+                if (rc.card != 0 && rc.card == slot_card(b) && session_card(**rc.rsp) != 0 && &**rc.rsp != &slot_state(b)) {
+                    std::string re;
+                    const bool gave_back = kv_release(**rc.rsp, kv_floor, re);
+                    if (!gave_back && !re.empty())
+                        basalt::log::warn("basalt serve", "batch admission: CUDA%d's read session give-back failed: %s",
+                                          rc.card, re.c_str());
+                    // (EK5) the book's `live` claimed this session's cells (rc.card == book_card: the loaded members
+                    // ARE this read card's book, qfn_state.hpp:637), and the release above gave them back: a later
+                    // prompt starting with `live` must not be read live-sourced off unmapped cells.  `live_ok =
+                    // false` is the whole invalidation - every reader gates on it (request_restore.cpp:158,
+                    // qfn_restore.cpp:148/156); the vectors stay, the caller activates the slot from runtime_.live
+                    // after this returns (request_finish.cpp:174-176).  Failed give-back: the cells are still there,
+                    // the entry stays.
+                    if (const int64_t backed = basalt::core::session_kv_cells(**rc.rsp);
+                        backed >= 0 && (int64_t) live.size() > backed) live_ok = false;   // < 0: no arenas, all backed
+                }
+                if (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)) {
+                    // (EK4) a card-1 refusal is read from card 1's own flag, never card 0's kv_short (the fit ran
+                    // on this thread under this hold, so the flag is this fit's answer).  It only names the stop
+                    // in the log: the caller ends the admission either way (request_finish: "batch admission
+                    // failed", BADM done, the engine runs on - exactly card 0's refusal's handling)
+                    if (session_card(to) != 0 && kv_short1.load())
+                        basalt::log::warn("basalt batch", "slot %d's admission refused: %s", b, e.c_str());
+                    return false;
+                }
+            }
             const cudaStream_t cs = basalt::core::thread_copy_stream();
             const basalt::core::ConversationCopyStream cscope(cs);
-            basalt::core::SessionState& to = slot_state(b);
             if (!basalt::core::conversation_checkpoint_restore(ck, to, g, e)) return false;
             for (int64_t l = 0; l < to.qsa_alloc; ++l)
                 if (!basalt::core::conversation_kv_restore(imgs[(size_t) l], to.qsa_states[to.qsa_ord0 + l], g, upto,
@@ -358,7 +405,7 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
         }
         last_copy_ms[1] = c2_ms;
         last_copy_ms[2] = std::chrono::duration<double, std::milli>(Clock::now() - t3).count();
-        return true;
+        return true;   // (EK7) the read session's floor release ran in (C2), before the target's fit
     }
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
         basalt::core::SessionState& from = k == 0 ? *rsp : stages[k - 1]->ss;
@@ -582,7 +629,8 @@ bool QfnRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string& e)
         double save_unlocked_ms = 0.0;
         if (!held && !src_active) {
             // (1b) unlocked: an inactive slot is none of its worker's (it rounds active slots only, and only this
-            // thread admits), and card 1's K/V is fixed: nothing writes slot_state(b) under these saves. The
+            // thread admits), and nothing maps or unmaps slot_state(b) under these saves: the card's prologue
+            // grows the ACTIVE slots' K/V (EK3), and an admission of this slot runs on this same thread. The
             // copies issue on this thread's own stream; the one sync_stream in place of the per-layer device syncs
             // waits for no card's round, and lands the host images whole before (2) reads them.
             const Clock::time_point t_unl0 = Clock::now();

@@ -367,6 +367,27 @@ int cache_fill(Context& context) {
             basalt::log::info("basalt generate", "pool: CUDA1 expert cache %lld slots (%.2f GiB), %lld of %zu profiled "
                                  "pairs; slot 0 verified",
                          (long long) r.st.cache.slots(), r.st.cache.gib(), (long long) filled, profile.size());
+            // EK4: what this card keeps for the elastic K/V its sessions grow on demand (kv.cpp's kv_fit_card1
+            // maps only free VRAM above `o.vram_reserve_mib`, after everything above is taken): the card's free
+            // bytes minus the reserve, in cells in all.  The cell size is the session's own MARGINAL cost over a
+            // large span: the difference of its `session_kv_bytes_for` at `max_cells` and at `kv_floor` over that
+            // span, as cache_size.cpp's kv_tail_bytes does (over a small n the per-arena fixed costs and page
+            // rounding skew it).  No arenas (elastic off) means no grows: 0.
+            {
+                size_t fb = 0, tb = 0;
+                basalt::core::gpu_mem_info(&fb, &tb);
+                const int64_t kv_room = std::max<int64_t>(0, (int64_t) fb - ((int64_t) o.vram_reserve_mib << 20));
+                const int64_t kv_floor = *context.kv_floor;
+                const int64_t cell_b = r.st.ss.max_cells > kv_floor
+                    ? (int64_t) (basalt::core::session_kv_bytes_for(r.st.ss, r.st.ss.max_cells) -
+                                 basalt::core::session_kv_bytes_for(r.st.ss, kv_floor)) /
+                          (r.st.ss.max_cells - kv_floor)
+                    : 0;
+                if (cell_b > 0)
+                    basalt::log::info("basalt generate", "pool: CUDA1 free for elastic K/V: %.2f GiB above the "
+                                         "reserve (about %lld cells in all)",
+                                 (double) kv_room / 1073741824.0, (long long) (kv_room / cell_b));
+            }
             // the UNIQUE pairs this replica holds: the profile may repeat a pair, and `admit` of a repeated pair
             // returns its slot again, so `filled` can count one pair more than once
             int64_t held1 = 0;

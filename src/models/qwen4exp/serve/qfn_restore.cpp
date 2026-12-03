@@ -26,7 +26,27 @@ bool QfnRequest::slot_draft_in(int slot) {
 }
 void QfnRequest::drop_stale_reuse() { runtime_.conversations->drop_reuse_unless(*rc_->rsp); }
 bool QfnRequest::release_room() {
-    if (rc_->card != 0) return true;   // card 1's K/V is fixed: nothing goes back
+    if (rc_->card != 0) {   // gpu-mode pool (EK3): the replica's read session gives the read's cells back to its
+                            // own card's free VRAM (kv.cpp's kv_release_card1: its arenas only, its cache never
+                            // lent anything); under its card's lock, as card 0's hold below, so no window of that
+                            // card runs on the session while its arenas unmap
+        const basalt::program::serve::CardHold hold(runtime_, rc_->card, "release_room_card1");
+        if (!runtime_.kv_release(**rc_->rsp, n + runtime_.kKvGrowCells, runtime_.err)) return false;
+        // (EK5) the loaded book IS this read card's (`pick_read_card`'s load_read_book): when `live` is
+        // longer than the cells the release left backed - only ever a stale entry, a live-sourced `live` is a
+        // prefix of this prompt and so <= resume <= n - its cells went back to the card and no later request may
+        // read it live-sourced.  Card 0 needs no such guard: its kept figure n + kKvGrowCells >= resume >= the
+        // live/checks the same restore kept (request_restore.cpp:158, :404).  Mid-request `live_ok` is already
+        // false (request_restore.cpp:407); `complete` swaps in this request's conversation at finish, a cancel
+        // leaves the entry dead - clearing the vectors here only drops the ids no reader may use in between.
+        if (const int64_t backed = basalt::core::session_kv_cells(**rc_->rsp);
+            backed >= 0 && (int64_t) runtime_.live.size() > backed) {   // backed < 0: no arenas (kv_floor off), all backed
+            runtime_.live_ok = false;
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+        }
+        return true;
+    }
     const basalt::program::serve::CardHold hold(runtime_, 0);   // card 0's elastic K/V: the cells go back to its expert cache
     return runtime_.kv_release(*runtime_.rsp, n + runtime_.kKvGrowCells, runtime_.err);
 }
@@ -140,8 +160,15 @@ void QfnRequest::pick_read_card() {
             int64_t best = 0;
             if (runtime_.o.prompt_cache > 0 && want_cvec == bk.cvec) {   // :151 (the loaded book's cvec_cached)
                 if (bk.live_ok && starts_with(bk.live, bk.live_imgs)) best = (int64_t) bk.live.size();   // :152
+                // (EK7 F1) a shelved checkpoint longer than this card's read session holds (its admission copy's
+                // EK4/EK5 floor release gave those cells back) is not a source the restore could mount: the load
+                // trims it (above the members' load) - counting it here would pull the read to a source that is
+                // gone.  `live` needs no gate: every release under it set live_ok false (slots.cpp:401).
+                const int64_t held = basalt::core::session_kv_cells(**rc_->rsp);     // rc_ is card `chosen`'s entry here
+                const int64_t backed = held < 0 ? INT64_MAX : held;   // held < 0: no arenas (kv_floor off), all backed
                 for (const ConvCheckpoint& c : bk.checks)   // :153-156
-                    if ((int64_t) c.ids.size() > best && starts_with(c.ids, c.imgs)) best = (int64_t) c.ids.size();
+                    if ((int64_t) c.ids.size() > best && (int64_t) c.ids.size() <= backed && starts_with(c.ids, c.imgs))
+                        best = (int64_t) c.ids.size();
             }
             return best;
         };
@@ -231,6 +258,26 @@ void QfnRequest::pick_read_card() {
         }
     }
     runtime_.load_read_book(rc_->card);   // its card's conversation bookkeeping is the loaded one from here
+    // (EK7 F1) a checkpoint of a READ CARD's book is usable only while its read session still holds the checkpoint's
+    // cells: the admission copy's floor release (slots.cpp's EK4/EK5) gave [kv_floor, live) back to the card and
+    // `checkpoint_mount` restores the running state only (conversation.cpp:29-37: the cells below it are the
+    // caller's to guarantee), while request_restore.cpp:158-163 sets `resume` from `runtime_.checks` with no
+    // live_ok gate and make_room's grow remaps the released cells zeroed (kv_arena) - mounting through such a
+    // checkpoint would attend over zeros.  Trim them when the book loads; `live` needs no trim (its release
+    // invalidates it: slots.cpp's live_ok, the card-1 release_room clears it).  Card 0 needs none of this: its
+    // release_room keeps n + kKvGrowCells cells and the restore pruned the kept checkpoints to <= resume <= n
+    // right before it (request_restore.cpp:404-406).  NOT trimmed at the release site itself: the request's
+    // select_slot_checkpoints (request_finish.cpp:181) runs after copy_to_slot and moves the chain into the slot,
+    // whose restored cells DO back it.
+    if (rc_->card != 0)
+        if (const int64_t backed = basalt::core::session_kv_cells(**rc_->rsp);
+            backed >= 0) {   // backed < 0: no arenas (kv_floor off), all backed, nothing to trim
+            runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(),
+                                                 [&](const ConvCheckpoint& c) {
+                                                     return (int64_t) c.ids.size() > backed;
+                                                 }),
+                                  runtime_.checks.end());
+        }
 }
 
 bool QfnRequest::restore_begin() {
@@ -397,9 +444,24 @@ Flow QfnRequest::make_room() {
     runtime_.peer_due_off = runtime_.peer_due_lent_n = 0;
     defer_peer.emplace(runtime_.peer_defer);
     runtime_.peer_defer = !in_slot;
-    if (rc_->card != 0) {   // a fixed-K/V card: its read session's cells exist already; card 0's fit is not this read's
-        kv_ok = true;
+    if (rc_->card != 0) {   // gpu-mode pool (EK3): the replica's read session is elastic too: its cells are mapped
+                            // from its own card's free VRAM only (kv.cpp's kv_fit_card1), never out of card 0's
+                            // cache - card 0's fit, spare-cells and handoff paths below stay card 0's.  Its card's
+                            // lock too: that card's worker may run a pool solo window on this session's arenas now
+        const basalt::program::serve::CardHold hold1(runtime_, rc_->card, "make_room_card1");
+        kv_ok = runtime_.kv_fit(**rc_->rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true,
+                                kv_need + runtime_.kKvWindowCells);
         pre_grown.clear();   // no slot is pre-grown for this read
+        if (!kv_ok && runtime_.kv_short1) {   // EK4 reads card 1's own flag, never card 0's kv_short: the card's
+                                             // free VRAM is the limit; refuse this prompt, engine as is
+            basalt::log::warn("basalt serve", "prompt of %lld tokens refused: %s", (long long) n, runtime_.err.c_str());
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::next;
+        }
+        if (!kv_ok) {   // the map itself failed: the room is gone, the way the fits below answer that
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
         return Flow::proceed;
     }
     kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true, kv_need + runtime_.kKvWindowCells);
@@ -417,8 +479,9 @@ Flow QfnRequest::make_room() {
     }
     // the idle slot this request continues: its conversation waits in RAM and its cells come here, so the two
     // copies never hold VRAM at once
-    // (gpu-mode pool: only a card 0 slot's cells come here: a replica slot's K/V is fixed, its session holds it in
-    // place, and its conversation copies back through host memory)
+    // (gpu-mode pool: only a card 0 slot's cells come here: freeing them pays for this card 0 read, while a replica
+    // slot's cells would free only its own card's VRAM (EK3); its session holds them, and its conversation copies
+    // back through host memory)
     if (!kv_ok && runtime_.kv_short && slot_source >= 0 && runtime_.slot_card(slot_source) == 0 &&
         !runtime_.bs[(size_t) slot_source].active &&
         (runtime_.bslot_ss[0][(size_t) slot_source].get() != &runtime_.ss || in_slot) &&

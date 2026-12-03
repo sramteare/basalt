@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "kv_park_policy.hpp"
@@ -266,6 +267,79 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
     return true;
 }
 
+// gpu-mode pool: the card a session was carved on: a replica's device for its solo session and for that card's
+// slot sessions (the objects load/sessions.cpp carved), 0 for everything else (card 0's sessions, and any session
+// this runtime does not own).  It is the replica's `st.dev`, so a nonzero value doubles as the device to be on.
+int QfnRuntime::session_card(const basalt::core::SessionState& s) {
+    for (const auto& rp : replicas) {
+        const engine_local::Replica& r = *rp;
+        if (&r.st.ss == &s) return r.st.dev;
+        for (const auto& u : r.slot_ss)
+            if (u.get() == &s) return r.st.dev;
+    }
+    return 0;
+}
+
+// gpu-mode pool (EK3): the grow of a card-1 session's K/V (a replica's solo session or one of its card's slots):
+// only that card's free VRAM above `o.vram_reserve_mib` pays for the cells.  The card's expert cache is NEVER
+// shrunk (its workers must not fall back to the one shared CPU pool), so there is no drain, no park, no cache
+// floor and no regrow here: what the free VRAM cannot pay for is refused the way card 0 refuses at its cache
+// floor - `kv_short1` with the error.  `kv_short1` is card 1's own flag (EK4), never card 0's `kv_short`: the two
+// cards' fits run concurrently under different locks (each card's own worker mutex, or a CardHold on that card),
+// so one shared bool would be a data race and a cross-card clobber (review EK3 F1).  This fit clears it at its
+// entry and sets it true only on a refusal; the fit and its reader run on one thread under the same card's lock,
+// so whoever reads `kv_short1` under a card-1 refusal reads this fit's answer.  The readers, and what each does:
+// round_prologue's card-1 iterations stop that slot (BDONE "length"); make_room's replica fit declines that
+// prompt (Flow::next, the engine as is); the admission copy in slots.cpp fails the admission (BADM says done,
+// the reply ends with what it produced, the engine runs on).  Nothing of card 0's is touched, so its fit flags
+// (`park_asked`, `loan_short_b`, `park_futile` and `kv_short`) stay untouched.  `kv_moves` stays card 0's counter.
+// Runs on the session's card.
+bool QfnRuntime::kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std::string& e, int64_t min_cells) {
+    kv_short1 = false;   // EK4: this fit's answer starts fresh: a reader never sees an earlier refusal
+    const basalt::core::OnDevice on(session_card(s));   // its arenas and its free-VRAM reading, whoever calls
+    cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
+    // EK4 (review F3): `min_cells` (what the caller's next window or read must have, -1: no minimum) is the
+    // partial-fit floor here as it is in card 0's fit: when `cells` does not fit the room but
+    // max(min_cells, what is backed) does, grow to that; refuse only when even that does not fit.
+    // No search, one fallback ask, like card 0's one partial fit.
+    const int64_t low = min_cells < 0 ? -1 : std::min<int64_t>(std::max<int64_t>(min_cells, kv_floor), s.max_cells);
+    int64_t want = cells;
+    int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+    if (add <= 0) return true;
+    const auto t0 = Clock::now();
+    const int64_t had = basalt::core::session_kv_cells(s);
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
+    if (add > room) {
+        const int64_t part = low < 0 ? cells : std::max(low, had);   // already-backed cells count as fitting
+        const int64_t add2 = part >= cells ? add : (int64_t) basalt::core::session_kv_grow_bytes(s, part);
+        if (part >= cells || add2 > room) {   // min_cells < 0 or too big too: the wall
+            kv_short1 = true;
+            e = "CUDA1 has no free VRAM for more K/V (it keeps every expert)";
+            return false;
+        }
+        want = part;   // the partial fit: the most that fits between the minimum and `cells` that needs no search
+        add = add2;
+    }
+    basalt::core::KvMapTimes tmap;
+    // EK4 (review F2): a failed map is a refusal too: with the flag set, round_prologue stops the slot as
+    // "length", make_room declines the prompt and the admission copy fails the admission - a flag-less false
+    // would instead take the prologue's hard-error return and end the worker, and the engine, over it
+    if (!basalt::core::session_kv_map(s, want, e, &tmap)) {
+        kv_short1 = true;
+        e = "CUDA1 could not map more K/V: " + e;
+        return false;
+    }
+    basalt::log::info("basalt serve", "pool CUDA1 elastic KV: %lld -> %lld of %lld asked cells backed (+%.0f MiB) "
+                         "from %.0f MiB free above the reserve, in %.1f ms (map %.1f ms, zero/fill %.1f ms)",
+                     (long long) had, (long long) basalt::core::session_kv_cells(s), (long long) cells,
+                     (double) add / 1048576.0, (double) room / 1048576.0,
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                     tmap.vmm_ms, tmap.fill_ms);
+    return true;
+}
+
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
 // cache's last slots) - false with `e` empty when that is not enough
 // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
@@ -280,6 +354,13 @@ bool QfnRuntime::peer_due_apply(std::string& e) {
 // behaves exactly as before it existed
 bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells,
                         bool may_park, int slot, bool no_park) {
+    // gpu-mode pool (EK3): a card-1 session's cells come from its own card's free VRAM only.  Routed BEFORE the
+    // resets below: a card-1 fit touches none of card 0's fit flags.  Without a floor its sessions are carved whole
+    // (no arenas) and there is nothing to fit: returning true here as well keeps a card-1 session out of card 0's
+    // body even then - its clears of `kv_short`, `park_asked`, `park_futile`, `loan_short_b` at the top run on the
+    // caller's lock, and the admission copy's fit of a card-1 slot (slots.cpp's C2) holds card 1's, not card 0's
+    // (EK4: the card-1 path never touches card 0's flags, and never did belong in this body at all).
+    if (session_card(s) != 0) return kv_floor <= 0 || kv_fit_card1(s, cells, e, min_cells);
     kv_short = false;
     park_asked = 0;
     park_futile = false;
@@ -429,11 +510,34 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     return true;
 }
 
+// gpu-mode pool (EK3): a card-1 session gives its cells past `cells` back: only its own arenas are unmapped (the
+// same call card 0's release makes) and the card's free VRAM grows; nothing regrows and no cache is touched.  Its
+// callers, each under its card's hold: make_room's `release_room` for a replica read, and (EK4) the admission
+// copy in slots.cpp - the target slot's tail past `upto + kKvGrowCells` and the read session down to the floor
+// in (C2), before that fit (EK7), so a long prompt's copy needs free VRAM for one copy, not two.  The paths
+// that release card 0's cells (card 0's admission copy at slots.cpp:406, make_room's
+// handoff and kv_give_back) stay card 0's, each keeping its own comment's reason.
+bool QfnRuntime::kv_release_card1(basalt::core::SessionState& s, int64_t cells, std::string& e) {
+    const auto t0 = Clock::now();
+    const int64_t had = basalt::core::session_kv_cells(s);
+    const basalt::core::OnDevice on(session_card(s));   // its arenas, whoever calls
+    if (!basalt::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
+    basalt::log::info("basalt serve", "pool CUDA1 elastic KV: %lld -> %lld cells given back, in %.1f ms",
+                     (long long) had, (long long) basalt::core::session_kv_cells(s),
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    return true;
+}
+
 bool QfnRuntime::kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e) {
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
     if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
         basalt::core::session_kv_bytes_for(s, cells)) return true;
+    // gpu-mode pool (EK3): a card-1 session: its own arenas only, down to the asked cells - no kv_drain (that one
+    // waits card 0's commit and adaptive machinery), no cache_regrow and no cache of any kind: its card's cache
+    // never lent a segment, so there is nothing to refill.  The caller holds the card's round lock (CardHold, or
+    // its worker's own), so the unmap stays off the card's windows.
+    if (session_card(s) != 0) return kv_release_card1(s, cells, e);
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = basalt::core::session_kv_cells(s);

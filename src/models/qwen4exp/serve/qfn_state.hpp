@@ -579,6 +579,12 @@ private:
     int64_t kv_moves{};
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     bool kv_short{};
+    /// gpu-mode pool (EK4): card 1's own refusal flag, never shared with card 0's `kv_short`: the two cards' fits
+    /// run concurrently under different locks (each card's own worker mutex, or a CardHold on that card), and card
+    /// 0's kv_fit resets `kv_short` at its entry.  `kv_fit_card1` clears this at its entry and sets it true on a
+    /// refusal; every reader of a card-1 refusal (round_prologue's card-1 iterations, make_room's replica fit, the
+    /// admission copy C2) reads it, never `kv_short`.  Written and read only while the writer holds card 1's lock
+    std::atomic<bool> kv_short1{false};
     /// gpu-mode pool (6d8): card 0's round worker refused a grow that only a park could fit, and parking is the
     /// command thread's (kv_fit's may_park false): the bytes still short (asks take the max), 0 when none.
     /// park_want_at: when the current ask was first set (ns on the steady clock, the service times its wait).
@@ -773,6 +779,17 @@ private:
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1,
                 bool may_park = true, int slot = -1, bool no_park = false);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e);
+    /// gpu-mode pool: the card a session was carved on: a replica's `st.dev` for its solo session and for that
+    /// card's slot sessions (the objects load/sessions.cpp carved), 0 for card 0's sessions and unknown ones
+    int session_card(const basalt::core::SessionState& s);
+    /// gpu-mode pool (EK3): kv_fit/kv_release of a card-1 session (`session_card` nonzero): the cells are paid for
+    /// with that card's free VRAM above `o.vram_reserve_mib` alone and its expert cache is never touched (never
+    /// shrunk, never regrown).  A grow it cannot pay (or cannot map) is refused like card 0's refusal at the cache
+    /// floor (the per-card `kv_short1` with the error), and a release just unmaps the session's own arenas.
+    /// `min_cells` (EK4, -1: none) is card 0's partial-fit floor: the grow falls back to max(min_cells, backed)
+    /// when `cells` does not fit the free VRAM but that does.
+    bool kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std::string& e, int64_t min_cells = -1);
+    bool kv_release_card1(basalt::core::SessionState& s, int64_t cells, std::string& e);
     /// the FNV-1a hash of one row of head logits, read from the verifier `v` that ran the window holding row `t`
     uint64_t row_hash(const basalt::core::Verifier& v, int t);
     bool kv_give_back(int64_t ss_keep, const basalt::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);
@@ -821,9 +838,10 @@ private:
     /// round end, or card 0's own worker prints it when that card goes idle
     void print_card0_round_summary();
     /// the round's elastic K/V prologue (batch.cpp): the active slots of `card` get their next cells backed, the ones
-    /// the expert cache's floor stops end here (BDONE), the ones that must wait take kv_wait, which gets that slot's
-    /// fresh mark (0 or 1); the caller clears the card's slots' entries first.  Only card 0 has elastic K/V: any other
-    /// card's slots are fixed K/V and it returns true at once.  next_batch_window runs it here, card_loop on the card.
+    /// whose grow is refused end here (BDONE "length"), the ones that must wait take kv_wait, which gets that slot's
+    /// fresh mark (0 or 1); the caller clears the card's slots' entries first.  The waiting and its marks are card
+    /// 0's: a gpu-mode pool card's slots (EK3) grow from their own card's free VRAM only (kv.cpp's kv_fit_card1) and
+    /// a refusal there ends the reply instead of waiting.  next_batch_window runs it here, card_loop on the card.
     bool round_prologue(int card, std::string& e);
     int init_batch();
 };

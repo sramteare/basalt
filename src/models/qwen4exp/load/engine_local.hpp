@@ -166,13 +166,15 @@ struct GpuStage {
 /// not a GpuStage in `stages`, so the layer split's paths (stage_of, profile by layer, park per stage) never see it.
 struct Replica {
     int card = 0;                        ///< its index in gpu (1 for the second card)
-    GpuStage st;                         ///< the whole model on st.dev: lb 0, le n_layers, its session fixed (not elastic) K/V
+    GpuStage st;                         ///< the whole model on st.dev: lb 0, le n_layers, its session's K/V elastic
+                                         ///< (grown from the card's free VRAM only, kv.cpp's kv_fit_card1: its
+                                         ///< experts are never given up)
     float* d_logits = nullptr;           ///< n_vocab floats on its device
     std::vector<float> ple_emb_host;     ///< its PLE row staging (host), NG_N_EMBD floats
     float* ple_emb_dev = nullptr;        ///< its PLE row on its device
     float* ple_scratch = nullptr;        ///< its PLE run scratch on its device
     basalt::core::MtpDrafter mtp;        ///< its own drafter: draft weights and a draft K/V per slot, on its card
-    std::vector<SlotSession> slot_ss;   ///< its batch slots' sessions (slots N..2N-1 of the engine), fixed K/V
+    std::vector<SlotSession> slot_ss;   ///< its batch slots' sessions (slots N..2N-1 of the engine), elastic K/V
     basalt::model::BatchShared shared;   ///< its batch window graphs (a batch never mixes replicas)
     Drive drive;                          ///< its own expert dispatch: hit-path buffers on its card, its counters
     std::vector<int32_t> host_res;        ///< its residency table (layer * n_expert + expert -> its cache slot); st.d_res is the device copy
