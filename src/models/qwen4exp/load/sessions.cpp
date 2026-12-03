@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -706,6 +707,35 @@ int sessions(Context& context) {
         return 1;
     }
 
+
+    // EK11: the replica cards' K/V margins, decided once per card here at load (they are what kv.cpp's
+    // kv_fit_card1 keeps outside the elastic K/V's reach on top of the reserve, and what cache_fill.cpp's
+    // "free for elastic K/V" log subtracts): `--exp card1_kv_margin_mib` is an explicit replica-card K/V margin
+    // for EVERY replica card when given; without it a card whose GPU drives a display keeps `--exp
+    // kv_display_margin_mib` (default 512) of its free VRAM for the desktop and a card with no display keeps 0
+    // (NVML unavailable: no display). The display is detected once per card here and named in one log line per card
+    if (pool_mode) {
+        // EK11b (review F9): a negative display margin would make the K/V room LARGER than the card's free VRAM,
+        // so it counts as 0 here at the read; a negative `card1_kv_margin_mib` keeps meaning "not given" (the
+        // `forced_mib >= 0` test below), leaving each card on its display margin
+        const int64_t forced_mib = (int64_t) basalt::core::exp_flag("card1_kv_margin_mib", -1);
+        int64_t display_mib = (int64_t) basalt::core::exp_flag("kv_display_margin_mib", 512);
+        if (display_mib < 0) display_mib = 0;
+        for (const auto& rp : replicas) {
+            engine_local::Replica& r = *rp;
+            if (forced_mib >= 0) {
+                r.kv_margin_mib = forced_mib;
+                basalt::log::info("basalt generate", "pool: CUDA%d replica-card K/V margin %lld MiB (--exp "
+                                     "card1_kv_margin_mib)", r.st.dev, (long long) forced_mib);
+            } else {
+                const bool display = basalt::core::device_has_display(r.st.dev);
+                r.kv_margin_mib = display ? display_mib : 0;
+                basalt::log::info("basalt generate", "pool: CUDA%d: %s, replica-card K/V margin %lld MiB",
+                                  r.st.dev, display ? "display attached" : "no display found",
+                                  (long long) r.kv_margin_mib);
+            }
+        }
+    }
 
     context.stages = &stages;
     context.replicas = &replicas;

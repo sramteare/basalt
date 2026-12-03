@@ -280,31 +280,47 @@ int QfnRuntime::session_card(const basalt::core::SessionState& s) {
     return 0;
 }
 
-// gpu-mode pool (EK3): the grow of a card-1 session's K/V (a replica's solo session or one of its card's slots):
-// only that card's free VRAM above `o.vram_reserve_mib` (and, EK10a, above the `--exp card1_kv_margin_mib`
-// desktop margin, default 512) pays for the cells.  The card's expert cache is NEVER
+// EK11: the same mapping as session_card's, in the card-index space the per-card K/V and park state is indexed by:
+// replica ci (cards index ci + 1) owns the sessions of replicas[ci]; 0 for card 0's and unknown ones
+int QfnRuntime::session_card_index(const basalt::core::SessionState& s) {
+    for (size_t ci = 0; ci < replicas.size(); ++ci) {
+        const engine_local::Replica& r = *replicas[ci];
+        if (&r.st.ss == &s) return (int) ci + 1;
+        for (const auto& u : r.slot_ss)
+            if (u.get() == &s) return (int) ci + 1;
+    }
+    return 0;
+}
+
+// gpu-mode pool (EK3): the grow of a replica session's K/V (a replica card's solo session or one of that card's
+// slots): only that card's free VRAM above `o.vram_reserve_mib` (and, EK10a/EK11, above the card's replica-card
+// K/V margin, set at load: the display margin when the card drives a display, the `--exp card1_kv_margin_mib`
+// value when given, 0 otherwise) pays for the cells.  The card's expert cache is NEVER
 // shrunk (its workers must not fall back to the one shared CPU pool), so there is no drain, no park, no cache
 // floor and no regrow here: what the free VRAM cannot pay for is refused the way card 0 refuses at its cache
-// floor - `kv_short1` with the error.  `kv_short1` is card 1's own flag (EK4), never card 0's `kv_short`: the two
-// cards' fits run concurrently under different locks (each card's own worker mutex, or a CardHold on that card),
-// so one shared bool would be a data race and a cross-card clobber (review EK3 F1).  This fit clears it at its
-// entry and sets it true only on a refusal; the fit and its reader run on one thread under the same card's lock,
-// so whoever reads `kv_short1` under a card-1 refusal reads this fit's answer.  The readers, and what each does:
-// round_prologue's card-1 iterations stop that slot (BDONE "length"); make_room's replica fit declines that
+// floor - the card's own `kv_short_c` entry with the error.  That flag is the card's own (EK4, EK11: one per
+// card), never card 0's `kv_short` nor another card's: the cards' fits run concurrently under different locks
+// (each card's own worker mutex, or a CardHold on that card), so one shared bool would be a data race and a
+// cross-card clobber (review EK3 F1).  This fit clears the session's card's entry at its entry and sets it true
+// only on a refusal; the fit and its reader run on one thread under the same card's lock, so whoever reads that
+// entry under a replica refusal reads this fit's answer.  The readers, and what each does:
+// round_prologue's replica iterations stop that slot (BDONE "length"); make_room's replica fit declines that
 // prompt (Flow::next, the engine as is); the admission copy in slots.cpp fails the admission (BADM says done,
 // the reply ends with what it produced, the engine runs on).  EK10b adds one answer with no flag and no error:
 // the room refusal of a BATCH SLOT on the card's round worker (`slot` >= 0, Runtime::on_round_worker) is card 0's
 // ask contract - it raises the slot's `park_need1` entry for the command thread's card1_park_service and returns
 // false with `e`
-// empty and kv_short1 false, so round_prologue waits the slot (kv_wait) instead of stopping it; once a service
+// empty and the card's flag false, so round_prologue waits the slot (kv_wait) instead of stopping it; once a service
 // since the wait's first ask has given nothing, the same refusal comes back the real one, flag and error set.
 // Nothing of card 0's is touched, so its fit flags
 // (`park_asked`, `loan_short_b`, `park_futile` and `kv_short`) stay untouched.  `kv_moves` stays card 0's counter.
-// Runs on the session's card.
+// Runs on the session's card; the log and error text name that card's device.
 bool QfnRuntime::kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std::string& e, int64_t min_cells,
                               int slot) {
-    kv_short1 = false;   // EK4: this fit's answer starts fresh: a reader never sees an earlier refusal
-    const basalt::core::OnDevice on(session_card(s));   // its arenas and its free-VRAM reading, whoever calls
+    const int cc = session_card_index(s);   // EK11: the card whose kv_short_c entry and park counters this fit uses
+    kv_short_c[(size_t) cc] = false;   // EK4: this fit's answer starts fresh: a reader never sees an earlier refusal
+    const int dev = session_card(s);   // the device this card's arenas, free VRAM and text speak of
+    const basalt::core::OnDevice on(dev);   // its arenas and its free-VRAM reading, whoever calls
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
     // EK4 (review F3): `min_cells` (what the caller's next window or read must have, -1: no minimum) is the
     // partial-fit floor here as it is in card 0's fit: when `cells` does not fit the room but
@@ -318,26 +334,35 @@ bool QfnRuntime::kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std:
     const int64_t had = basalt::core::session_kv_cells(s);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    // EK10c (review F3): the two switches read once (statics, as pool_cards.cpp's card_fair/round_trace): exp_flag
+    // EK10c (review F3): the switch reads once (static, as pool_cards.cpp's card_fair/round_trace): exp_flag
     // builds a std::string and searches a map, and this fit runs on the card's decode path every waiting round
-    static const int64_t margin_mib = (int64_t) basalt::core::exp_flag("card1_kv_margin_mib", 512);
     static const int64_t park_wait_ms = (int64_t) basalt::core::exp_flag("card1_park_wait_ms", 2000);
-    // EK10a: card 1 drives the desktop too: `--exp card1_kv_margin_mib` (default 512) of its free VRAM stays
-    // outside the elastic K/V's reach on top of the reserve
-    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) -
-                                 (margin_mib << 20));
+    // EK11b (review F7): EK11's `max(flag, 2 x the most recent read run)` was unbounded and sticky, and priced the
+    // wait on the PREVIOUS run.  Instead: the command thread only reaches card1_park_service between commands and
+    // at the prompt-read runs' boundaries (serve/prompt_read.cpp), so a read run IN PROGRESS (read_run_started_ms)
+    // delays every service by its whole length and the wait continues - its service comes when the run ends.  The
+    // wait ends for real past the flag with no run in progress, and never past `card1_park_wait_max_ms` since the
+    // ask, whatever a run does
+    static const int64_t park_wait_max_ms = (int64_t) basalt::core::exp_flag("card1_park_wait_max_ms", 60000);
+    // EK10a (EK11): the replica-card K/V margin OF THIS CARD stays outside the elastic K/V's reach on top of the
+    // reserve: sessions.cpp decided it per card at load (the desktop margin when the card drives a display, the
+    // `--exp card1_kv_margin_mib` value when given, 0 otherwise)
+    const int64_t margin_b =
+        cc >= 1 && (size_t) cc <= replicas.size() ? replicas[(size_t) cc - 1]->kv_margin_mib << 20 : 0;
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - margin_b);
     if (add > room) {
         const int64_t part = low < 0 ? cells : std::max(low, had);   // already-backed cells count as fitting
         const int64_t add2 = part >= cells ? add : (int64_t) basalt::core::session_kv_grow_bytes(s, part);
         if (part >= cells || add2 > room) {   // min_cells < 0 or too big too: the wall
             // EK10b: a batch slot's room refusal on the card's round worker is card 0's ask (kv_fit's ask_park
-            // mirrored, card 1's atomics only): raise the slot's park_need1 to the shortfall and refuse with `e` empty and
-            // kv_short1 false = "wait" (round_prologue marks kv_wait, the command thread's card1_park_service
-            // parks).  A service since this wait's first ask that gave nothing (park_ask_served, batch.cpp keeps
-            // it across the wait) is the old park() returning 0: the ask ends and the refusal below is the real
-            // one, so a futile wait still stops the reply "length".  EK10b3 bounds the wait a service never
-            // reaches: still unserved (park_served1 at the first ask's mark) `--exp card1_park_wait_ms` (default
-            // 2000) after that first ask (park_ask_at1), the ask ends too and the refusal below is the real one -
+            // mirrored, that card's own atomics only): raise the slot's park_need1 to the shortfall and refuse with
+            // `e` empty and the card's flag false = "wait" (round_prologue marks kv_wait, the command thread's
+            // card1_park_service parks).  A service since this wait's first ask that gave nothing (park_ask_served,
+            // batch.cpp keeps it across the wait) is the old park() returning 0: the ask ends and the refusal below
+            // is the real one, so a futile wait still stops the reply "length".  EK10b3 bounds the wait a service
+            // never reaches: still unserved (the card's park_served_c at the first ask's mark) past the bound above
+            // with no read run in progress - or past `card1_park_wait_max_ms` since that first ask (park_ask_at1),
+            // EK11b - the ask ends too and the refusal below is the real one -
             // a long command away from dispatch (a card-0 read not running beside decoding) cannot leave the slot
             // waiting silent.  A failed map never asks: parking cannot pay
             // for it.  Off the round worker (the read's and the admission's fits) nothing changes.
@@ -347,9 +372,9 @@ bool QfnRuntime::kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std:
             // asks for kv_card1_short_bytes(kv_need + kKvWindowCells).  part >= cells keeps add2 == add (line above): no change there.
             const int64_t ask_b = add2 < add && add2 > 0 ? add2 - room : short_b;
             if (slot >= 0 && on_round_worker && ask_b > 0) {
-                const int64_t served1 = park_served1.load(std::memory_order_acquire);
+                const int64_t served1 = park_served_c[(size_t) cc].load(std::memory_order_acquire);
                 if (park_ask_served[(size_t) slot] >= 0 && served1 > park_ask_served[(size_t) slot] &&
-                    park_last_given1.load(std::memory_order_relaxed) <= 0) {
+                    park_last_given_c[(size_t) cc].load(std::memory_order_relaxed) <= 0) {
                     park_ask_served[(size_t) slot] = -1;   // the wait is over: the next one asks fresh
                     // EK10c: and the wait's bytes go with it - a service parks only for the asks of waiting slots
                     park_need1[(size_t) slot].store(0, std::memory_order_release);
@@ -360,30 +385,37 @@ bool QfnRuntime::kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std:
                         park_ask_served[(size_t) slot] = served1;
                         park_ask_at1[(size_t) slot] = now_ms;   // EK10b3: and its time
                     } else if (served1 > park_ask_served[(size_t) slot] &&
-                               park_last_given1.load(std::memory_order_relaxed) > 0) {
+                               park_last_given_c[(size_t) cc].load(std::memory_order_relaxed) > 0) {
                         // EK10c: a service ran since the first ask and gave room, but the grow still does not fit:
                         // the futile check and the card1_park_wait_ms bound count from THAT service, not the ask
                         park_ask_served[(size_t) slot] = served1;
                         park_ask_at1[(size_t) slot] = now_ms;
-                    } else if (served1 == park_ask_served[(size_t) slot] &&
-                               now_ms - park_ask_at1[(size_t) slot] >= park_wait_ms) {
-                        // EK10b3: the first ask has gone unserved past the bound: end the wait, the refusal is
-                        // the real one - round_prologue's stop ends the reply "length" like the futile one does
-                        park_ask_served[(size_t) slot] = -1;   // the wait is over: the next one asks fresh
-                        park_need1[(size_t) slot].store(0, std::memory_order_release);   // EK10c: with its ask
-                        kv_short1 = true;
-                        e = "CUDA1 has no free VRAM for more K/V and no park came within " +
-                            std::to_string(park_wait_ms) + " ms";
-                        return false;
+                    } else if (served1 == park_ask_served[(size_t) slot]) {
+                        // EK11b (review F7): past `card1_park_wait_ms` the wait ends for real only while no
+                        // prompt-read run is in progress (that run is what delays the service, and its service
+                        // comes when the run ends); the hard cap ends it past `card1_park_wait_max_ms` since the
+                        // ask whatever a run does
+                        const int64_t waited_ms = now_ms - park_ask_at1[(size_t) slot];
+                        const bool read_running = read_run_started_ms.load(std::memory_order_relaxed) > 0;
+                        if ((waited_ms >= park_wait_ms && !read_running) || waited_ms >= park_wait_max_ms) {
+                            // EK10b3: the first ask has gone unserved past the bound: end the wait, the refusal is
+                            // the real one - round_prologue's stop ends the reply "length" like the futile one does
+                            park_ask_served[(size_t) slot] = -1;   // the wait is over: the next one asks fresh
+                            park_need1[(size_t) slot].store(0, std::memory_order_release);   // EK10c: with its ask
+                            kv_short_c[(size_t) cc] = true;
+                            e = "CUDA" + std::to_string(dev) + " has no free VRAM for more K/V and no park came "
+                              "within " + std::to_string(waited_ms) + " ms";
+                            return false;
+                        }
                     }
                     // EK10c: the ask is the slot's own entry (its worker writes it, card1_park_service only reads):
                     // a wait that ends without a service clears its bytes with it, so no stale ask outlives the wait
                     park_need1[(size_t) slot].store(ask_b, std::memory_order_release);
-                    return false;   // the ask: no `e`, no kv_short1 - round_prologue waits the slot
+                    return false;   // the ask: no `e`, no flag - round_prologue waits the slot
                 }
             }
-            kv_short1 = true;
-            e = "CUDA1 has no free VRAM for more K/V (it keeps every expert)";
+            kv_short_c[(size_t) cc] = true;
+            e = "CUDA" + std::to_string(dev) + " has no free VRAM for more K/V (it keeps every expert)";
             return false;
         }
         want = part;   // the partial fit: the most that fits between the minimum and `cells` that needs no search
@@ -394,12 +426,13 @@ bool QfnRuntime::kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std:
     // "length", make_room declines the prompt and the admission copy fails the admission - a flag-less false
     // would instead take the prologue's hard-error return and end the worker, and the engine, over it
     if (!basalt::core::session_kv_map(s, want, e, &tmap)) {
-        kv_short1 = true;
-        e = "CUDA1 could not map more K/V: " + e;
+        kv_short_c[(size_t) cc] = true;
+        e = "CUDA" + std::to_string(dev) + " could not map more K/V: " + e;
         return false;
     }
-    basalt::log::info("basalt serve", "pool CUDA1 elastic KV: %lld -> %lld of %lld asked cells backed (+%.0f MiB) "
+    basalt::log::info("basalt serve", "pool CUDA%d elastic KV: %lld -> %lld of %lld asked cells backed (+%.0f MiB) "
                          "from %.0f MiB free above the reserve, in %.1f ms (map %.1f ms, zero/fill %.1f ms)",
+                     dev,
                      (long long) had, (long long) basalt::core::session_kv_cells(s), (long long) cells,
                      (double) add / 1048576.0, (double) room / 1048576.0,
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -407,11 +440,12 @@ bool QfnRuntime::kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std:
     return true;
 }
 
-// EK10a: what the command thread parks a card-1 idle conversation FOR: the same room the fit above compares against
+// EK10a: what the command thread parks a replica idle conversation FOR: the same room the fit above compares against
 // (`session_kv_grow_bytes` against the card's free VRAM above the reserve), so `park_idle(need = this)` gives the
-// retry the exact shortfall.  Called right after a `kv_fit_card1` that refused with `kv_short1`, on the same thread
+// retry the exact shortfall.  Called right after a `kv_fit_card1` that refused with the card's `kv_short_c` entry,
+// on the same thread
 // under the same card's lock, so `free` is that refusal's reading.  0 when the grow itself already fits (a map
-// failure: parking cannot pay for it) or `s` is not a card-1 session.
+// failure: parking cannot pay for it) or `s` is not a replica session.
 int64_t QfnRuntime::kv_card1_short_bytes(basalt::core::SessionState& s, int64_t cells) {
     const basalt::core::OnDevice on(session_card(s));
     cells = std::min<int64_t>(std::max<int64_t>(cells, kv_floor), s.max_cells);
@@ -419,11 +453,12 @@ int64_t QfnRuntime::kv_card1_short_bytes(basalt::core::SessionState& s, int64_t 
     if (add <= 0) return 0;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    // EK10a: the room of the fit this follows, desktop margin included, so the park's `need` is the fit's shortfall
-    // (EK10c review F3: the switch read once, as in the fit above)
-    static const int64_t margin_mib = (int64_t) basalt::core::exp_flag("card1_kv_margin_mib", 512);
-    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) -
-                                 (margin_mib << 20));
+    // EK10a: the room of the fit this follows, this card's K/V margin included, so the park's `need` is the fit's
+    // shortfall (EK11: the very margin of the fit above, from the Replica)
+    const int cc = session_card_index(s);
+    const int64_t margin_b =
+        cc >= 1 && (size_t) cc <= replicas.size() ? replicas[(size_t) cc - 1]->kv_margin_mib << 20 : 0;
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - margin_b);
     return std::max<int64_t>(0, add - room);
 }
 
@@ -609,7 +644,8 @@ bool QfnRuntime::kv_release_card1(basalt::core::SessionState& s, int64_t cells, 
     const int64_t had = basalt::core::session_kv_cells(s);
     const basalt::core::OnDevice on(session_card(s));   // its arenas, whoever calls
     if (!basalt::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
-    basalt::log::info("basalt serve", "pool CUDA1 elastic KV: %lld -> %lld cells given back, in %.1f ms",
+    basalt::log::info("basalt serve", "pool CUDA%d elastic KV: %lld -> %lld cells given back, in %.1f ms",
+                     session_card(s),
                      (long long) had, (long long) basalt::core::session_kv_cells(s),
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     return true;

@@ -75,7 +75,8 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (!bs[(size_t) b].active) continue;
             if (slot_card(b) != card) continue;
-            // EK10b: both cards' slots get their wait marks fresh for this round (card 1's park wait: kv.cpp)
+            // EK10b: every card's slots get their wait marks fresh for this round (the replica cards' park wait:
+            // kv.cpp)
             const bool was_waiting = kv_wait[(size_t) b] != 0;   // waiting already last round: the wait is one
             kv_wait[(size_t) b] = 0;   // fresh for this round: a slot that no longer must wait clears its mark
             if (!was_waiting) park_ask_served[(size_t) b] = -1;   // a fresh wait asks fresh (kv.cpp)
@@ -94,7 +95,7 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
                 basalt::log::info("basalt batch", "slot %d: the command thread's park gave nothing back; going on without it",
                                   b);
             if (fit_ok) {   // the wait ended: the grow went through
-                // EK10c: a card-1 slot's ask is paid now: its entry clears with the successful fit.  EK10c3: always,
+                // EK10c: a replica slot's ask is paid now: its entry clears with the successful fit.  EK10c3: always,
                 // not only when kv_wait said "waiting": kv_fit_card1 also asks in the band below
                 // (at + 2*MR <= backed < at + 2*MR + 64), where this branch sees no wait - the ask must not be left
                 // behind the fit for the next card1_park_service to park for nobody
@@ -102,9 +103,11 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
                 if (c0) wait_log(b, false, true);
                 continue;
             }
-            if (!ke.empty() && (c0 ? kv_short : kv_short1.load())) {   // card 0's cache floor, card 1's free-VRAM wall
-                                                                       // (its own flag, EK4): this slot's reply ends
-                                                                       // here
+            if (!ke.empty() && (c0 ? kv_short : kv_short_c[(size_t) card].load())) {   // card 0's cache floor, the
+                                                                                       // card's own free-VRAM wall
+                                                                                       // (its own flag, EK4 + EK11):
+                                                                                       // this slot's reply ends
+                                                                                       // here
                 BSlot& sl = bs[(size_t) b];
                 basalt::log::warn("basalt batch", "slot %d stopped at %lld cells: %s", b, (long long) at, ke.c_str());
                 for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
@@ -127,10 +130,11 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             }
             if (!ke.empty()) { e = ke; return false; }   // the caller prints its ERR line, as today
             if (at + 2 * MR > backed) {
-                // the silent refusal (= wait): card 0's (L)/(P)/(O), and since EK10b card 1's park ask too (its
+                // the silent refusal (= wait): card 0's (L)/(P)/(O), and since EK10b a replica card's park ask too
+                // (its
                 // real refusals still carry `e` and never come here)
                 kv_wait[(size_t) b] = 1;
-                // (L), (P) or (O), once per reason per wait (kv_wait_stat.hpp).  Card 1 does not log it: the
+                // (L), (P) or (O), once per reason per wait (kv_wait_stat.hpp).  Replica cards do not log it: the
                 // reason comes from park_asked/loan_short_b, card 0's own-thread fit state (kv.cpp), unsafe to
                 // read on this worker, and its wait is only ever the park ask
                 if (c0) wait_log(b, true, false);
@@ -459,10 +463,22 @@ int QfnRuntime::init_batch() {
     kv_wait.assign(bs.size(), 0);
     park_ask_served.assign(bs.size(), -1);
     park_ask_at1.assign(bs.size(), 0);   // EK10b3: the card-1 wait's first-ask time, same per-slot sizing
-    // EK10c: card 1's per-slot park asks (kv_fit_card1 raises its slot's entry, card1_park_service serves the max
-    // over the card's slots): atomics - the slot's card-1 worker writes its own, the command thread reads them all
+    // EK10c: the replica cards' per-slot park asks (kv_fit_card1 raises its slot's entry, card1_park_service serves
+    // the served card's max over its slots): atomics - the slot's card worker writes its own, the command thread
+    // reads them all
     park_need1 = std::make_unique<std::atomic<int64_t>[]>(bs.size());
     for (size_t b = 0; b < bs.size(); ++b) park_need1[b].store(0, std::memory_order_relaxed);
+    // EK11: the K/V refusal flag and each card's park service result/count are per card (indexed by card, entry 0
+    // unused: card 0 has kv_short and park_last_given/park_served): a card's worker and the service that serves it
+    // use that card's entries only, so two replica cards never share a flag or a counter under different locks
+    kv_short_c = std::make_unique<std::atomic<bool>[]>(replicas.size() + 1);
+    park_last_given_c = std::make_unique<std::atomic<int64_t>[]>(replicas.size() + 1);
+    park_served_c = std::make_unique<std::atomic<int64_t>[]>(replicas.size() + 1);
+    for (size_t c = 0; c <= replicas.size(); ++c) {
+        kv_short_c[c].store(false, std::memory_order_relaxed);
+        park_last_given_c[c].store(0, std::memory_order_relaxed);
+        park_served_c[c].store(0, std::memory_order_relaxed);
+    }
     kv_wait_log.assign(bs.size(), KvWaitStat{});
     kv_wait_started.assign(bs.size(), 0);
     commit_open = false;
@@ -508,26 +524,33 @@ int QfnRuntime::init_batch() {
     // a prompt read on its own thread beside the slots' windows: the tier stays as it is meanwhile
     ov_active = false;
     ov_post_done = false;
-    // gpu-mode pool: may the card 1 worker run?  When it may, both of its hazards are closed here: the adaptive tier
-    // stops (with every expert resident it has nothing to move) and the replica's verifier loses its CPU warm-up (it
-    // would otherwise drive the one shared pool while idle).  Nothing starts a thread yet.
+    // gpu-mode pool: may each replica card's worker run?  When all of them may, both hazards are closed here: the
+    // adaptive tier stops (with every expert resident it has nothing to move) and each replica's verifier loses its
+    // CPU warm-up (it would otherwise drive the one shared pool while idle).  Nothing starts a thread yet.
+    // pool_worker_gate still answers for the pool as a whole (its one-replica limit is a separate feature), so all
+    // replica cards pass or none does; card 0's worker runs only when every replica card's does, as before.
     if (pool_mode) {
-        std::string why;
-        workers[1].ok = pool_worker_gate(why);
-        if (workers[1].ok) {
-            batch_adapt = false;
-            for (auto& rp : replicas) rp->st.ver.set_cpu_warm(nullptr, nullptr);
-            basalt::log::info("basalt serve", "pool: card 1 worker on (every expert resident on both cards; adaptive "
-                                 "tier and CUDA%d CPU warm-up off)", replicas[0]->st.dev);
-        } else
-            basalt::log::info("basalt serve", "pool: card 1 worker off: %s", why.c_str());
-        if (workers[1].ok && basalt::core::exp_flag("pool_worker0", 1) != 0) {
+        bool workers_ok = !replicas.empty();
+        for (size_t ci = 0; ci < replicas.size(); ++ci) {
+            std::string why;
+            workers[ci + 1].ok = pool_worker_gate(why);
+            workers_ok = workers_ok && workers[ci + 1].ok;
+            if (workers[ci + 1].ok) {
+                replicas[ci]->st.ver.set_cpu_warm(nullptr, nullptr);
+                basalt::log::info("basalt serve", "pool: CUDA%d worker on (every expert resident on CUDA0 and CUDA%d; "
+                                     "adaptive tier and CUDA%d CPU warm-up off)",
+                                     replicas[ci]->st.dev, replicas[ci]->st.dev, replicas[ci]->st.dev);
+            } else
+                basalt::log::info("basalt serve", "pool: CUDA%d worker off: %s", replicas[ci]->st.dev, why.c_str());
+        }
+        if (workers_ok) batch_adapt = false;
+        if (workers_ok && basalt::core::exp_flag("pool_worker0", 1) != 0) {
             workers[0].ok = true;
             ver.set_cpu_warm(nullptr, nullptr);
             basalt::log::info("basalt serve", "pool: card 0 worker on (CUDA0 CPU warm-up off)");
         } else {
             workers[0].ok = false;
-            const char* why0 = workers[1].ok ? "turned off (--exp pool_worker0=0)" : "card 1's worker is off";
+            const char* why0 = workers_ok ? "turned off (--exp pool_worker0=0)" : "a replica card's worker is off";
             basalt::log::info("basalt serve", "pool: card 0 worker off: %s", why0);
         }
     }

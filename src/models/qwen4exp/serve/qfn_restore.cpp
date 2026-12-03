@@ -131,11 +131,13 @@ void QfnRequest::pick_read_card() {
             biggest = engine_local::biggest_chunk(cap, [&](int64_t t) {
                 return own_chunk_fits((*cand.parts)[0], t, cand.dev, runtime_.kRingDecoding);
             });
-            basalt::log::info("basalt serve", "card1 beside read: a %lld-token chunk needs %llu MiB, free %llu MiB, "
+            basalt::log::info("basalt serve", "card %d beside read: a %lld-token chunk needs %llu MiB, free %llu MiB, "
                                               "reserve+headroom %llu MiB, largest chunk that fits %lld -> %s",
+                              cand.card,
                               (long long) fit_tokens, (unsigned long long) need_mib, (unsigned long long) free_mib,
                               (unsigned long long) reserve_mib, (long long) biggest,
-                              beside_fits ? "reads on CUDA1" : "does not fit: reads on CUDA0");
+                              beside_fits ? ("reads on CUDA" + std::to_string(cand.dev)).c_str()
+                                          : "does not fit: reads on CUDA0");
         }
     }
     const int chosen = read_card_for(slot_cd, enabled, card_ready, active_slot, copy_admission, geni,
@@ -454,17 +456,18 @@ Flow QfnRequest::make_room() {
                             // cache - card 0's fit, spare-cells and handoff paths below stay card 0's.  Its card's
                             // lock too: that card's worker may run a pool solo window on this session's arenas now
         hold0.reset();   // the setup lines above needed card 0's lock; the fit below needs only the read card's
-                         // (its `err` has no worker writer, its `kv_short1` and arenas are all card-1-locked):
+                         // (its `err` has no worker writer, its `kv_short_c` entry and arenas are all locked by that
+                         // card):
                          // end card 0's hold before this card's starts, so its worker round never waits for a
                          // card-1 map
         const basalt::program::serve::CardHold hold1(runtime_, rc_->card, "make_room_card1");
         kv_ok = runtime_.kv_fit(**rc_->rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true,
                                 kv_need + runtime_.kKvWindowCells);
         pre_grown.clear();   // no slot is pre-grown for this read
-        if (!kv_ok && runtime_.kv_short1) {   // EK10a: card 1's idle conversations go before the refusal, as card
-                                             // 0's idle parking does in its branch below: this card's slots only,
-                                             // every one (the ask is now, no idle-time rule), under this card's
-                                             // hold above.  The read session is `s`: never its own candidate
+        if (!kv_ok && runtime_.kv_short_c[(size_t) rc_->card].load()) {   // EK10a: the card's idle conversations go
+            // before the refusal, as card 0's idle parking does in its branch below: this card's slots only,
+            // every one (the ask is now, no idle-time rule), under this card's
+            // hold above.  The read session is `s`: never its own candidate
             const int64_t short_b = runtime_.kv_card1_short_bytes(**rc_->rsp, kv_need + runtime_.kKvWindowCells);
             std::string pe;
             const int64_t given = runtime_.park_idle(&**rc_->rsp, short_b, true, pe, rc_->card);
@@ -478,7 +481,8 @@ Flow QfnRequest::make_room() {
                 basalt::log::warn("basalt serve", "prompt read on CUDA%d: parking idle conversations: %s",
                                   rc_->card, pe.c_str());
         }
-        if (!kv_ok && runtime_.kv_short1) {   // EK4 reads card 1's own flag, never card 0's kv_short: the card's
+        if (!kv_ok && runtime_.kv_short_c[(size_t) rc_->card].load()) {   // EK4 reads that card's own flag, never
+                                             // card 0's kv_short nor another card's: the card's
                                              // free VRAM is the limit; refuse this prompt, engine as is
             basalt::log::warn("basalt serve", "prompt of %lld tokens refused: %s", (long long) n, runtime_.err.c_str());
             std::printf("ERR %s\n", runtime_.err.c_str());

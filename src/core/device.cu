@@ -120,6 +120,26 @@ DeviceRates device_rates(int ordinal) {
     return r;
 }
 
+bool device_has_display(int ordinal) {
+    std::string bus;
+    if (!device_pci_bus_id(ordinal, bus)) return false;
+    const platform::DynLib lib = platform::DynLib::open_nvml();
+    if (!lib) return false;   // no management library: assume no display
+    const auto init = lib.sym<int (*)()>("nvmlInit_v2");
+    const auto shut = lib.sym<int (*)()>("nvmlShutdown");
+    const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
+    const auto disp = lib.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetDisplayActive");
+    if (!init || !by_bus || !disp || init() != 0) return false;
+    void* h = nullptr;
+    bool active = false;
+    if (by_bus(bus.c_str(), &h) == 0) {
+        unsigned on = 0;   // nvmlEnableState_t: NVML_FEATURE_DISABLED 0, NVML_FEATURE_ENABLED 1
+        if (disp(h, &on) == 0) active = on != 0;
+    }
+    if (shut) shut();
+    return active;
+}
+
 namespace {
 
 std::string device_fault(const char* call, cudaError_t e, int ordinal) {

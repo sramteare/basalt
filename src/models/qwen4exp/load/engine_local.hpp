@@ -166,6 +166,12 @@ struct GpuStage {
 /// not a GpuStage in `stages`, so the layer split's paths (stage_of, profile by layer, park per stage) never see it.
 struct Replica {
     int card = 0;                        ///< its index in gpu (1 for the second card)
+    int64_t kv_margin_mib = 0;           ///< gpu-mode pool (EK11): the replica-card K/V margin: MiB of this card's
+                                         ///< free VRAM the elastic K/V leaves alone on top of `vram_reserve_mib`
+                                         ///< (--exp card1_kv_margin_mib when given; else --exp
+                                         ///< kv_display_margin_mib, default 512, when the card drives a display;
+                                         ///< else 0). Set once per card at load (sessions.cpp), read by
+                                         ///< kv.cpp's kv_fit_card1
     GpuStage st;                         ///< the whole model on st.dev: lb 0, le n_layers, its session's K/V elastic
                                          ///< (grown from the card's free VRAM only, kv.cpp's kv_fit_card1: its
                                          ///< experts are never given up)

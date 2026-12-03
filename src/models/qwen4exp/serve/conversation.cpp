@@ -466,7 +466,7 @@ void QfnRuntime::card0_park_service() {
     if (loan_was_out && !card0_loan_out.load())
         workers[0].cv.notify_one();   // 6g: the read's loan is gone: the waiting slot retries now (a service below wakes it too)
     const int64_t need = park_want.load(std::memory_order_acquire);
-    if (need <= 0) { card1_park_service(); return; }   // EK10c: card 0 had no ask: card 1 is served on this path too
+    if (need <= 0) { card1_park_service(); return; }   // EK10c: card 0 had no ask: the replica cards are served on this path too
     const bool any = park_want_any.load(std::memory_order_relaxed);   // the asks' policy, the old park(any)'s `any`
     const int64_t asked_at = park_want_at.load(std::memory_order_relaxed);   // steady-clock ns, set with the ask
     const auto t0 = Clock::now();
@@ -493,59 +493,66 @@ void QfnRuntime::card0_park_service() {
                       (double) (std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count() -
                                 asked_at) / 1e6);
     if (!e.empty()) basalt::log::warn("basalt serve", "elastic KV: parking for card 0's worker: %s", e.c_str());
-    card1_park_service();   // EK10c: card 0's service is done, its hold released: card 1's asks now (never nested)
+    card1_park_service();   // EK10c: card 0's service is done, its hold released: the replica cards' asks now (never nested)
 }
 
-// EK10b: card 1's own service, the mirror of the one above: its round worker refused a grow its card's free VRAM
-// could not pay for and asked for a park (kv_fit_card1 raised the slot's park_need1 entry, EK10c: per slot): what
-// the card's idle conversations give back comes under card 1's lock (park_idle's `card` = 1: only its slots are
-// listed and parked, EK10a).  Called from card0_park_service's END (EK10c, review F4: after card 0's own service
-// on every path out of it, so a waiting card-0 slot no longer waits for card 1's park - under EK10b it ran at the
-// start and card 0's park latency was extended by card 1's, whatever its comment then claimed) - between commands
-// and between the worker-slice waits, never inside a copy, never nested in card 0's hold - so every existing call
-// site serves card 1 too without touching program/serve.  Card 0's park_* atomics are never touched here; its
-// worker is woken by its own service only.
+// EK10b: the replica cards' own service, the mirror of the one above: a card's round worker refused a grow its
+// card's free VRAM could not pay for and asked for a park (kv_fit_card1 raised the slot's park_need1 entry, EK10c:
+// per slot): what the card's idle conversations give back comes under that card's lock (park_idle's `card` = c:
+// only its slots are listed and parked, EK10a).  EK11: every replica card with a worker is served for its own
+// slots' asks (c = 1 .. the card count, one at a time), not just card 1: two cards' asks never share a need, a
+// lock, the published given/served or the wake-up.  Called from card0_park_service's END (EK10c, review F4: after
+// card 0's own service on every path out of it, so a waiting card-0 slot no longer waits for a replica park -
+// under EK10b it ran at the start and card 0's park latency was extended by card 1's, whatever its comment then
+// claimed) - between commands and between the worker-slice waits, never inside a copy, never nested in card 0's
+// hold or in another card's - so every existing call site serves the replica cards too without touching
+// program/serve.  Card 0's park_* atomics are never touched here; its worker is woken by its own service only.
 void QfnRuntime::card1_park_service() {
-    // EK10c: the asks are per slot and owned by the workers: serve the max over the card's slots.  EK10c2: and the
+    // EK10c: the asks are per slot and owned by the workers: serve each card's max over its slots.  EK10c2: and the
     // service clears what it served (the CAS below, card 0's clear of park_want mirrored): without it, a second
     // service before the waiting slot's next fit retries parked MORE idle conversations for the same served ask.
     // Each entry keeps the value read here: an ask raised after the read survives the CAS, a slot still short
     // re-raises its own on every fit (kv.cpp stores short_b with every ask), and a wait that ends without a
     // service still clears its entry itself (kv.cpp's timeout and futile ends, batch.cpp's fit and stop,
     // qfn_state.hpp's slot_activating)
-    int64_t need = 0;
-    std::vector<std::pair<size_t, int64_t>> asked;   // (slot, value read): the > 0 entries this service serves
-    if (park_need1)
+    for (int c = 1; c < card_count() && c < worker_count(); ++c) {
+        if (!park_need1 || !card_on_worker(c)) continue;   // only a card whose worker runs its slots can ask
+        int64_t need = 0;
+        std::vector<std::pair<size_t, int64_t>> asked;   // (slot, value read): the > 0 entries this service serves
         for (size_t b = 0; b < bs.size(); ++b)
-            if (slot_card((int) b) != 0) {
+            if (slot_card((int) b) == c) {
                 const int64_t seen = park_need1[b].load(std::memory_order_acquire);
                 if (seen > 0) asked.emplace_back(b, seen);
                 need = std::max(need, seen);
             }
-    if (need <= 0) return;
-    const auto t0 = Clock::now();
-    std::string e;
-    int64_t given = 0;
-    {
-        const basalt::program::serve::CardHold hold(*this, 1, "park_service1");
-        given = park_idle(nullptr, need, true, e, 1);   // any idle one of the card: its cells go only on demand
+        if (need <= 0) continue;
+        const auto t0 = Clock::now();
+        std::string e;
+        int64_t given = 0;
+        {
+            const basalt::program::serve::CardHold hold(*this, c, "park_service1");
+            given = park_idle(nullptr, need, true, e, c);   // any idle one of the card: its cells go only on demand
+        }
+        // the ordering is card 0's above, with the card's own atomics: the release bump of park_served_c[c] pairs
+        // with kv_fit_card1's acquire load - a slot that reads the bump also sees this service's park_last_given_c
+        // [c], and the one whose wait ends goes on to the real refusal (kv.cpp).  EK10c2: with the result published
+        // the served asks go: every entry this service read is cleared only if the worker left it unchanged (the
+        // acq_rel CAS loses to a re-raised ask and to a wait's own clear), so the next service parks only for asks
+        // still outstanding
+        park_last_given_c[(size_t) c].store(given, std::memory_order_relaxed);
+        park_served_c[(size_t) c].fetch_add(1, std::memory_order_release);
+        for (auto& [b, seen] : asked)
+            park_need1[b].compare_exchange_strong(seen, 0, std::memory_order_acq_rel);
+        workers[(size_t) c].cv.notify_one();   // as card 0's above: the waiting slot's next prologue retries
+        const auto t1 = Clock::now();
+        if (given != 0)   // EK10c4: the no-wait band re-raises an ask every round, so an empty service (given == 0) must not log "parked 0 MiB" every pass
+            basalt::log::info("basalt serve", "elastic KV: parked %lld MiB for CUDA%d's worker in %.1f ms",
+                              (long long) (given > 0 ? given >> 20 : 0), cards[(size_t) c].dev,
+                              std::chrono::duration<double, std::milli>(t1 - t0).count());
+        if (!e.empty())
+            basalt::log::warn("basalt serve", "elastic KV: parking for CUDA%d's worker: %s", cards[(size_t) c].dev,
+                              e.c_str());
     }
-    // the ordering is card 0's above, with card 1's atomics: the release bump of park_served1 pairs with
-    // kv_fit_card1's acquire load - a slot that reads the bump also sees this service's park_last_given1, and the
-    // one whose wait ends goes on to the real refusal (kv.cpp).  EK10c2: with the result published the served asks
-    // go: every entry this service read is cleared only if the worker left it unchanged (the acq_rel CAS loses to
-    // a re-raised ask and to a wait's own clear), so the next service parks only for asks still outstanding
-    park_last_given1.store(given, std::memory_order_relaxed);
-    park_served1.fetch_add(1, std::memory_order_release);
-    for (auto& [b, seen] : asked)
-        park_need1[b].compare_exchange_strong(seen, 0, std::memory_order_acq_rel);
-    workers[1].cv.notify_one();   // as card 0's above: the waiting slot's next prologue retries
-    const auto t1 = Clock::now();
-    if (given != 0)   // EK10c4: the no-wait band re-raises an ask every round, so an empty service (given == 0) must not log "parked 0 MiB" every pass
-        basalt::log::info("basalt serve", "elastic KV: parked %lld MiB for card 1's worker in %.1f ms",
-                          (long long) (given > 0 ? given >> 20 : 0),
-                          std::chrono::duration<double, std::milli>(t1 - t0).count());
-    if (!e.empty()) basalt::log::warn("basalt serve", "elastic KV: parking for card 1's worker: %s", e.c_str());
 }
 
 // Idle conversation `b` (a batch slot; -1: the solo session's) out of VRAM, its K/V cells beyond the base back to the

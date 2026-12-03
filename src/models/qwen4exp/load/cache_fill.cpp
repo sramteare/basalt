@@ -376,10 +376,11 @@ int cache_fill(Context& context) {
             {
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
-                // EK10a: the room kv_fit_card1 may use: above the reserve AND above the `--exp
-                // card1_kv_margin_mib` desktop margin (default 512)
+                // EK10a: the room kv_fit_card1 may use: above the reserve AND above this card's replica-card K/V
+                // margin (sessions.cpp set it at load: the display margin when the card drives a display, 0 when it
+                // does not, the --exp card1_kv_margin_mib value when given)
                 const int64_t kv_room = std::max<int64_t>(0, (int64_t) fb - ((int64_t) o.vram_reserve_mib << 20) -
-                                             ((int64_t) basalt::core::exp_flag("card1_kv_margin_mib", 512) << 20));
+                                             (r.kv_margin_mib << 20));
                 const int64_t kv_floor = *context.kv_floor;
                 const int64_t cell_b = r.st.ss.max_cells > kv_floor
                     ? (int64_t) (basalt::core::session_kv_bytes_for(r.st.ss, r.st.ss.max_cells) -
@@ -387,9 +388,10 @@ int cache_fill(Context& context) {
                           (r.st.ss.max_cells - kv_floor)
                     : 0;
                 if (cell_b > 0)
-                    basalt::log::info("basalt generate", "pool: CUDA1 free for elastic K/V: %.2f GiB above the "
-                                         "reserve and the desktop margin (about %lld cells in all)",
-                                 (double) kv_room / 1073741824.0, (long long) (kv_room / cell_b));
+                    basalt::log::info("basalt generate", "pool: CUDA%d free for elastic K/V: %.2f GiB above the "
+                                         "reserve and the %lld MiB K/V margin (about %lld cells in all)",
+                                 r.st.dev, (double) kv_room / 1073741824.0, (long long) r.kv_margin_mib,
+                                 (long long) (kv_room / cell_b));
             }
             // the UNIQUE pairs this replica holds: the profile may repeat a pair, and `admit` of a repeated pair
             // returns its slot again, so `filled` can count one pair more than once

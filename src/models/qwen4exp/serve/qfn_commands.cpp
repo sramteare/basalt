@@ -271,7 +271,8 @@ int QfnRuntime::init_after_input() {
     if (const int code = capture_windows()) return code;   // gpu-mode pool: init_pool_cards runs in it, before READY
     if (const int code = init_batch()) return code;
     card_start(0);   // gpu-mode pool: card 0's round thread, when workers[0].ok
-    card_start(1);   // gpu-mode pool: card 1's round thread, when pool_worker_gate passed
+    // gpu-mode pool: each replica card's round thread, when its gate passed (card_start checks workers[c].ok)
+    for (size_t ci = 0; ci < replicas.size(); ++ci) card_start((int) ci + 1);
     return 0;
 }
 
@@ -284,7 +285,7 @@ int QfnRuntime::init_after_input() {
 void QfnRuntime::init_read_cards() {
     read_cards.clear();
     // one entry per card at most: the hooks keep pointers to entries, so they must never move
-    read_cards.reserve(workers.size());
+    read_cards.reserve((size_t) worker_count());
     ReadCard r0{};
     r0.card = 0;
     r0.dev = 0;
@@ -306,7 +307,7 @@ void QfnRuntime::init_read_cards() {
     r0.ov_active = &ov_active;
     r0.ckd = &ckd;
     read_cards.push_back(r0);
-    read_books.assign(workers.size(), SoloBook{});
+    read_books.assign((size_t) worker_count(), SoloBook{});
     book_card = 0;
 }
 
@@ -326,7 +327,8 @@ void QfnRuntime::load_read_book(int card) {
 }
 
 void QfnRuntime::at_exit() {
-    for (int ci = 1; ci >= 0; --ci) card_stop(ci);   // gpu-mode pool: the rounds end before the engine's last reports
+    for (int ci = worker_count() - 1; ci >= 0; --ci)
+        card_stop(ci);   // gpu-mode pool: the rounds end before the engine's last reports
     // card 0's `parts` IS `pf_parts` (set in init_read_cards above), so card 0's buffers free exactly as before
     for (ReadCard& rc : read_cards) {
         for (PfPart& p : *rc.parts) {   // a read beside the decoding slots that ended with its own memory still held

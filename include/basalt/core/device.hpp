@@ -50,6 +50,12 @@ struct DeviceRates {
 };
 DeviceRates device_rates(int ordinal);
 
+// True when the card drives a display right now: the management library's `nvmlDeviceGetDisplayActive` for the
+// card with the same PCI bus id (the bus id is where the runtime's and the management library's card numbers
+// meet: NVML enumerates every physical card, CUDA_VISIBLE_DEVICES or not). False when the library is not
+// available, the query fails or nothing is active - so a machine without NVML reads as "no display".
+bool device_has_display(int ordinal);
+
 // The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);

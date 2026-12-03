@@ -9,6 +9,14 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+namespace {
+/// EK11b (review F7): the steady-clock ms a prompt-read run stamps into `read_run_started_ms` when its `sp->run`
+/// starts (0 while none is in progress marks the end): the same clock form as kv.cpp's park-wait bound
+int64_t run_started_ms() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
 // Card 0 or not: a raw `BSTOP <target>` that lands while its slot's admission read is running sets bs[target].stop
 // here, and nothing ends the slot on it: when the read finishes, BADM's admission takes a fresh slot (`sl = BSlot{}`,
 // request_finish.cpp:159) and the flag is gone.  The server never sends one mid-read: its consumer only sends BSTOP
@@ -74,8 +82,10 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
             rc_->sp->set_ple_warm(ids.data(), q, r, n - 1);
             const int this_run = run_no++;
             const auto t_run = Clock::now();   // steady_clock (state.hpp:66), the form of the ty/jm timings below
+            runtime_.read_run_started_ms.store(run_started_ms(), std::memory_order_relaxed);   // EK11b (kv.cpp)
             const bool ok = rc_->sp->run(ids.data() + q, r - q, q, e);
             const double run_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_run).count();
+            runtime_.read_run_started_ms.store(0, std::memory_order_relaxed);   // EK11b: the run is over
             if (lend_pool) rc_->sp->set_cpu_pool(nullptr);
             if (!ok) return false;
             const int64_t run_q = q;
@@ -116,7 +126,9 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
         const bool lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
         if (lend_pool) { rc_->sp->set_cpu_pool(&runtime_.pool); rc_->sp->set_cpu_share(runtime_.o.prefill_cpu_share); }
+        runtime_.read_run_started_ms.store(run_started_ms(), std::memory_order_relaxed);   // EK11b (kv.cpp)
         const bool ok = rc_->sp->run(ids.data() + a0, b0 - a0, a0, e);
+        runtime_.read_run_started_ms.store(0, std::memory_order_relaxed);   // EK11b: the run is over
         if (lend_pool) rc_->sp->set_cpu_pool(nullptr);
         return ok;
     }
@@ -196,7 +208,9 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         runtime_.ov_ckpts_skipped = 0;   // this read counts its own skips (the on_chunk lambda, conversation.cpp)
         std::thread th([&] {
             const basalt::core::OnDevice on(rc_->dev);
+            runtime_.read_run_started_ms.store(run_started_ms(), std::memory_order_relaxed);   // EK11b (kv.cpp)
             ok = rc_->sp->run(ids.data() + a0, b0 - a0, a0, terr);
+            runtime_.read_run_started_ms.store(0, std::memory_order_relaxed);   // EK11b: the run is over
             if (ok && runtime_.ov_post) {   // (the checkpoint's copy to the host beside the windows)
                 ok = runtime_.ov_post();
                 runtime_.ov_post_done = ok;
@@ -262,7 +276,8 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 if (gave > 0) { ++ov_parks; ov_park_bytes += gave; }
             } else if (rc_->card == 0) {   // EK10b2: a read on card 0 never returns to dispatch either, and no card
                                            // hold is held here (the chunk job above gave the reading card's lock
-                                           // back): card 1's waiting slots are served at this boundary too.  Card
+                                           // back): the replica cards' waiting slots are served at this boundary
+                                           // too.  Card
                                            // 0's own asks keep their prologue - the window below parks where it
                                            // stands - so only card1_park_service runs here, never card0_park_service.
                 runtime_.card1_park_service();
@@ -352,7 +367,10 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         // each chunk runs as a prefill of its own here, so the next chunk's n-gram rows would wait for it: once
         // this chunk has its rows, the rows that follow it are read into the row cache beside it
         rc_->sp->set_ple_warm(ids.data(), q, r, n - 1);
-        if (!rc_->sp->run(ids.data() + q, r - q, q, e)) return false;
+        runtime_.read_run_started_ms.store(run_started_ms(), std::memory_order_relaxed);   // EK11b (kv.cpp)
+        const bool run_ok = rc_->sp->run(ids.data() + q, r - q, q, e);
+        runtime_.read_run_started_ms.store(0, std::memory_order_relaxed);   // EK11b: the chunk's run is over
+        if (!run_ok) return false;
         q = r;
         if (q >= b0) continue;
         // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD is for this read

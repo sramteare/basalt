@@ -358,9 +358,10 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
                         backed >= 0 && (int64_t) live.size() > backed) live_ok = false;   // < 0: no arenas, all backed
                 }
                 bool fit_ok = kv_fit(to, upto + kKvGrowCells, e);
-                if (!fit_ok && session_card(to) != 0 && kv_short1.load()) {   // EK10a: the card's idle
-                    // conversations go before the admission is refused (the same park make_room's card-1 branch
-                    // does for a read), under this hold: the TARGET slot is never a candidate (`skip`: the fit
+                if (!fit_ok && session_card(to) != 0 &&
+                    kv_short_c[(size_t) slot_card(b)].load()) {   // EK10a: the card's idle conversations go before
+                    // the admission is refused (the same park make_room's replica branch does for a read), under
+                    // this hold: the TARGET slot is never a candidate (`skip`: the fit
                     // just asked for its room; its old conversation stays mapped) and the read session is not a
                     // listed slot at all (idle_list's card != 0 lists slots only).  Retry once; refuse below
                     // only if it still refuses.
@@ -377,11 +378,12 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
                                           "conversations: %s", b, slot_card(b), pe.c_str());
                 }
                 if (!fit_ok || !kv_release(to, upto + kKvGrowCells, e)) {
-                    // (EK4) a card-1 refusal is read from card 1's own flag, never card 0's kv_short (the fit ran
+                    // (EK4) a replica refusal is read from that card's own flag, never card 0's kv_short nor another
+                    // card's (the fit ran
                     // on this thread under this hold, so the flag is this fit's answer).  It only names the stop
                     // in the log: the caller ends the admission either way (request_finish: "batch admission
                     // failed", BADM done, the engine runs on - exactly card 0's refusal's handling)
-                    if (session_card(to) != 0 && kv_short1.load())
+                    if (session_card(to) != 0 && kv_short_c[(size_t) slot_card(b)].load())
                         basalt::log::warn("basalt batch", "slot %d's admission refused: %s", b, e.c_str());
                     return false;
                 }

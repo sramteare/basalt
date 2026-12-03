@@ -355,7 +355,11 @@ private:
 class QfnRuntime final : public Runtime, private Context {
 public:
     explicit QfnRuntime(Context& context)
-        : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {}
+        : Runtime(context.o, context.model_file, context.err, context.n_vocab, context.grammar_vocab), Context(context) {
+        // EK11b: one worker record per card (card 0 plus one per replica); `replicas` is filled by load before the
+        // runtime is built, and nothing adds a replica afterwards
+        workers = std::make_unique<CardWorker[]>(replicas.size() + 1);
+    }
     /// The error path never calls at_exit, and a joinable card worker at destruction would abort the process.
     ~QfnRuntime() override;
     void stop_round_threads() override;
@@ -380,7 +384,7 @@ public:
     // card 0's worker runs only when card 1's does (batch.cpp:470-477)
     bool slot_on_worker(int b) const override { return card_on_worker(slot_card(b)); }
     std::mutex* card_mutex(int card) const override { return card_on_worker(card) ? &workers[(size_t) card].mu : nullptr; }
-    void card_waiting(int card, int delta) const override { if (card >= 0 && card < (int) workers.size()) workers[(size_t) card].waiting += delta; }
+    void card_waiting(int card, int delta) const override { if (card >= 0 && card < worker_count()) workers[(size_t) card].waiting += delta; }
     /// card_fair: does `card`'s round worker want its worker mutex right now? If so, set `taken` to the worker's take
     /// counter (so a CardHold hands the lock over when it moves) and return true. A worker never started (`!on`), idle,
     /// napping or stopped leaves `wants` 0, so this is false and no hold waits for it.
@@ -403,9 +407,16 @@ public:
             park_need1[(size_t) b].store(0, std::memory_order_release);   // EK10c: its card-1 ask too
         if (b >= 0 && b < (int) kv_wait_log.size()) kv_wait_log[(size_t) b].reset();   // its reason log too
     }
-    bool worker_failed() const override { for (const CardWorker& w : workers) if (w.failed.load()) return true; return false; }
+    bool worker_failed() const override {
+        for (int c = 0; c < worker_count(); ++c)
+            if (workers[(size_t) c].failed.load()) return true;
+        return false;
+    }
     bool worker_running() const override {
-        for (const CardWorker& w : workers) if (w.on && w.thr.joinable() && !w.failed.load()) return true;
+        for (int c = 0; c < worker_count(); ++c) {
+            const CardWorker& w = workers[(size_t) c];
+            if (w.on && w.thr.joinable() && !w.failed.load()) return true;
+        }
         return false;
     }
     int card_count() const override { return (int) cards.size(); }
@@ -582,12 +593,14 @@ private:
     int64_t kv_moves{};
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     bool kv_short{};
-    /// gpu-mode pool (EK4): card 1's own refusal flag, never shared with card 0's `kv_short`: the two cards' fits
-    /// run concurrently under different locks (each card's own worker mutex, or a CardHold on that card), and card
-    /// 0's kv_fit resets `kv_short` at its entry.  `kv_fit_card1` clears this at its entry and sets it true on a
-    /// refusal; every reader of a card-1 refusal (round_prologue's card-1 iterations, make_room's replica fit, the
-    /// admission copy C2) reads it, never `kv_short`.  Written and read only while the writer holds card 1's lock
-    std::atomic<bool> kv_short1{false};
+    /// gpu-mode pool (EK4, EK11: one flag per card): each replica card's own refusal flag, never shared with card
+    /// 0's `kv_short` nor between the replica cards: their fits run concurrently under different locks (each card's
+    /// own worker mutex, or a CardHold on that card), and card 0's kv_fit resets `kv_short` at its entry.
+    /// `kv_fit_card1` clears the session's card's flag at its entry and sets it true on a refusal; every reader of a
+    /// replica refusal (round_prologue's replica iterations, make_room's replica fit, the admission copy C2) reads
+    /// the slot's / session's card's flag, never `kv_short`.  Written and read only while the writer holds that
+    /// card's lock.  Indexed by card (entry 0 unused, card 0 has `kv_short`); allocated in init_batch with the slots
+    std::unique_ptr<std::atomic<bool>[]> kv_short_c{};
     /// gpu-mode pool (6d8): card 0's round worker refused a grow that only a park could fit, and parking is the
     /// command thread's (kv_fit's may_park false): the bytes still short (asks take the max), 0 when none.
     /// park_want_at: when the current ask was first set (ns on the steady clock, the service times its wait).
@@ -600,19 +613,32 @@ private:
     /// wait has seen a service since its ask that gave <= 0 goes on without another one (kv.cpp's ask points)
     std::atomic<int64_t> park_last_given{};
     std::atomic<int64_t> park_served{};
-    /// EK10b: card 1's own asks, never shared with card 0's above (as `kv_short1` with `kv_short`, EK4: the two
-    /// cards' fits and services run concurrently under different locks): per slot, the bytes card 1's round worker
-    /// is short of (kv_fit_card1's ask, EK10c: the slot's own entry, not one max - its worker clears it when the
-    /// wait ends, with or without a service; card1_park_service serves the max over the card's slots and clears
-    /// none), what the last card1_park_service gave back (<= 0: nothing) and how many services ran - a slot whose
-    /// wait has seen a service since its ask that gave <= 0 refuses for real.
-    /// No card-1 code touches card 0's park_* atomics, and card 1's ask has no park_want_at/any counterpart: its
-    /// service always parks any idle conversation of the card (park_idle's `card != 0` rule, conversation.cpp).
-    /// Per slot (sized with the slots in init_batch, all 0): written only by the slot's card-1 worker on its own
-    /// wait, read by card1_park_service on the command thread - hence the atomics
+    /// EK10b: the replica cards' own asks, never shared with card 0's above (as `kv_short_c` with `kv_short`, EK4 +
+    /// EK11: one set per card, the cards' fits and services run concurrently under different locks): per slot, the
+    /// bytes that card's round worker is short of (kv_fit_card1's ask, EK10c: the slot's own entry, not one max -
+    /// its worker clears it when the wait ends, with or without a service; card1_park_service serves each card's
+    /// max over its slots and clears none), what that card's last park service gave back (<= 0: nothing) and how
+    /// many services that card ran - a slot whose wait has seen a service since its ask that gave <= 0 refuses for
+    /// real.
+    /// No replica-card code touches card 0's park_* atomics, and a replica ask has no park_want_at/any counterpart:
+    /// its service always parks any idle conversation of the card (park_idle's `card != 0` rule, conversation.cpp).
+    /// park_need1 is per slot (sized with the slots in init_batch, all 0): written only by the slot's card worker on
+    /// its own wait, read by card1_park_service on the command thread - hence the atomics.  The last two are
+    /// indexed by card like `kv_short_c` (entry 0 unused), allocated with it in init_batch
     std::unique_ptr<std::atomic<int64_t>[]> park_need1{};
-    std::atomic<int64_t> park_last_given1{};
-    std::atomic<int64_t> park_served1{};
+    std::unique_ptr<std::atomic<int64_t>[]> park_last_given_c{};
+    std::unique_ptr<std::atomic<int64_t>[]> park_served_c{};
+    /// EK11: the park service count of card `ci` (card 0's `park_served`, a replica card's `park_served_c` entry)
+    int64_t served_of_card(int ci) const {
+        return ci == 0 ? park_served.load(std::memory_order_acquire)
+                       : park_served_c[(size_t) ci].load(std::memory_order_acquire);
+    }
+    /// EK11b (review F7): steady-clock ms of the START of the prompt-read run in progress (one Prefill `sp->run` on
+    /// any read card; set right before the run and cleared to 0 right after it in serve/prompt_read.cpp): a replica
+    /// slot's park wait is not ended for real while a run is in progress - the command thread only reaches
+    /// card1_park_service between commands and at the read runs' boundaries, so that run's service comes when the
+    /// run ends - and the wait still never runs past `--exp card1_park_wait_max_ms` since the ask (kv.cpp)
+    std::atomic<int64_t> read_run_started_ms{0};
     /// the last kv_fit on this thread refused a grow that only a park could fit (may_park false): the bytes it was
     /// short by, 0 none - round_prologue logs the slot's wait with it, once per wait
     int64_t park_asked{};
@@ -673,9 +699,15 @@ private:
         std::atomic<bool> failed{false};      ///< its round failed: dispatch ends the run with Flow::error
         std::vector<float> pro_ms{};          ///< card_loop's own round_prologue times, ms; reported and cleared at idle (this thread only: no lock)
     };
-    std::array<CardWorker, 2> workers{};      ///< indexed by card (cards[ci].card); gpu-mode pool supports 2 cards
+    /// indexed by card (cards[ci].card): card 0 plus one record per replica (`worker_count`), allocated in the ctor.
+    /// unique_ptr<CardWorker[]> and not std::vector: CardWorker holds a mutex and a condition_variable, so it is
+    /// neither movable nor copyable, and no std::vector could ever be resized while holding one
+    std::unique_ptr<CardWorker[]> workers{};
+    /// gpu-mode pool: the worker records' count: card 0 plus one per replica (the cards[]/slot_card index space;
+    /// `replicas` is filled by load before the runtime is built, so this is also cards.size() after init_batch)
+    int worker_count() const { return (int) replicas.size() + 1; }
     /// gpu-mode pool: does card `ci` have a worker running its rounds?  False for a card with no worker record
-    bool card_on_worker(int ci) const { return ci >= 0 && ci < (int) workers.size() && workers[(size_t) ci].on; }
+    bool card_on_worker(int ci) const { return ci >= 0 && ci < worker_count() && workers[(size_t) ci].on; }
     /// does a slot decode on the card `rc` reads on? (read_card.hpp)
     bool read_beside(const ReadCard& rc) {
         return read_beside_for(rc.card, reads_beside_decoding(), card_slot_active(rc.card));
@@ -691,9 +723,10 @@ private:
     /// gpu-mode pool (6d8): per slot, park_served at its wait's first ask (-1: no ask of the current wait yet):
     /// a service past that mark that gave <= 0 ends the wait as the old park() returning 0 did (kv.cpp, batch.cpp)
     std::vector<int64_t> park_ask_served{};
-    /// EK10b3: per card-1 slot, the steady-clock ms of the current wait's first ask (0: none): a wait still
-    /// unserved `--exp card1_park_wait_ms` (default 2000) after it is refused for real (kv.cpp).  Set with
-    /// park_ask_served's -1 -> served-count step on the wait's first ask; touched only by card 1's worker on
+    /// EK10b3: per replica slot, the steady-clock ms of the current wait's first ask (0: none): a wait still
+    /// unserved `--exp card1_park_wait_ms` (default 2000) with no read run in progress, or `card1_park_wait_max_ms`
+    /// (default 60000) outright, after it is refused for real (EK11b, kv.cpp).  Set with
+    /// park_ask_served's -1 -> served-count step on the wait's first ask; touched only by the slot's card worker on
     /// its own slots, so no lock guards it beyond park_ask_served's
     std::vector<int64_t> park_ask_at1{};
     /// per slot, the K/V wait's reason log (kv_wait_stat.hpp): its current reason and segment, the loan/park/other
@@ -803,21 +836,26 @@ private:
     /// gpu-mode pool: the card a session was carved on: a replica's `st.dev` for its solo session and for that
     /// card's slot sessions (the objects load/sessions.cpp carved), 0 for card 0's sessions and unknown ones
     int session_card(const basalt::core::SessionState& s);
+    /// EK11: the same mapping in the CARD-index space (`cards`/`workers`/`slot_card`'s index, the replica's position
+    /// in `replicas` + 1), for the per-card K/V and park state: `session_card` returns the device, which is only
+    /// the same number while a card's device number equals its card index
+    int session_card_index(const basalt::core::SessionState& s);
     /// gpu-mode pool (EK3): kv_fit/kv_release of a card-1 session (`session_card` nonzero): the cells are paid for
     /// with that card's free VRAM above `o.vram_reserve_mib` alone and its expert cache is never touched (never
     /// shrunk, never regrown).  A grow it cannot pay (or cannot map) is refused like card 0's refusal at the cache
-    /// floor (the per-card `kv_short1` with the error), and a release just unmaps the session's own arenas.
+    /// floor (the session's card's `kv_short_c` entry with the error), and a release just unmaps the session's own
+    /// arenas.
     /// `min_cells` (EK4, -1: none) is card 0's partial-fit floor: the grow falls back to max(min_cells, backed)
     /// when `cells` does not fit the free VRAM but that does.  `slot` (EK10b, -1: none): the batch slot
     /// round_prologue is fitting - on the card's round worker its room refusal asks card1_park_service
-    /// (the slot's park_need1 entry) and comes back with `e` empty and kv_short1 false (= wait) instead of
-    /// stopping the reply.
+    /// (the slot's park_need1 entry) and comes back with `e` empty and the card's `kv_short_c` entry false
+    /// (= wait) instead of stopping the reply.
     bool kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std::string& e, int64_t min_cells = -1,
                       int slot = -1);
     bool kv_release_card1(basalt::core::SessionState& s, int64_t cells, std::string& e);
-    /// EK10a: how many bytes a `kv_fit_card1(s, cells)` that just refused with `kv_short1` was short of its
-    /// card's room (`session_kv_grow_bytes` minus the free VRAM above the reserve and the `--exp
-    /// card1_kv_margin_mib` desktop margin, as the fit computes it) - the `need` for
+    /// EK10a: how many bytes a `kv_fit_card1(s, cells)` that just refused with the session's card's `kv_short_c`
+    /// entry was short of its card's room (`session_kv_grow_bytes` minus the free VRAM above the reserve and the
+    /// replica-card K/V margin, as the fit computes it) - the `need` for
     /// the `park_idle` before the one retry (0: the refusal was a failed map, a park cannot pay for it)
     int64_t kv_card1_short_bytes(basalt::core::SessionState& s, int64_t cells);
     /// the FNV-1a hash of one row of head logits, read from the verifier `v` that ran the window holding row `t`
@@ -836,10 +874,11 @@ private:
     /// dispatch between commands and between the worker-slice waits: parks what card 0's worker asked for
     /// (park_want, kv.cpp) under card 0's lock, wakes the worker, and says what it did
     void card0_park_service() override;
-    /// EK10b: the same for card 1's worker's asks (park_need1, kv_fit_card1): parks the card's idle conversations
-    /// under card 1's lock, wakes its worker, and says what it did.  Called from card0_park_service's end (EK10c:
+    /// EK10b (EK11: every replica card, not only card 1): the same for the replica cards' worker asks (park_need1,
+    /// kv_fit_card1): for each replica card with a worker that has asks, parks that card's idle conversations under
+    /// that card's lock, wakes its worker, and says what it did.  Called from card0_park_service's end (EK10c:
     /// after card 0's own service on every path out of it, never nested in its hold), so every existing call site
-    /// serves both cards.  Not virtual: no generic code needs to know it exists.
+    /// serves the replica cards too.  Not virtual: no generic code needs to know it exists.
     void card1_park_service();
     void enc_command(const std::string& cmd) override;
     bool copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t tail_id, std::string& e,

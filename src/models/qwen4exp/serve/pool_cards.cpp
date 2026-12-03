@@ -313,7 +313,7 @@ QfnRuntime::~QfnRuntime() {
 // thread is not joinable, and the quit flag it leaves set is read by no thread that is still running once the
 // join returned.
 void QfnRuntime::stop_round_threads() {
-    for (int ci = 1; ci >= 0; --ci) card_stop(ci);
+    for (int ci = worker_count() - 1; ci >= 0; --ci) card_stop(ci);
 }
 
 // the idle summary of one replica card: the same line next_batch_window prints per replica at a round end
@@ -383,11 +383,15 @@ void QfnRuntime::card_loop(int ci) {
                                               // Runtime::trace_error_dump calls stop_round_threads() before rec.stop()
                                               // (runtime.cpp:91-92), and ~QfnRuntime calls stop_round_threads() before
                                               // ~Runtime stops the recorder (state.hpp:138-141)
-    // trace: this thread's NVTX category name: one per card worker, sized to the workers array (a new card's worker
-    // adds its name to the table too, or this assert fires)
-    static constexpr const char* const kCardNames[] = {"card 0", "card 1"};
-    static_assert(sizeof kCardNames / sizeof kCardNames[0] == sizeof workers / sizeof workers[0],
-                  "pool card trace: one NVTX category name per card worker");
+    // trace: this thread's NVTX category name: workers is sized at run time (replicas + 1), so the table covers
+    // every card category id the trace layout has (kCardCategory0..kReserved-1; the assert ties it to that space).
+    // A new card's worker names itself here too, or this assert fires
+    static constexpr const char* const kCardNames[] = {"card 0",  "card 1",  "card 2",  "card 3",  "card 4",
+                                                       "card 5",  "card 6",  "card 7",  "card 8",  "card 9",
+                                                       "card 10", "card 11", "card 12"};
+    static_assert(sizeof kCardNames / sizeof kCardNames[0] ==
+                      (size_t) ((uint32_t) basalt::core::trace::Category::kReserved - kCardCategory0),
+                  "pool card trace: one NVTX category name per card category");
     basalt::core::trace::bind_category(kCardCategory0 + (uint32_t) ci, kCardNames[(size_t) ci]);
     basalt::core::trace::Recorder::get().name_lane(
         1 + ci, "card " + std::to_string(ci));   // trace: the lane name in the ring dumps (a no-op string-wise if the
@@ -658,18 +662,20 @@ void QfnRuntime::card_loop(int ci) {
                         for (int b = c.first; b <= last; ++b)
                             if (bs[(size_t) b].active && kv_wait[(size_t) b] != 0) any_waiting = true;
                         if (any_waiting) {
-                            // EK10c (review F6): the loan/read block is card 0's condition: card 1's nap must not
-                            // wake on card 0's loan/read changes (its own served counter and the 2 ms bound wake it)
+                            // EK10c (review F6): the loan/read block is card 0's condition: a replica card's nap
+                            // must not wake on card 0's loan/read changes (its own served counter and the 2 ms bound
+                            // wake it)
                             const bool blocked =
                                 ci == 0 && (card0_loan_out.load() || ov_active.load());
-                            // EK10b: the nap's own card's served counter wakes it early (card 1: park_served1)
-                            const int64_t served =
-                                (ci == 0 ? park_served : park_served1).load(std::memory_order_acquire);
+                            // EK10b/EK11: the nap's OWN card's served counter wakes it early (card 0: park_served,
+                            // a replica card c: park_served_c[c] - a worker runs only in pool mode, where
+                            // init_batch sized the arrays over the cards): a replica card never wakes on another
+                            // card's service
+                            const int64_t served = served_of_card(ci);
                             w.cv.wait_for(lk, std::chrono::milliseconds(2), [this, &w, blocked, served, ci] {
                                 return w.quit ||
                                        (blocked && !card0_loan_out.load() && !ov_active.load()) ||
-                                       (ci == 0 ? park_served : park_served1).load(std::memory_order_acquire) >
-                                           served;
+                                       served_of_card(ci) > served;
                             });
                             if (rt) {   // rtrace: the round was skipped with slots in kv_wait: this iteration is
                                         // part of the client's gap - count it and remember who waited
