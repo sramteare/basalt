@@ -212,6 +212,16 @@ class Cards(unittest.TestCase):
         e.slot_busy[slot] = True
         self.assertEqual(e.pick_slot([0, 0, 0, 0], 8, "s1"), 0)        # GPU 2 busy now: the next goes to GPU 3
 
+    def test_a_card_filter_leaves_a_refused_card_out_of_the_pick(self):
+        """`exclude_cards` (the GPU ids to skip, as a card that refused the prompt) keeps that card out of the pick;
+        empty/None is the unchanged pick, and excluding every card's GPU makes the pick return None (the wait)."""
+        e = pick_engine(4, [0, 0, 1, 1])
+        self.assertEqual(e.slot_card[e.pick_placement([0, 0, 0, 0], 8, "s").slot], 0)                       # default
+        self.assertEqual(e.slot_card[e.pick_placement([0, 0, 0, 0], 8, "s", exclude_cards=set()).slot], 0)   # empty
+        self.assertEqual(e.slot_card[e.pick_placement([0, 0, 0, 0], 8, "s", exclude_cards={0}).slot], 1)     # card 0 out
+        self.assertEqual(e.slot_card[e.pick_placement([0, 0, 0, 0], 8, "s", exclude_cards={1}).slot], 0)     # card 1 out
+        self.assertIsNone(e.pick_placement([0, 0, 0, 0], 8, "s", exclude_cards={0, 1}))                      # all out
+
     def start_engine(self, info):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

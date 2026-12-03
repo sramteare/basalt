@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 # The ERR codes the engine gives a machine-readable form: `ERR <code> key=N ...: <message>`
-ERR_CODES = ("context_overflow", "context_no_room")
+ERR_CODES = ("context_overflow", "context_no_room", "context_no_room_card")
 
 
 def split_err(text: str) -> tuple[str | None, dict[str, int], str]:
@@ -48,6 +48,24 @@ class EngineSilent(EngineDied):
 class EngineError(ValueError):
     """The engine failed a request for a reason of its own (a CUDA error, a timed-out device wait): a 500, not the
     request's fault. A ValueError, so every path that ends a request on the engine's ERR line still does."""
+
+
+class NoRoomCard(EngineError):
+    """A card refused a prompt even after parking its idle conversations (`ERR context_no_room_card`): the card's free
+    VRAM cannot hold this prompt now. The BGEN loop gives the slot back and re-picks another card; it reaches a
+    handler only if it escapes. An EngineError (a ValueError) so a mid-stream failure is covered by the stream paths'
+    existing error event, but the handler answers a non-streamed one with a 503, not the EngineError 500."""
+
+    def __init__(self, card: int | None, message: str):
+        super().__init__(message)
+        self.card = card
+
+
+class NoRoomAnyCard(EngineError):
+    """Every GPU card refused the prompt in turn, over a bounded number of rounds: no card's free VRAM holds it now.
+    A 503, not a 500: it is not the engine's fault and may fit once other requests free memory. An EngineError (a
+    ValueError) so a mid-stream failure surfaces as the stream's error event; the handler keeps a non-streamed one at
+    503 with a clause before the EngineError/ValueError ones."""
 
 
 class ClientGone(Exception):

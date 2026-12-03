@@ -176,7 +176,7 @@ basalt::core::SessionState& QfnRuntime::slot_state(int b) {
 
 // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
 bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t tail_id, std::string& e,
-                              std::optional<basalt::program::serve::CardHold>* keep) {
+                              std::optional<basalt::program::serve::CardHold>* keep, int* refused_card) {
     const int64_t upto = (int64_t) ids.size();
     // The hold the function takes for its LAST phase is handed out through `keep` when one is given, so it outlives
     // the call: BADM keeps the target card's lock from the copy's last phase on that card through activation and the
@@ -380,11 +380,20 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
                 if (!fit_ok || !kv_release(to, upto + kKvGrowCells, e)) {
                     // (EK4) a replica refusal is read from that card's own flag, never card 0's kv_short nor another
                     // card's (the fit ran
-                    // on this thread under this hold, so the flag is this fit's answer).  It only names the stop
-                    // in the log: the caller ends the admission either way (request_finish: "batch admission
-                    // failed", BADM done, the engine runs on - exactly card 0's refusal's handling)
-                    if (session_card(to) != 0 && kv_short_c[(size_t) slot_card(b)].load())
+                    // on this thread under this hold, so the flag is this fit's answer).  It only names the stop in the
+                    // log; the caller ends the admission (request_finish: "batch admission failed"). For this replica
+                    // no-VRAM refusal that end is now an `ERR context_no_room_card` (below), so the server re-picks a
+                    // card with room (FX5f); any other copy failure still ends BADM done, the engine runs on - as
+                    // card 0's refusal's handling always did.
+                    if (session_card(to) != 0 && kv_short_c[(size_t) slot_card(b)].load()) {
                         basalt::log::warn("basalt batch", "slot %d's admission refused: %s", b, e.c_str());
+                        // (FX5f) this is the replica card's own no-VRAM refusal: name the card to BADM's caller so it
+                        // prints `ERR context_no_room_card` (like make_room's read refusal) and the server re-picks a
+                        // card with room, instead of ending the request on the empty reply this admission left. The
+                        // slot was never written (the restore below never ran), so it can be handed back untouched.
+                        if (refused_card != nullptr)
+                            *refused_card = slot_card(b);
+                    }
                     return false;
                 }
             }

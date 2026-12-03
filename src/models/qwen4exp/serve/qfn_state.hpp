@@ -882,7 +882,8 @@ private:
     void card1_park_service();
     void enc_command(const std::string& cmd) override;
     bool copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t tail_id, std::string& e,
-                      std::optional<basalt::program::serve::CardHold>* keep = nullptr) override;
+                      std::optional<basalt::program::serve::CardHold>* keep = nullptr,
+                      int* refused_card = nullptr) override;
     /// Everything that wrote the solo session (`rsp`) waited for - the verifier's commit event, the drafter's
     /// stream - in place of the admission copy's device sync, which would stop card 0's round streams too (slots.cpp)
     bool rsp_settled(const ReadCard& rc, std::string& e);

@@ -22,7 +22,8 @@ from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
-from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
+from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
+                                 NoRoomAnyCard, NoRoomCard)
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -670,6 +671,11 @@ def make_handler(target: Service | Router):
                         self._detokenize(req)
                     else:
                         self._json(404, {"error": {"message": "not found"}})
+            except (NoRoomAnyCard, NoRoomCard) as e:            # no card can hold it now: a transient 503, never a 500
+                if path == "/v1/responses":
+                    self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                else:
+                    self._json(503, {"error": {"type": "server_error", "message": str(e)}})
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":
                     self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
@@ -914,6 +920,8 @@ def make_handler(target: Service | Router):
             if not req.get("stream"):
                 try:
                     result = responses_api.collect(items)
+                except (NoRoomAnyCard, NoRoomCard) as e:         # no card can hold it: a 503, not the EngineError 500
+                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
                 except EngineDied as e:
                     return self._json(503, responses_error_body(self._died(e), "server_error",
                                                                 code="server_error"))

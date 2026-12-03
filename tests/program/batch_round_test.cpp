@@ -533,7 +533,8 @@ public:
     Flow run_request() override { std::abort(); }
     bool park_current(size_t, int64_t) override { std::abort(); }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { std::abort(); }
-    bool copy_to_slot(int, const std::vector<int32_t>&, int64_t, std::string&, std::optional<CardHold>*) override {
+    bool copy_to_slot(int, const std::vector<int32_t>&, int64_t, std::string&, std::optional<CardHold>*,
+                      int* = nullptr) override {
         std::abort();
     }
     bool slot0_solo() const override { std::abort(); }

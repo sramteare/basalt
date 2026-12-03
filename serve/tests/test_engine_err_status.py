@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.engine.errors import EngineError  # noqa: E402
+from serve.engine.errors import ERR_CODES, EngineError, split_err  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import request_err  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -50,6 +50,15 @@ class EngineErrStatus(unittest.TestCase):
         for text in (REFUSED, "grammar: bad rule", "logit_bias: id out of range", "bad request: max_new"):
             e = request_err(text)
             self.assertIs(type(e), ValueError, text)
+
+    def test_the_no_room_card_line_is_coded_and_still_an_engine_error(self):
+        """The card-1 refusal parses into code+fields+message; uncaught it is still an EngineError (the BGEN loop
+        catches it and re-picks another card, so it only reaches a handler as a fallback)."""
+        self.assertIn("context_no_room_card", ERR_CODES)
+        text = "context_no_room_card prompt=5000 card=1: CUDA1 has no free VRAM for more K/V"
+        self.assertEqual(split_err(text), ("context_no_room_card", {"prompt": 5000, "card": 1},
+                                           "CUDA1 has no free VRAM for more K/V"))
+        self.assertIsInstance(request_err(text), EngineError)
 
     def statuses(self, err):
         tok = ByteTokenizer()

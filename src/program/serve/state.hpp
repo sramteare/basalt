@@ -195,7 +195,7 @@ public:
     /// one (the request's x, the prompt's last token), so its copy passes that id and the target card's drafter
     /// notes the whole prompt (slots.cpp C3); every other caller passes -1.
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t tail_id, std::string& e,
-                              std::optional<CardHold>* keep = nullptr) = 0;
+                              std::optional<CardHold>* keep = nullptr, int* refused_card = nullptr) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     /// gpu-mode pool: the batch slots are full replicas, each on its own card (a BGEN admission reads on the

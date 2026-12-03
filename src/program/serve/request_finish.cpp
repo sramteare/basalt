@@ -128,6 +128,9 @@ Flow Request::complete() {
         // (begin_request) and the activation; the earlier copy phases, the prompt read and admit_draft() stay
         // unlocked, so the card keeps decoding through them.
         std::optional<CardHold> card_hold;
+        int refused_card = -1;   // (FX5f) a replica card != 0 that refused the admission copy for lack of its free
+                                 // VRAM; copy_to_slot names it, and the BADM line below becomes an ERR so the server
+                                 // re-picks another card instead of ending the request on the empty reply
         if (cont && in_slot) {   // the slot holds the prompt already; only its draft K/V is staged
             card_hold.emplace(runtime_, runtime_.slot_card(runtime_.admit_slot), "badm");   // its card must not round over the rebind and the staging
             slot_state_back(runtime_.admit_slot);
@@ -141,7 +144,8 @@ Flow Request::complete() {
             // a first_in_batch's live stops at the prompt's next-to-last token: its x (the last one, which the
             // slot's first window feeds) goes along so the target card's drafter notes the whole prompt (slots.cpp)
             if (!runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live,
-                                       first_in_batch ? (int64_t) x : (int64_t) -1, runtime_.err, &card_hold)) {
+                                       first_in_batch ? (int64_t) x : (int64_t) -1, runtime_.err, &card_hold,
+                                       &refused_card)) {
                 basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
                 runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
                 card_hold.reset();   // a failed copy may have left the card's lock held: drop it at once
@@ -197,8 +201,19 @@ Flow Request::complete() {
         if (!cont) {   // the request ends here, not in the batch: its summary now (slot_b == admit_slot for an admitted request)
             if (const std::string sum = runtime_.gaps.take_request_summary(runtime_.admit_slot); !sum.empty()) basalt::log::raw_text(sum);
         }
-        if (!ram_out)   // (after ERR the server reads no BADM)
-            std::printf("BADM %d %d\n", runtime_.admit_slot, admission_badm(first_in_batch, in_slot, cont));   // 2: no token yet
+        if (!ram_out) {   // (after ERR the server reads no BADM)
+            if (refused_card >= 0) {   // (FX5f) a replica card refused the admission copy for lack of its free VRAM:
+                // the copy failed before it wrote the slot (nothing to hand back), so answer the way make_room's read
+                // refusal does and let the server's BGEN loop re-pick a card with room - a BADM 0 would instead end the
+                // request on the empty reply its read produced (the gap seen on the GPU). Card 0 never reaches here.
+                const std::string why = runtime_.err.empty() ? "the card has no free VRAM for a prompt of this size"
+                                                             : runtime_.err;
+                std::printf("ERR context_no_room_card prompt=%lld card=%d: %s\n",
+                            (long long) runtime_.live.size(), refused_card, why.c_str());
+            } else {
+                std::printf("BADM %d %d\n", runtime_.admit_slot, admission_badm(first_in_batch, in_slot, cont));   // 2: no token yet
+            }
+        }
         std::fflush(stdout);
         card_hold.reset();   // the slot's card's worker can take its rounds back now BADM is out
         if (cont) runtime_.slot_admitted(runtime_.admit_slot);   // wake the thread running the slot's rounds

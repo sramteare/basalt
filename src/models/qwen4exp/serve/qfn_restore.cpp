@@ -485,7 +485,9 @@ Flow QfnRequest::make_room() {
                                              // card 0's kv_short nor another card's: the card's
                                              // free VRAM is the limit; refuse this prompt, engine as is
             basalt::log::warn("basalt serve", "prompt of %lld tokens refused: %s", (long long) n, runtime_.err.c_str());
-            std::printf("ERR %s\n", runtime_.err.c_str());
+            const std::string why = runtime_.err.empty() ? "the card has no free VRAM for a prompt of this size"
+                                                          : runtime_.err;   // keep a message so split_err's text parses
+            std::printf("ERR context_no_room_card prompt=%lld card=%d: %s\n", (long long) n, rc_->card, why.c_str());
             return Flow::next;
         }
         if (!kv_ok) {   // the map itself failed: the room is gone, the way the fits below answer that

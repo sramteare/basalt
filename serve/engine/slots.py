@@ -7,10 +7,12 @@ OVERTAKE_MAX = 4        # times a waiting request may be passed by later ones be
 
 
 class Waiter:
-    __slots__ = ("ticket", "skipped")
+    __slots__ = ("ticket", "skipped", "parked")
 
     def __init__(self, ticket: int):
-        self.ticket, self.skipped = ticket, 0
+        # `parked`: a request excluded from every slot that is free right now. It keeps its place in the queue (and its
+        # overtake budget) so it is served in order once a slot it can use frees, but does not hold the head.
+        self.ticket, self.skipped, self.parked = ticket, 0, False
 
 
 class AdmissionQueue:
@@ -31,8 +33,11 @@ class AdmissionQueue:
             self.waiters.remove(w)
 
     def may_go(self, w: Waiter, hit: bool = False) -> bool:
-        """Whether `w` may take a free slot now; a granted overtake is charged to the oldest waiter."""
-        head = self.waiters[0] if self.waiters else w
+        """Whether `w` may take a free slot now. The head is the FIRST NON-PARKED waiter: a parked waiter (a request
+        excluded from every slot that is free right now) keeps its place in the queue but does not block the ones
+        behind it, so it is served in order the moment a card it can use frees instead of starving at the tail.
+        Among non-parked waiters FIFO is unchanged. A granted overtake is charged to that head."""
+        head = next((x for x in self.waiters if not x.parked), w)
         if w is head:
             return True
         if hit and head.skipped < self.overtake_max:

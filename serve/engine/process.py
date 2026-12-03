@@ -55,7 +55,8 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
+from serve.engine.errors import (EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, NoRoomAnyCard,
+                                 NoRoomCard, WakeBlocked, split_err)
 from serve.engine.placement import Candidate, CardLoad, Placement, place
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY, PromptText, room_error
@@ -1201,8 +1202,14 @@ class ProcessEngine:
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
             elif line.startswith("ERR"):
-                self._ctl_erred = True                   # the engine refused it and is idle: no DONE follows
-                raise request_err(line[4:].strip())
+                self._ctl_erred = True                   # the engine refused it and is idle: no BADM follows an ERR
+                # (a read/make_room refusal prints ERR with no DONE; an admission-copy refusal already printed its read's
+                # DONE above, then ERR in place of BADM - FX5f - so a DONE may precede this)
+                text = line[4:].strip()
+                code, fields, message = split_err(text)
+                if code == "context_no_room_card":        # this card cannot hold it: re-pick another card (BGEN loop)
+                    raise NoRoomCard(fields.get("card"), message)
+                raise request_err(text)
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
                 return
@@ -1359,6 +1366,9 @@ class ProcessEngine:
 
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
 
+    NO_ROOM_ROUNDS = 3   # passes over every card a prompt may be refused on (`context_no_room_card`) before a 503
+    NO_ROOM_BACKOFF_S = 2.0   # first wait between no-room rounds (doubles each round), for VRAM to free - a slot
+
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `plen`: what this request still
         has to read (see `to_read` in `_generate_batched`), which a reading request compares its own prompt against
@@ -1509,10 +1519,18 @@ class ProcessEngine:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
+        slot_gpu_used = None            # the GPU (slot_gpu) of the slot this request last ran its BGEN in
+        run_prev = None                 # the last claimed slot's state before this run, to hand back on a refusal
         solo_slot, run0, run_size, ctl_epoch = None, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         yields, solo_again = 0, 0
+        # a card that refused this prompt even after parking (`context_no_room_card`): re-pick off it.  `no_room` holds
+        # the GPU ids to exclude this round; a round ends when every GPU that HAS slots is excluded (`no_room_gpus`,
+        # the same `gpus` mapping pick_placement builds); `no_room_rounds` counts finished rounds before giving up.
+        no_room: set[int] = set()
+        no_room_rounds = 0
+        no_room_gpus = set(getattr(self, "slot_gpu", None) or getattr(self, "slot_card", None) or [0] * len(self.slot_order))
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
@@ -1622,12 +1640,51 @@ class ProcessEngine:
                                         refresh = True
                                         break
                                     cur_meets = meets()
-                                    placed = self.pick_placement(cur_meets, size(), session)
+                                    placed = self.pick_placement(cur_meets, size(), session,
+                                                                 **({"exclude_cards": no_room} if no_room else {}))
                                     slot = None if placed is None else placed.slot
+                                    if slot is None and no_room and self.pick_placement(cur_meets, size(), session) \
+                                            is not None:
+                                        # A slot IS free, but only on a card that refused this prompt (the pick above
+                                        # excluded it): park in place instead of stepping out to the tail - keep this
+                                        # ticket and its queue position (and overtake budget) so we are served in order
+                                        # the moment a card we may use frees and cannot starve under load, while
+                                        # `may_go` skips parked waiters when it finds the head so we do not block the
+                                        # requests behind us off that free excluded card (sglang keeps a request it
+                                        # cannot schedule now in the waiting queue, in place).  We park ONLY for the
+                                        # exclusion: re-pick without it found a slot.  If that also found nothing then
+                                        # EVERY slot is busy - nothing for the requests behind us to take - so parking
+                                        # would give up our head place for nothing; we stay an ordinary waiter below.
+                                        # Notify so the waiters we just unblocked re-check at once, not after the 10 s.
+                                        ticket.parked = True
+                                        if holding:
+                                            self.ctl.release()
+                                            holding = False
+                                        self.slot_cv.notify_all()
+                                        self.slot_cv.wait(timeout=10.0)
+                                        if cancel.is_set():
+                                            return
+                                        continue
+                                    ticket.parked = False                        # a usable slot, or nothing free at all:
+                                                                                 # a normal waiter, keep this head place
                                     if slot is not None and self.admission.may_go(ticket, self._resumes(slot, cur_meets, size())):
+                                        # remember the slot as it was before this run claims it (owner, thread, held, and
+                                        # the round-robin cursor before AND after the claim), so a card refusal on the
+                                        # FIRST run hands it back intact.  The epoch is never restored (`_give_slot_back`
+                                        # only moves it forward); `run_prev` is dropped once this request yields, as the
+                                        # slot then holds this request's partial read, not the conversation it displaced.
+                                        cap = getattr(self, "card_load", None) is not None
+                                        cur0 = self.card_load.cursor if cap else None
+                                        thr0, own0, ownv0, held0 = (self.slot_thread[slot], slot in self.slot_owner,
+                                                                    self.slot_owner.get(slot), self.slot_held[slot])
                                         self.slot_busy[slot] = True
                                         self.claim_slot(slot, session, placed)
+                                        cur1 = self.card_load.cursor if cap else None
+                                        run_prev = {"slot": slot, "thread": thr0, "owner": own0, "owner_val": ownv0,
+                                                    "held": held0, "cursor_captured": cap, "cursor_before": cur0,
+                                                    "cursor_after": cur1}
                                         slot_gen = self.gen
+                                        slot_gpu_used = placed.gpu
                                         self.admission.leave(ticket)
                                         ticket = None
                                         self.slot_cv.notify_all()
@@ -1661,6 +1718,11 @@ class ProcessEngine:
                                 self._yielded = None
                                 continue
                         if self._yielded is not None:           # gave way: waiting requests go first
+                            # the slot now holds THIS request's partial read, not the conversation it was handed: a card
+                            # refusal on the re-sent BGEN must not resurrect the old owner/held/thread, so stop
+                            # restoring the captured state - `_give_slot_back(None)` only frees it, and its epoch bump
+                            # marks the (now this request's) content as changed.
+                            run_prev = None
                             self._hold(slot, self._yielded[1])
                             note(slot)
                             self._yielded = None
@@ -1701,15 +1763,60 @@ class ProcessEngine:
                                     self._shorter_waiting(size())):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
-                        for x in self._control(cancel, pending.append, idle=ask_yield):
-                            while pending:
-                                t = pending.pop(0)
-                                out.append(t)
-                                yield t
-                            if x is None:
-                                ask_yield()
-                                yield None
+                        try:
+                            for x in self._control(cancel, pending.append, idle=ask_yield):
+                                while pending:
+                                    t = pending.pop(0)
+                                    out.append(t)
+                                    yield t
+                                if x is None:
+                                    ask_yield()
+                                    yield None
+                        except NoRoomCard as refused:
+                            # This card refused the prompt even after parking, "engine as is": hand the slot back
+                            # exactly as it was (its cells and previous conversation are untouched) and re-pick a card
+                            # that has not refused this round.  While at least one non-excluded GPU exists the
+                            # admission loop above waits for its slots (no busy-loop), exactly as it waits for a busy
+                            # server: a prompt that fits but not NOW waits.  A round ends only when every GPU that has
+                            # slots refused; because card 0 never reports `context_no_room_card`, on today's pool that
+                            # never happens and the request just waits for card 0's slots.  Only when every card can
+                            # refuse do we reach a round end - and a free slot is not free VRAM, so WAIT (a back-off
+                            # that doubles each round, waking early when another request frees a slot) before letting
+                            # any card be picked again, and give up with a 503 (`NoRoomAnyCard`) - never a 500 - only
+                            # after NO_ROOM_ROUNDS rounds.
+                            if self.gen == slot_gen:
+                                with self.slot_cv:
+                                    self._give_slot_back(slot, run_prev if run_prev and run_prev["slot"] == slot else None)
+                            slot, slot_gen = None, None
+                            self._ctl_erred = False              # the ERR was this attempt's, not the next run's
+                            phase = "none"                       # it ended on the engine's ERR: no DONE to drain
+                            if slot_gpu_used is not None:
+                                no_room.add(slot_gpu_used)
+                            if no_room >= no_room_gpus:          # a round: every GPU that has slots refused it
+                                no_room_rounds += 1
+                                if no_room_rounds >= self.NO_ROOM_ROUNDS:
+                                    raise NoRoomAnyCard(
+                                        f"no GPU card has free VRAM for a {size()}-token prompt "
+                                        f"(refused on every card {no_room_rounds} times): {refused}") from None
+                                if holding:                      # wait for VRAM to free, not merely for a slot to open
+                                    self.ctl.release()
+                                    holding = False
+                                backoff = self.NO_ROOM_BACKOFF_S * (2 ** (no_room_rounds - 1))
+                                end = time.monotonic() + backoff
+                                with self.slot_cv:
+                                    while time.monotonic() < end:
+                                        if self.slot_cv.wait(timeout=min(1.0, max(0.01, end - time.monotonic()))):
+                                            break        # a slot was released/finished: even if another waiter already
+                                                         # took it (count unchanged), the notify makes a re-pick worth
+                                                         # trying now; ~1 s slices keep a gone client responsive
+                                        if cancel.is_set():
+                                            return
+                                no_room.clear()                  # next round: any card again
+                            continue
                         self._note_first_reused(first, last0)
+                        no_room.clear()                # a run that got here completed: forget the earlier refusals, so
+                        no_room_rounds = 0             # a later run of this request (batch -> solo -> batch) does not
+                                                       # still exclude the card that once refused it
                         cont = bool(self._ctl_result and self._ctl_result[1])
                         phase = "slot" if cont else "none"
                         while pending:
@@ -1841,6 +1948,28 @@ class ProcessEngine:
         self.slot_held[slot] = max(0, int(count))
         self.slot_epoch[slot] += 1
 
+    def _give_slot_back(self, slot: int, prev: dict | None) -> None:
+        """Hand back a slot a card refusal bounced off (caller holds slot_cv).  The engine refused "as is", so undo what
+        the claim and `_hold` moved on the FIRST run - restore the owner/thread/held it displaced - but never roll
+        `slot_epoch` back: while control was released another request may have snapshotted the in-between epoch, and a
+        later bump back to a matching number with different content would let `meets()` trust a stale match (ABA), so
+        move it forward (`+= 1`, cost: one extra re-match).  The round-robin cursor is restored only if nothing else
+        advanced it since this claim.  `prev` is None once this request has yielded on the slot (its partial read is now
+        the slot's content, not the conversation it displaced): then only free the slot and bump the epoch."""
+        if prev is not None:
+            self.slot_thread[slot] = prev["thread"]
+            if prev["owner"]:
+                self.slot_owner[slot] = prev["owner_val"]
+            else:
+                self.slot_owner.pop(slot, None)
+            self.slot_held[slot] = prev["held"]
+            if (prev["cursor_captured"] and getattr(self, "card_load", None) is not None
+                    and self.card_load.cursor == prev["cursor_after"]):   # still the value this claim set: nobody moved it
+                self.card_load.cursor = prev["cursor_before"]
+        self.slot_epoch[slot] += 1        # forward only (ABA): the slot's content changed, force a re-match
+        self.slot_busy[slot] = False
+        self.slot_cv.notify_all()
+
     def _solo_kept(self, slot, run_size: int, gen: list[int]) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt (`run_size` tokens) and every token it fed (all but
         the last) there."""
@@ -1915,7 +2044,8 @@ class ProcessEngine:
         with self.slot_cv:
             return self.waiting + len(self.admission)
 
-    def pick_placement(self, meet: list[int], size: int, session: str | None = None) -> Placement | None:
+    def pick_placement(self, meet: list[int], size: int, session: str | None = None,
+                       exclude_cards: set[int] | frozenset[int] | None = None) -> Placement | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): the placement `place` chooses under the `OWNERSHIP` mode
         (the default today is "load_first", `serve.engine.placement`): a conversation held in a slot stays on that
@@ -1923,7 +2053,10 @@ class ProcessEngine:
         taken; a fresh prompt goes to the GPU with the fewest busy slots, ties round robin.  None when none is
         free.  Not read-only: it recomputes `self.card_load.busy` from the currently busy slots (creating
         `card_load` when a hand-built engine has none).  It stores nothing on the engine: the caller passes the
-        returned `Placement` to `claim_slot`, which advances the round-robin cursor for a fresh one."""
+        returned `Placement` to `claim_slot`, which advances the round-robin cursor for a fresh one.
+        `exclude_cards`: GPU ids (`slot_gpu` values) to leave out of the candidates - the BGEN loop passes the cards
+        that refused this prompt (`context_no_room_card`) so a re-pick never returns to one; empty/None is unchanged,
+        and excluding every card's GPU makes the pick return None (the request then waits for a free slot elsewhere)."""
         cards = getattr(self, "slot_card", None) or [0] * len(self.slot_order)   # one card when the engine says none
         # an engine built by hand (a test's `__new__`) may carry neither the GPUs nor the load: derive them on the
         # spot, the card standing in for the GPU as `card_gpus` does without a visible list
@@ -1937,7 +2070,7 @@ class ProcessEngine:
                 load.busy[gpus[b]] += 1
         cands = []
         for b in self.slot_order:
-            if self.slot_busy[b]:
+            if self.slot_busy[b] or (exclude_cards and gpus[b] in exclude_cards):
                 continue
             owner = self.slot_owner.get(b)
             cands.append(Candidate(slot=b, gpu=gpus[b], held=meet[b] if 0 < meet[b] < size else 0,

@@ -304,7 +304,7 @@ public:
     bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
     // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
     bool copy_to_slot(int b, const std::vector<int32_t>&, int64_t /*tail_id*/, std::string& e,
-                      std::optional<CardHold>* /*keep*/ = nullptr) override {
+                      std::optional<CardHold>* /*keep*/ = nullptr, int* /*refused_card*/ = nullptr) override {
         if (b == 0) return true;
         e = "this model's slots copy no cells";
         return false;

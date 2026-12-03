@@ -322,6 +322,25 @@ class Admission(unittest.TestCase):
         self.assertFalse(q.may_go(rest[0]))             # without a hit it still waits its turn
         self.assertTrue(q.may_go(head))
 
+    def test_a_parked_waiter_does_not_block_the_ones_behind_it(self):
+        """A parked waiter (excluded from every free slot) keeps its place but stops holding the head."""
+        q = AdmissionQueue()
+        head, later = q.join(), q.join()
+        self.assertFalse(q.may_go(later))               # normally `head` holds the line
+        head.parked = True                              # `head` is stuck on a card that is busy elsewhere
+        self.assertTrue(q.may_go(later))                # parked, it no longer blocks `later`
+        self.assertIs(q.waiters[0], head)               # ...but it keeps its place: it did not move to the back
+
+    def test_an_unparked_waiter_is_served_before_those_behind_it(self):
+        """When a parked waiter finds a usable slot it unparks and goes before the requests that arrived after it."""
+        q = AdmissionQueue()
+        first, later = q.join(), q.join()
+        first.parked = True                             # `first` parks; `later` proceeds while it is stuck
+        self.assertTrue(q.may_go(later))
+        first.parked = False                            # a card `first` can use frees: it takes its place back
+        self.assertTrue(q.may_go(first))                # served first again - before `later`, which arrived after it
+        self.assertFalse(q.may_go(later))
+
 
 class ParallelOption(unittest.TestCase):
     def parse(self, *argv):
