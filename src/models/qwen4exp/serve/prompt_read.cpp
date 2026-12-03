@@ -42,6 +42,59 @@ int QfnRequest::drain_stops_and_yield(int* stops) {
     return ys;
 }
 
+// FX6: the run loop shared by the two prompt reads that run while another card's slots decode.  The part is read in
+// whole Prefill chunks of the grid lend() set (the same grid one run would use, so the results stay bit-identical):
+// the runs go over chunk_list/group_runs, the head lend() set is restored after the loop and never re-applied
+// inside it, the CPU pool is lent per run as lend_cpu_pool allows (for a read on card 0 that is the base condition,
+// what the single-run branch does today), and read_run_started_ms marks every run (EK11b, kv.cpp: the replica
+// slots' park waits continue while a run is in progress and end at the boundaries, where the service runs).
+// `other_active()` is re-checked before every run: once the other card has no active slot the rest is read in one
+// run.  `boundary(run, run_q, q, run_ms, last)` runs after every run: after the last one (last: the boundary only
+// logs) and at each boundary between runs (the park service).
+bool QfnRequest::read_runs(int64_t a0, int64_t b0, std::string& e, int64_t step, bool base_lend_pool,
+                           const std::function<bool()>& other_active,
+                           const std::function<void(int, int64_t, int64_t, double, bool)>& boundary) {
+    const int64_t grid_chunk = std::max<int64_t>(rc_->sp->chunk(), 1);
+    const std::vector<int64_t> chunks = basalt::prefill::chunk_list(b0 - a0, grid_chunk, read_head_);
+    const std::vector<int64_t> runs = group_runs(chunks, step);
+    // The Prefill restarts its chunk grid at every run: the first run keeps the head lend() set; every later run
+    // starts on a boundary of the original grid and must not re-apply it.
+    struct HeadRestore {
+        basalt::prefill::Prefill* sp;
+        int64_t head;
+        HeadRestore(basalt::prefill::Prefill* s, int64_t h) : sp(s), head(h) {}
+        ~HeadRestore() { sp->set_head_chunk(head); }
+    } head_restore(rc_->sp, read_head_);
+    size_t run_i = 0;
+    int run_no = 0;   // the run index of the boundary log lines, from 0
+    bool first_run = true;
+    for (int64_t q = a0; q < b0;) {
+        const bool other = other_active();
+        const int64_t r = run_i >= runs.size() || !other ? b0 : q + runs[run_i++];
+        if (!first_run) rc_->sp->set_head_chunk(0);
+        first_run = false;
+        const bool lend_pool = lend_cpu_pool(base_lend_pool, rc_->card, other);
+        if (lend_pool) {
+            rc_->sp->set_cpu_pool(&runtime_.pool);
+            rc_->sp->set_cpu_share(runtime_.o.prefill_cpu_share);
+        }
+        rc_->sp->set_ple_warm(ids.data(), q, r, n - 1);
+        const int this_run = run_no++;
+        const auto t_run = Clock::now();   // steady_clock (state.hpp:66), the form of the ty/jm timings below
+        runtime_.read_run_started_ms.store(run_started_ms(), std::memory_order_relaxed);   // EK11b (kv.cpp)
+        const bool ok = rc_->sp->run(ids.data() + q, r - q, q, e);
+        const double run_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_run).count();
+        runtime_.read_run_started_ms.store(0, std::memory_order_relaxed);   // EK11b: the run is over
+        if (lend_pool) rc_->sp->set_cpu_pool(nullptr);
+        if (!ok) return false;
+        const int64_t run_q = q;
+        q = r;
+        boundary(this_run, run_q, q, run_ms, q >= b0);
+        if (q >= b0) break;
+    }
+    return true;
+}
+
 bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
     // A7c: card 0 decodes on its worker while this thread reads another card, so this branch serves card 0's queued
     // BSTOP and BYIELD lines and its park asks at whole-chunk boundaries.  It is taken for every read on another
@@ -53,76 +106,74 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
     if (rc_->card != 0 && runtime_.o.batch > 0 && runtime_.stages.empty() && !beside_) {
         static const int64_t step = (int64_t) basalt::core::exp_flag("card1_read_chunk", 8192);
         const bool base_lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
-        const int64_t grid_chunk = std::max<int64_t>(rc_->sp->chunk(), 1);
-        const std::vector<int64_t> chunks = basalt::prefill::chunk_list(b0 - a0, grid_chunk, read_head_);
-        const std::vector<int64_t> runs = group_runs(chunks, step);
-        // The Prefill restarts its chunk grid at every run: the first run keeps the head lend() set; every later run
-        // starts on a boundary of the original grid and must not re-apply it.
-        struct HeadRestore {
-            basalt::prefill::Prefill* sp;
-            int64_t head;
-            HeadRestore(basalt::prefill::Prefill* s, int64_t h) : sp(s), head(h) {}
-            ~HeadRestore() { sp->set_head_chunk(head); }
-        } head_restore(rc_->sp, read_head_);
-        size_t run_i = 0;
-        int run_no = 0;   // the run index of the boundary log lines, from 0
-        bool first_run = true;
-        for (int64_t q = a0; q < b0;) {
-            // Card 0 slots cannot become active during the read: only this thread admits them, at BADM
-            // (request_finish.cpp:166 sets bs[b].active; slots.cpp:307 and :549 say a false active stays false).
-            const bool card0_active = runtime_.card_slot_active(0);
-            const int64_t r = run_i >= runs.size() || !card0_active ? b0 : q + runs[run_i++];
-            if (!first_run) rc_->sp->set_head_chunk(0);
-            first_run = false;
-            const bool lend_pool = lend_cpu_pool(base_lend_pool, rc_->card, card0_active);
-            if (lend_pool) {
-                rc_->sp->set_cpu_pool(&runtime_.pool);
-                rc_->sp->set_cpu_share(runtime_.o.prefill_cpu_share);
-            }
-            rc_->sp->set_ple_warm(ids.data(), q, r, n - 1);
-            const int this_run = run_no++;
-            const auto t_run = Clock::now();   // steady_clock (state.hpp:66), the form of the ty/jm timings below
-            runtime_.read_run_started_ms.store(run_started_ms(), std::memory_order_relaxed);   // EK11b (kv.cpp)
-            const bool ok = rc_->sp->run(ids.data() + q, r - q, q, e);
-            const double run_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_run).count();
-            runtime_.read_run_started_ms.store(0, std::memory_order_relaxed);   // EK11b: the run is over
-            if (lend_pool) rc_->sp->set_cpu_pool(nullptr);
-            if (!ok) return false;
-            const int64_t run_q = q;
-            q = r;
-            if (q >= b0) {
-                basalt::log::info("basalt batch",
-                                  "card1 read run %d: tokens %lld..%lld in %.1f ms (last)", this_run,
-                                  (long long) run_q, (long long) q, run_ms);
-                break;
-            }
-            int stops = 0;
-            const int ys = drain_stops_and_yield(&stops);
-            if (ys >= 0) {
-                basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld (a read on CUDA%d does not "
-                                  "give way)", ys, (long long) q, (long long) n, rc_->card);
-            }
-            // Only this thread runs card0_park_service (conversation.cpp:446-450), and a service that ran wrote
-            // park_last_given before the release bump of park_served (conversation.cpp:472-473): an advanced
-            // park_served means this call's service gave park_last_given back, else nothing ran and it gave 0.
-            // "park gave" is in BYTES, as park_idle counts them (given += the unmapped bytes,
-            // conversation.cpp:428; the service's own line converts, `given >> 20` MiB, :478-479), and NEGATIVE on
-            // a park error (park_idle's error return -1, conversation.cpp:425, stored as `given` at :472).
-            const int64_t served0 = runtime_.park_served.load(std::memory_order_acquire);
-            runtime_.card0_park_service();
-            const int64_t gave = runtime_.park_served.load(std::memory_order_acquire) > served0
-                                     ? runtime_.park_last_given.load(std::memory_order_acquire) : 0;
-            basalt::log::info("basalt batch",
-                              "card1 read run %d: tokens %lld..%lld in %.1f ms; stops served %d, park gave %lld",
-                              this_run, (long long) run_q, (long long) q, run_ms, stops, (long long) gave);
-        }
-        return true;
+        return read_runs(a0, b0, e, step, base_lend_pool,
+                         // Card 0 slots cannot become active during the read: only this thread admits them, at BADM
+                         // (request_finish.cpp:166 sets bs[b].active; slots.cpp:307 and :549 say a false active
+                         // stays false).
+                         [&] { return runtime_.card_slot_active(0); },
+                         [&](int this_run, int64_t run_q, int64_t q, double run_ms, bool last) {
+                             if (last) {
+                                 basalt::log::info("basalt batch",
+                                                   "card1 read run %d: tokens %lld..%lld in %.1f ms (last)", this_run,
+                                                   (long long) run_q, (long long) q, run_ms);
+                                 return;
+                             }
+                             int stops = 0;
+                             const int ys = drain_stops_and_yield(&stops);
+                             if (ys >= 0) {
+                                 basalt::log::info("basalt batch", "BYIELD %d not taken at %lld of %lld (a read on "
+                                                   "CUDA%d does not give way)", ys, (long long) q, (long long) n,
+                                                   rc_->card);
+                             }
+                             // Only this thread runs card0_park_service (conversation.cpp:446-450), and a service
+                             // that ran wrote park_last_given before the release bump of park_served
+                             // (conversation.cpp:472-473): an advanced park_served means this call's service gave
+                             // park_last_given back, else nothing ran and it gave 0.  "park gave" is in BYTES, as
+                             // park_idle counts them (given += the unmapped bytes, conversation.cpp:428; the
+                             // service's own line converts, `given >> 20` MiB, :478-479), and NEGATIVE on a park
+                             // error (park_idle's error return -1, conversation.cpp:425, stored as `given` at :472).
+                             const int64_t served0 = runtime_.park_served.load(std::memory_order_acquire);
+                             runtime_.card0_park_service();
+                             const int64_t gave = runtime_.park_served.load(std::memory_order_acquire) > served0
+                                                      ? runtime_.park_last_given.load(std::memory_order_acquire) : 0;
+                             basalt::log::info("basalt batch",
+                                               "card1 read run %d: tokens %lld..%lld in %.1f ms; stops served %d, "
+                                               "park gave %lld",
+                                               this_run, (long long) run_q, (long long) q, run_ms, stops,
+                                               (long long) gave);
+                         });
     }
     // (a layer split reads its stages as a pipeline over one run's chunks, and always exclusively: a read beside
     // decoding slots evicts experts at every boundary, so on a split a read owns the cards and the windows wait)
     // lend() decides whether the part is read beside the decoding slots; one it does not share the card with reads
     // alone, with the CPU pool free
     if (runtime_.o.batch <= 0 || !runtime_.stages.empty() || !beside_) {
+        // FX6: while only a replica card's slots decode (on that card's worker) a read on card 0 is not "beside",
+        // and this single run served nothing for the replica cards' park asks: a slot short of VRAM waited the
+        // whole read past card1_park_wait_ms and its reply ended "length" (kv.cpp).  Then the part goes through
+        // the run loop the read on a replica card uses - the same chunk grid, whole grid chunks per run, the same
+        // head and CPU pool handling - and the replica cards' asks are served at the boundaries between the runs.
+        // Only card1_park_service, which serves every replica card (conversation.cpp:510), never
+        // card0_park_service: the read's thread runs card 0's windows whose prologue parks card 0's own asks where
+        // it stands (EK10b2's rule, the overlapped read below).  No card hold is held here: this runs on the command
+        // thread between commands (prompt_begin's CardHold is long out of scope), and card1_park_service takes each
+        // replica card's hold itself (conversation.cpp:510).
+        const auto replica_decoding = [&] {
+            for (int c = 1; c < runtime_.card_count(); ++c)
+                if (runtime_.card_on_worker(c) && runtime_.card_slot_active(c)) return true;
+            return false;
+        };
+        if (rc_->card == 0 && runtime_.o.batch > 0 && runtime_.stages.empty() && replica_decoding()) {
+            static const int64_t step = (int64_t) basalt::core::exp_flag("card1_read_chunk", 8192);
+            const bool base_lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
+            return read_runs(a0, b0, e, step, base_lend_pool, replica_decoding,
+                             [&](int this_run, int64_t run_q, int64_t q, double run_ms, bool last) {
+                                 if (!last) runtime_.card1_park_service();
+                                 basalt::log::info("basalt batch",
+                                                   "card0 read run %d: tokens %lld..%lld in %.1f ms%s", this_run,
+                                                   (long long) run_q, (long long) q, run_ms, last ? " (last)" : "");
+                             });
+        }
         // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
         const bool lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
         if (lend_pool) { rc_->sp->set_cpu_pool(&runtime_.pool); rc_->sp->set_cpu_share(runtime_.o.prefill_cpu_share); }

@@ -231,6 +231,16 @@ private:
     bool park_read(int64_t q, int ys, std::string& ye, int64_t chunk = 0);
     SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);
     bool read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e);
+    /// The prompt read in whole-grid Prefill runs, shared by the read on card 1 beside card 0's decoding slots
+    /// and the read on card 0 while a replica card's worker decodes its slots (read_part's two branches).  The runs go
+    /// over the Prefill's own chunk grid: `step` groups whole chunks per run (group_runs), `base_lend_pool` is
+    /// the CPU pool's base condition, `other_active()` is re-checked before every run - once the other card has
+    /// no active slot the rest is read in one run - and `boundary(run, run_q, q, run_ms, last)` runs after every
+    /// run: after the last one (last: the boundary only logs) and at each boundary between runs (the park
+    /// service).  `read_run_started_ms` is set and cleared around every run (EK11b, kv.cpp).
+    bool read_runs(int64_t a0, int64_t b0, std::string& e, int64_t step, bool base_lend_pool,
+                   const std::function<bool()>& other_active,
+                   const std::function<void(int, int64_t, int64_t, double, bool)>& boundary);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     DecSnap dec_snap();
     bool parse_begin() override;
