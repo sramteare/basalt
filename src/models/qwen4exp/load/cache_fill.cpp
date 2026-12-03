@@ -376,7 +376,10 @@ int cache_fill(Context& context) {
             {
                 size_t fb = 0, tb = 0;
                 basalt::core::gpu_mem_info(&fb, &tb);
-                const int64_t kv_room = std::max<int64_t>(0, (int64_t) fb - ((int64_t) o.vram_reserve_mib << 20));
+                // EK10a: the room kv_fit_card1 may use: above the reserve AND above the `--exp
+                // card1_kv_margin_mib` desktop margin (default 512)
+                const int64_t kv_room = std::max<int64_t>(0, (int64_t) fb - ((int64_t) o.vram_reserve_mib << 20) -
+                                             ((int64_t) basalt::core::exp_flag("card1_kv_margin_mib", 512) << 20));
                 const int64_t kv_floor = *context.kv_floor;
                 const int64_t cell_b = r.st.ss.max_cells > kv_floor
                     ? (int64_t) (basalt::core::session_kv_bytes_for(r.st.ss, r.st.ss.max_cells) -
@@ -385,7 +388,7 @@ int cache_fill(Context& context) {
                     : 0;
                 if (cell_b > 0)
                     basalt::log::info("basalt generate", "pool: CUDA1 free for elastic K/V: %.2f GiB above the "
-                                         "reserve (about %lld cells in all)",
+                                         "reserve and the desktop margin (about %lld cells in all)",
                                  (double) kv_room / 1073741824.0, (long long) (kv_room / cell_b));
             }
             // the UNIQUE pairs this replica holds: the profile may repeat a pair, and `admit` of a repeated pair

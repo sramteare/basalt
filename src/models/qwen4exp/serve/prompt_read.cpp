@@ -260,6 +260,12 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
                 const int64_t gave = runtime_.park_served.load(std::memory_order_acquire) > served0
                                          ? runtime_.park_last_given.load(std::memory_order_acquire) : 0;
                 if (gave > 0) { ++ov_parks; ov_park_bytes += gave; }
+            } else if (rc_->card == 0) {   // EK10b2: a read on card 0 never returns to dispatch either, and no card
+                                           // hold is held here (the chunk job above gave the reading card's lock
+                                           // back): card 1's waiting slots are served at this boundary too.  Card
+                                           // 0's own asks keep their prologue - the window below parks where it
+                                           // stands - so only card1_park_service runs here, never card0_park_service.
+                runtime_.card1_park_service();
             }
             if (!fatal && runtime_.batch_on_here()) {
                 const auto tw = Clock::now();

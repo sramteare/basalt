@@ -24,9 +24,12 @@ uint64_t QfnRuntime::row_hash(const basalt::core::Verifier& v, int t) {
 // the round's elastic K/V prologue: each active slot of `card` gets its next cells backed ahead of its windows; beside
 // a prompt read only from free VRAM, and a slot that needs more than that waits for the read to end.  Card 0 pays for
 // its cells with its expert cache's tail; a gpu-mode pool card's slots (EK3) are elastic too, but their grow maps only
-// that card's free VRAM (kv.cpp's kv_fit_card1): no shrink, no park, no wait - its refusal is the floor one, and the
-// slot's reply ends "length" at the stop block below.  Card 0's wait machinery (wait_log, kv_wait, park_ask_served,
-// the ba join, the (L)/(P) marks and the fit's flags) lives under card 0's lock and runs for card 0 only.
+// that card's free VRAM (kv.cpp's kv_fit_card1): no shrink and no cache floor - its real refusal is the floor one,
+// and the slot's reply ends "length" at the stop block below.  EK10b: on its round worker a shortfall first asks
+// the command thread for a park (the slot's park_need1 entry, EK10c: per slot, cleared where the wait ends) and
+// the slot waits like card 0's.  The wait marks (kv_wait,
+// park_ask_served) are per slot, each card's own slots under its own lock; the rest of card 0's wait machinery
+// (wait_log, the ba join, the (L)/(P) marks and the fit's flags) lives under card 0's lock and runs for card 0 only.
 // kv_wait takes each active slot's fresh mark for this round (0 or 1); the caller clears its card's other entries.
 // A card worker will run this too: the BDONE goes through the protocol writer, under the caller's round lock.
 bool QfnRuntime::round_prologue(int card, std::string& e) {
@@ -72,11 +75,10 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (!bs[(size_t) b].active) continue;
             if (slot_card(b) != card) continue;
-            if (c0) {
-                const bool was_waiting = kv_wait[(size_t) b] != 0;   // waiting already last round: the wait is one
-                kv_wait[(size_t) b] = 0;   // fresh for this round: a slot that no longer must wait clears its mark
-                if (!was_waiting) park_ask_served[(size_t) b] = -1;   // a fresh wait asks fresh (kv.cpp)
-            }
+            // EK10b: both cards' slots get their wait marks fresh for this round (card 1's park wait: kv.cpp)
+            const bool was_waiting = kv_wait[(size_t) b] != 0;   // waiting already last round: the wait is one
+            kv_wait[(size_t) b] = 0;   // fresh for this round: a slot that no longer must wait clears its mark
+            if (!was_waiting) park_ask_served[(size_t) b] = -1;   // a fresh wait asks fresh (kv.cpp)
             basalt::core::SessionState& u = c0 ? *bslot_ss[0][(size_t) b] : slot_state(b);
             const int64_t backed = basalt::core::session_kv_cells(u), at = bs[(size_t) b].p;
             if (at + 2 * MR + 64 <= backed) { if (c0) wait_log(b, false, true); continue; }   // enough cells: no wait
@@ -91,7 +93,15 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
             if (c0 && park_futile && park_asked == 0)   // once per wait: its park was asked, the service gave nothing, going on
                 basalt::log::info("basalt batch", "slot %d: the command thread's park gave nothing back; going on without it",
                                   b);
-            if (fit_ok) { if (c0) wait_log(b, false, true); continue; }   // the wait ended: the grow went through
+            if (fit_ok) {   // the wait ended: the grow went through
+                // EK10c: a card-1 slot's ask is paid now: its entry clears with the successful fit.  EK10c3: always,
+                // not only when kv_wait said "waiting": kv_fit_card1 also asks in the band below
+                // (at + 2*MR <= backed < at + 2*MR + 64), where this branch sees no wait - the ask must not be left
+                // behind the fit for the next card1_park_service to park for nobody
+                if (!c0) park_need1[(size_t) b].store(0, std::memory_order_release);
+                if (c0) wait_log(b, false, true);
+                continue;
+            }
             if (!ke.empty() && (c0 ? kv_short : kv_short1.load())) {   // card 0's cache floor, card 1's free-VRAM wall
                                                                        // (its own flag, EK4): this slot's reply ends
                                                                        // here
@@ -109,23 +119,26 @@ bool QfnRuntime::round_prologue(int card, std::string& e) {
                 sl.cached = o.prompt_cache > 0;   // its sessions hold sl.ids
                 sl.idle_busy = busy_now();
                 sl.guard.reset();
-                if (c0) {   // card 1 has no wait marks: its refusal ends the reply, it never waits
-                    kv_wait[(size_t) b] = 1;
-                    park_ask_served[(size_t) b] = -1;   // its wait ended here: the next conversation's asks fresh
-                    wait_log(b, false, true);   // its wait ends at the floor: log the split line
-                }
+                kv_wait[(size_t) b] = 1;   // EK10b: both cards' stops close the wait marks the same way
+                park_ask_served[(size_t) b] = -1;   // its wait ended here: the next conversation's asks fresh
+                if (!c0) park_need1[(size_t) b].store(0, std::memory_order_release);   // EK10c: its ask ends with it
+                if (c0) wait_log(b, false, true);   // its wait ends at the floor: log the split line (card 0's log)
                 continue;
             }
             if (!ke.empty()) { e = ke; return false; }   // the caller prints its ERR line, as today
             if (at + 2 * MR > backed) {
-                if (!c0) continue;   // card 1 has no silent refusal: kv_fit_card1's refusals always carry `e`
+                // the silent refusal (= wait): card 0's (L)/(P)/(O), and since EK10b card 1's park ask too (its
+                // real refusals still carry `e` and never come here)
                 kv_wait[(size_t) b] = 1;
-                wait_log(b, true, false);   // (L), (P) or (O), once per reason per wait (kv_wait_stat.hpp)
+                // (L), (P) or (O), once per reason per wait (kv_wait_stat.hpp).  Card 1 does not log it: the
+                // reason comes from park_asked/loan_short_b, card 0's own-thread fit state (kv.cpp), unsafe to
+                // read on this worker, and its wait is only ever the park ask
+                if (c0) wait_log(b, true, false);
             } else {
                 // the 2 windows are backed although the last grow failed.  A waiting slot decodes nothing, so its
                 // `at` stays put and `backed` only grows when a fit succeeds: this branch sees only slots that are
                 // not waiting, and the visit can only return Stay.  The call stays so every prologue round visits.
-                wait_log(b, false, true);
+                if (c0) wait_log(b, false, true);
             }
         }
     }
@@ -445,6 +458,11 @@ int QfnRuntime::init_batch() {
     }
     kv_wait.assign(bs.size(), 0);
     park_ask_served.assign(bs.size(), -1);
+    park_ask_at1.assign(bs.size(), 0);   // EK10b3: the card-1 wait's first-ask time, same per-slot sizing
+    // EK10c: card 1's per-slot park asks (kv_fit_card1 raises its slot's entry, card1_park_service serves the max
+    // over the card's slots): atomics - the slot's card-1 worker writes its own, the command thread reads them all
+    park_need1 = std::make_unique<std::atomic<int64_t>[]>(bs.size());
+    for (size_t b = 0; b < bs.size(); ++b) park_need1[b].store(0, std::memory_order_relaxed);
     kv_wait_log.assign(bs.size(), KvWaitStat{});
     kv_wait_started.assign(bs.size(), 0);
     commit_open = false;

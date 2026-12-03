@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
+#include "solo_view.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/copy_stream.hpp"
 
@@ -382,45 +383,53 @@ uint64_t qsa_kv_mapped(const basalt::core::SessionState& u) {
 // The idle conversations whose KV may leave VRAM, the longest idle first (the busy clock when each went idle, and
 // its batch slot, -1 for the solo session's): those whose time is up (kParkAfterBusy), or with `any` every one.
 // Idle: a cached batch slot other than `park_keep`, or the solo session's conversation while no request works
-// there, holding cells beyond the base; not session `s` (null: none is excluded).
-std::vector<std::pair<double, int>> QfnRuntime::idle_list(const basalt::core::SessionState* s, bool any) {
+// there, holding cells beyond the base; not session `s` (null: none is excluded).  EK10a: `card` (default 0):
+// another card lists only its own slots, through that card's slot sessions (`slot_state`, whose cells pay only its
+// own card's grows, kv.cpp's kv_fit_card1), never the solo `ss`, and ignores kParkAfterBusy: its cells come back
+// only when a request on that card needs the room, never on an idle timer.  The caller holds that card's lock.
+std::vector<std::pair<double, int>> QfnRuntime::idle_list(const basalt::core::SessionState* s, bool any, int card,
+                                                          int skip) {
     std::vector<std::pair<double, int>> idle;
     if (kv_floor <= 0 || bs.empty()) return idle;
     const double now = busy_now();
     auto holds = [&](const basalt::core::SessionState& u, double since) {
-        return (s == nullptr || u.qsa_states != s->qsa_states) && (any || now - since >= kParkAfterBusy) &&
+        return (s == nullptr || u.qsa_states != s->qsa_states) &&
+               (any || card != 0 || now - since >= kParkAfterBusy) &&
                basalt::core::session_kv_cells(u) > kv_floor;
     };
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        // gpu-mode pool: card 0's slots only: a replica slot's cells pay only its own card's grows (kv.cpp's
-        // kv_fit_card1), so they are nothing this elastic KV can take back (and parking one would need its card's lock)
-        if (slot_card(b) == 0 && sl.cached && !sl.active && !sl.partial && b != park_keep &&
-            holds(*bslot_ss[0][(size_t) b], sl.idle_busy))
+        if (slot_card(b) == card && sl.cached && !sl.active && !sl.partial && b != park_keep && b != skip &&
+            holds(card == 0 ? *bslot_ss[0][(size_t) b] : slot_state(b), sl.idle_busy))
             idle.emplace_back(sl.idle_busy, b);
     }
-    const bool solo = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
-                                          : !solo_busy && live_ok && !live.empty();
-    if (solo && !(slot0_is_solo && (bs[0].cached || bs[0].active || park_keep == 0)) && holds(ss, solo_idle_busy))
-        idle.emplace_back(solo_idle_busy, -1);
+    if (card == 0) {   // the solo session's conversation is card 0's alone
+        const bool solo = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
+                                              : !solo_busy && live_ok && !live.empty();
+        if (solo && !(slot0_is_solo && (bs[0].cached || bs[0].active || park_keep == 0)) && holds(ss, solo_idle_busy))
+            idle.emplace_back(solo_idle_busy, -1);
+    }
     std::sort(idle.begin(), idle.end());
     return idle;
 }
 
 // The VRAM session `s` is `need` bytes short of comes first from the KV idle conversations hold (idle_list), each
 // moved out whole by park_one.  Returns the bytes given back, -1 when cells could not be given back.  The device is
-// idle.
-int64_t QfnRuntime::park_idle(const basalt::core::SessionState* s, int64_t need, bool any, std::string& e) {
+// idle.  EK10a: `card` (default 0) is the card whose free VRAM is short: its own slots are parked (idle_list),
+// under that card's lock the caller holds; card 0 as ever.
+int64_t QfnRuntime::park_idle(const basalt::core::SessionState* s, int64_t need, bool any, std::string& e, int card,
+                              int skip) {
     if (Runtime::on_round_worker) {   // 6d8: a park from a round thread could save or unmap a session the command
                                       // thread is copying (it copies without card 0's lock): the command thread parks
         basalt::log::error("basalt serve", "park_idle ran on a card round thread: only the command thread parks");
         std::abort();
     }
     int64_t given = 0;
-    for (const auto& idle : idle_list(s, any)) {
+    for (const auto& idle : idle_list(s, any, card, skip)) {
         if (given >= need) break;
         const int b = idle.second;
-        const basalt::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
+        const basalt::core::SessionState& u =
+            b < 0 ? ss : card != 0 ? slot_state(b) : *bslot_ss[0][(size_t) b];   // the listed card's own session
         const uint64_t had = qsa_kv_mapped(u);
         if (!park_one(b, e)) {
             if (!e.empty()) return -1;
@@ -450,12 +459,14 @@ bool QfnRuntime::park_idle_engine(std::string& e) {
 // dispatch calls this between commands and between the worker-slice waits - never inside a copy - so no park can
 // save or unmap a session it is using.  The worker's next prologue retries the grow, as after any wake-up.
 void QfnRuntime::card0_park_service() {
+    // EK10c (review F4): card 0's ask is served first, card 1's after - on every path out of here (the two holds
+    // are taken in sequence, never nested, so it cannot deadlock either way)
     const bool loan_was_out = card0_loan_out.load();
     card0_loan_out = any_loan_out();   // F2: clears a stale flag left by an errored read, so a waiting slot's next prologue may shrink again
     if (loan_was_out && !card0_loan_out.load())
         workers[0].cv.notify_one();   // 6g: the read's loan is gone: the waiting slot retries now (a service below wakes it too)
     const int64_t need = park_want.load(std::memory_order_acquire);
-    if (need <= 0) return;
+    if (need <= 0) { card1_park_service(); return; }   // EK10c: card 0 had no ask: card 1 is served on this path too
     const bool any = park_want_any.load(std::memory_order_relaxed);   // the asks' policy, the old park(any)'s `any`
     const int64_t asked_at = park_want_at.load(std::memory_order_relaxed);   // steady-clock ns, set with the ask
     const auto t0 = Clock::now();
@@ -482,33 +493,110 @@ void QfnRuntime::card0_park_service() {
                       (double) (std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count() -
                                 asked_at) / 1e6);
     if (!e.empty()) basalt::log::warn("basalt serve", "elastic KV: parking for card 0's worker: %s", e.c_str());
+    card1_park_service();   // EK10c: card 0's service is done, its hold released: card 1's asks now (never nested)
+}
+
+// EK10b: card 1's own service, the mirror of the one above: its round worker refused a grow its card's free VRAM
+// could not pay for and asked for a park (kv_fit_card1 raised the slot's park_need1 entry, EK10c: per slot): what
+// the card's idle conversations give back comes under card 1's lock (park_idle's `card` = 1: only its slots are
+// listed and parked, EK10a).  Called from card0_park_service's END (EK10c, review F4: after card 0's own service
+// on every path out of it, so a waiting card-0 slot no longer waits for card 1's park - under EK10b it ran at the
+// start and card 0's park latency was extended by card 1's, whatever its comment then claimed) - between commands
+// and between the worker-slice waits, never inside a copy, never nested in card 0's hold - so every existing call
+// site serves card 1 too without touching program/serve.  Card 0's park_* atomics are never touched here; its
+// worker is woken by its own service only.
+void QfnRuntime::card1_park_service() {
+    // EK10c: the asks are per slot and owned by the workers: serve the max over the card's slots.  EK10c2: and the
+    // service clears what it served (the CAS below, card 0's clear of park_want mirrored): without it, a second
+    // service before the waiting slot's next fit retries parked MORE idle conversations for the same served ask.
+    // Each entry keeps the value read here: an ask raised after the read survives the CAS, a slot still short
+    // re-raises its own on every fit (kv.cpp stores short_b with every ask), and a wait that ends without a
+    // service still clears its entry itself (kv.cpp's timeout and futile ends, batch.cpp's fit and stop,
+    // qfn_state.hpp's slot_activating)
+    int64_t need = 0;
+    std::vector<std::pair<size_t, int64_t>> asked;   // (slot, value read): the > 0 entries this service serves
+    if (park_need1)
+        for (size_t b = 0; b < bs.size(); ++b)
+            if (slot_card((int) b) != 0) {
+                const int64_t seen = park_need1[b].load(std::memory_order_acquire);
+                if (seen > 0) asked.emplace_back(b, seen);
+                need = std::max(need, seen);
+            }
+    if (need <= 0) return;
+    const auto t0 = Clock::now();
+    std::string e;
+    int64_t given = 0;
+    {
+        const basalt::program::serve::CardHold hold(*this, 1, "park_service1");
+        given = park_idle(nullptr, need, true, e, 1);   // any idle one of the card: its cells go only on demand
+    }
+    // the ordering is card 0's above, with card 1's atomics: the release bump of park_served1 pairs with
+    // kv_fit_card1's acquire load - a slot that reads the bump also sees this service's park_last_given1, and the
+    // one whose wait ends goes on to the real refusal (kv.cpp).  EK10c2: with the result published the served asks
+    // go: every entry this service read is cleared only if the worker left it unchanged (the acq_rel CAS loses to
+    // a re-raised ask and to a wait's own clear), so the next service parks only for asks still outstanding
+    park_last_given1.store(given, std::memory_order_relaxed);
+    park_served1.fetch_add(1, std::memory_order_release);
+    for (auto& [b, seen] : asked)
+        park_need1[b].compare_exchange_strong(seen, 0, std::memory_order_acq_rel);
+    workers[1].cv.notify_one();   // as card 0's above: the waiting slot's next prologue retries
+    const auto t1 = Clock::now();
+    if (given != 0)   // EK10c4: the no-wait band re-raises an ask every round, so an empty service (given == 0) must not log "parked 0 MiB" every pass
+        basalt::log::info("basalt serve", "elastic KV: parked %lld MiB for card 1's worker in %.1f ms",
+                          (long long) (given > 0 ? given >> 20 : 0),
+                          std::chrono::duration<double, std::milli>(t1 - t0).count());
+    if (!e.empty()) basalt::log::warn("basalt serve", "elastic KV: parking for card 1's worker: %s", e.c_str());
 }
 
 // Idle conversation `b` (a batch slot; -1: the solo session's) out of VRAM, its K/V cells beyond the base back to the
 // driver: into the RAM tier when the RAM a capture must leave admits it, else nothing is copied when the disk tier
 // holds it.  False when it stays in VRAM (`e` empty) or its cells could not be given back (`e` set).
+// EK10a: a slot on another card (park_idle's `card`): its session is slot_state(b) (`bslot_ss[0]` holds only card
+// 0's local slots), it is captured through a view of its card's own session (make_card_view, as the pool solo views
+// at pool_cards.cpp:98), its draft rows sit in its card's own drafter at store `b - first`, and the capture and the
+// unmap run on that card's device - the caller holds that card's lock (park_idle's contract, as card 0's).
 bool QfnRuntime::park_one(int b, std::string& e) {
     if (Runtime::on_round_worker) {   // as park_idle above: parking is the command thread's alone (6d8)
         basalt::log::error("basalt serve", "park_one ran on a card round thread: only the command thread parks");
         std::abort();
     }
     const auto t0 = Clock::now();
-    basalt::core::SessionState& u = b >= 0 ? *bslot_ss[0][(size_t) b] : ss;
+    const bool c1 = b >= 0 && slot_card(b) != 0;
+    SlotCard* pc = c1 ? &card_of(b) : nullptr;
+    basalt::core::SessionState& u = b < 0 ? ss : c1 ? slot_state(b) : *bslot_ss[0][(size_t) b];
+    std::optional<basalt::core::OnDevice> on_c1;   // the other card's capture and unmap run on its device
+    std::optional<basalt::core::SessionState> c1_view;
+    if (c1) {
+        on_c1.emplace(pc->dev);
+        c1_view.emplace();
+        make_card_view(*pc->home, u, *c1_view);
+        // the slot's last commit settles before any capture or unmap below (EK10a2, as the copy_from_slot (1a)
+        // waits): an async solo commit leaves lazy GDN layers pending, and every branch can unmap cells a commit
+        // graph still uses
+        if (!pc->ver->wait_commit(e)) return false;             // the slot's last window and its commit
+        if (batch_spec && !pc->mtp->idle(e)) return false;      // the drafter's stream: save_store reads what it wrote
+        const cudaError_t le = cudaStreamSynchronize(cudaStreamLegacy);
+        if (le != cudaSuccess) {
+            e = std::string("park: the legacy stream failed: ") + cudaGetErrorString(le);
+            return false;
+        }
+    }
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : solo_out != nullptr ? solo_out->live_imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : solo_out != nullptr ? solo_out->checks : checks;
     const bool cvec = b >= 0 ? bs[(size_t) b].cvec : solo_out != nullptr ? solo_out->cvec : cvec_cached;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
-    basalt::core::SessionState* cap = &u;   // a slot's state is captured through its view of the solo session
-    if (&u != &ss) {
+    basalt::core::SessionState* cap = c1_view.has_value() ? &*c1_view : &u;   // a slot's state is captured through
+    if (!c1 && &u != &ss) {                                          // its card's view of the solo session
         make_view(rviews[(size_t) b], b);
         cap = &rviews[(size_t) b];
     }
-    const int store = b >= 0 ? b : solo_draft_in0 ? 0 : mtp.main_store();
+    const int store = b >= 0 ? (c1 ? b - pc->first : b) : solo_draft_in0 ? 0 : mtp.main_store();
+    const basalt::core::QsaState* dkv = c1 ? (batch_spec ? &pc->mtp->kv_state() : nullptr) : mtp_kv;
     std::string se;
     const basalt::core::ConversationView view{ids, imgs, cks, cvec};
     size_t est = 0;
-    if (!basalt::core::conversation_snapshot_bytes(view, *cap, g, mtp_kv, est, se)) {
+    if (!basalt::core::conversation_snapshot_bytes(view, *cap, g, dkv, est, se)) {
         basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
         return false;
     }
@@ -539,9 +627,15 @@ bool QfnRuntime::park_one(int b, std::string& e) {
             basalt::core::SavedConversation image;
             const std::vector<ConvCheckpoint> none;
             const basalt::core::ConversationView bare{ids, imgs, none, cvec};
+            auto save_draft = [&]() {   // the draft rows: card 0's drafter, or the slot card's own (EK10a)
+                if (c1)
+                    return dkv == nullptr ||
+                           pc->mtp->save_store(store, (int64_t) ids.size(), image.kv.emplace_back(), se);
+                return mtp_kv == nullptr ||
+                       mtp.save_store(store, (int64_t) ids.size(), image.kv.emplace_back(), se);
+            };
             if (!basalt::core::conversation_snapshot_save(image, bare, *cap, g,
-                    static_cast<const basalt::core::QsaState*>(nullptr), se) ||
-                (mtp_kv != nullptr && !mtp.save_store(store, (int64_t) ids.size(), image.kv.emplace_back(), se))) {
+                    static_cast<const basalt::core::QsaState*>(nullptr), se) || !save_draft()) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return false;
             }
@@ -570,7 +664,7 @@ bool QfnRuntime::park_one(int b, std::string& e) {
     for (int64_t j = 0; j < u.qsa_alloc; ++j)
         if (basalt::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena)
             if (!a->unmap(kv_floor, e)) { e = "elastic KV: " + e; return false; }
-    ++kv_moves;
+    if (!c1) ++kv_moves;   // kv_moves stays card 0's counter (kv.cpp): a card-1 park runs here without its lock
     char where[64];
     if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
     else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");

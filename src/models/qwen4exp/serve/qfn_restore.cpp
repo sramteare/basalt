@@ -163,7 +163,8 @@ void QfnRequest::pick_read_card() {
                 // (EK7 F1) a shelved checkpoint longer than this card's read session holds (its admission copy's
                 // EK4/EK5 floor release gave those cells back) is not a source the restore could mount: the load
                 // trims it (above the members' load) - counting it here would pull the read to a source that is
-                // gone.  `live` needs no gate: every release under it set live_ok false (slots.cpp:401).
+                // gone.  `live` needs no gate: a release that leaves `live` longer than the backed cells sets
+                // live_ok false (slots.cpp's copy_to_slot).
                 const int64_t held = basalt::core::session_kv_cells(**rc_->rsp);     // rc_ is card `chosen`'s entry here
                 const int64_t backed = held < 0 ? INT64_MAX : held;   // held < 0: no arenas (kv_floor off), all backed
                 for (const ConvCheckpoint& c : bk.checks)   // :153-156
@@ -431,8 +432,12 @@ bool QfnRequest::pre_grow_slots() {
 
 Flow QfnRequest::make_room() {
     // card 0's elastic K/V: the fitting, the other sessions' spare cells, the idle slot's cells - all resize its
-    // expert cache while it may be lending to a worker's round
-    const basalt::program::serve::CardHold hold(runtime_, 0, "make_room");
+    // expert cache while it may be lending to a worker's round.  A read on another card keeps this hold for the
+    // setup lines below only: the card-1 branch's fit maps that card's own arenas (kv.cpp's kv_fit_card1) and
+    // touches nothing card 0's lock guards, so card 0's hold ends before that card's is taken - card 0's worker
+    // round must not wait for a card-1 map.  A card 0 read holds it for everything, as before.
+    std::optional<basalt::program::serve::CardHold> hold0;
+    hold0.emplace(runtime_, 0, "make_room");
     // the elastic KV: every cell this request writes is backed before anything (a restore, a slot's copy, the
     // read) writes it
     // (a restore writes the snapshot's whole live K/V, which can be longer than this prompt)
@@ -448,10 +453,31 @@ Flow QfnRequest::make_room() {
                             // from its own card's free VRAM only (kv.cpp's kv_fit_card1), never out of card 0's
                             // cache - card 0's fit, spare-cells and handoff paths below stay card 0's.  Its card's
                             // lock too: that card's worker may run a pool solo window on this session's arenas now
+        hold0.reset();   // the setup lines above needed card 0's lock; the fit below needs only the read card's
+                         // (its `err` has no worker writer, its `kv_short1` and arenas are all card-1-locked):
+                         // end card 0's hold before this card's starts, so its worker round never waits for a
+                         // card-1 map
         const basalt::program::serve::CardHold hold1(runtime_, rc_->card, "make_room_card1");
         kv_ok = runtime_.kv_fit(**rc_->rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true,
                                 kv_need + runtime_.kKvWindowCells);
         pre_grown.clear();   // no slot is pre-grown for this read
+        if (!kv_ok && runtime_.kv_short1) {   // EK10a: card 1's idle conversations go before the refusal, as card
+                                             // 0's idle parking does in its branch below: this card's slots only,
+                                             // every one (the ask is now, no idle-time rule), under this card's
+                                             // hold above.  The read session is `s`: never its own candidate
+            const int64_t short_b = runtime_.kv_card1_short_bytes(**rc_->rsp, kv_need + runtime_.kKvWindowCells);
+            std::string pe;
+            const int64_t given = runtime_.park_idle(&**rc_->rsp, short_b, true, pe, rc_->card);
+            if (given > 0) {   // the retry is the one this branch gets: refuse below only if it still refuses
+                basalt::log::info("basalt serve", "pool CUDA%d: parked %lld MiB of idle conversations for a read",
+                                  rc_->card, (long long) (given >> 20));
+                runtime_.err.clear();
+                kv_ok = runtime_.kv_fit(**rc_->rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true,
+                                        kv_need + runtime_.kKvWindowCells);
+            } else if (!pe.empty())
+                basalt::log::warn("basalt serve", "prompt read on CUDA%d: parking idle conversations: %s",
+                                  rc_->card, pe.c_str());
+        }
         if (!kv_ok && runtime_.kv_short1) {   // EK4 reads card 1's own flag, never card 0's kv_short: the card's
                                              // free VRAM is the limit; refuse this prompt, engine as is
             basalt::log::warn("basalt serve", "prompt of %lld tokens refused: %s", (long long) n, runtime_.err.c_str());

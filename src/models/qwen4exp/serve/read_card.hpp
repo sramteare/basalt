@@ -234,7 +234,9 @@ inline bool beside_predrain(int read_card) { return read_card == 0; }
 /// Does a read that runs beside its card's decoding slots serve card 0's park asks (Runtime::card0_park_service)
 /// as it goes?  A read on another card (A8b): it never returns to `dispatch`, the only other place that services
 /// them (commands.cpp:162, :208), so a card-0 slot's ask would wait for the whole read.  A read on card 0 needs no
-/// extra service: its thread runs card 0's own windows, whose prologue parks where it stands.
+/// extra service: its thread runs card 0's own windows, whose prologue parks where it stands.  Card 1's asks are
+/// served in card-0 reads too (EK10b2): that read's loop calls Runtime::card1_park_service directly at the same
+/// boundary this gate guards.
 inline bool beside_park_service(int read_card) { return read_card != 0; }
 
 /// May a read that runs beside its card's decoding slots take a BYIELD - park the part read so far into a slot?

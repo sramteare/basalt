@@ -349,14 +349,34 @@ bool QfnRuntime::copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t ta
                     // (EK5) the book's `live` claimed this session's cells (rc.card == book_card: the loaded members
                     // ARE this read card's book, qfn_state.hpp:637), and the release above gave them back: a later
                     // prompt starting with `live` must not be read live-sourced off unmapped cells.  `live_ok =
-                    // false` is the whole invalidation - every reader gates on it (request_restore.cpp:158,
-                    // qfn_restore.cpp:148/156); the vectors stay, the caller activates the slot from runtime_.live
-                    // after this returns (request_finish.cpp:174-176).  Failed give-back: the cells are still there,
-                    // the entry stays.
+                    // false` is the whole invalidation - every reader gates on it (restore()'s search,
+                    // pick_read_card's shelf_best and loaded-book check); the vectors stay, the caller activates
+                    // the slot from runtime_.live after this returns.  Since EK8 the length test below alone
+                    // decides: a give-back that unmapped nothing leaves `live` within the backed cells and the
+                    // entry stands; a partial one invalidates only when it left `live` longer than what stayed backed.
                     if (const int64_t backed = basalt::core::session_kv_cells(**rc.rsp);
                         backed >= 0 && (int64_t) live.size() > backed) live_ok = false;   // < 0: no arenas, all backed
                 }
-                if (!kv_fit(to, upto + kKvGrowCells, e) || !kv_release(to, upto + kKvGrowCells, e)) {
+                bool fit_ok = kv_fit(to, upto + kKvGrowCells, e);
+                if (!fit_ok && session_card(to) != 0 && kv_short1.load()) {   // EK10a: the card's idle
+                    // conversations go before the admission is refused (the same park make_room's card-1 branch
+                    // does for a read), under this hold: the TARGET slot is never a candidate (`skip`: the fit
+                    // just asked for its room; its old conversation stays mapped) and the read session is not a
+                    // listed slot at all (idle_list's card != 0 lists slots only).  Retry once; refuse below
+                    // only if it still refuses.
+                    const int64_t short_b = kv_card1_short_bytes(to, upto + kKvGrowCells);
+                    std::string pe;
+                    const int64_t given = park_idle(&to, short_b, true, pe, slot_card(b), b);
+                    if (given > 0) {
+                        basalt::log::info("basalt batch", "pool CUDA%d: parked %lld MiB of idle conversations "
+                                          "for an admission", slot_card(b), (long long) (given >> 20));
+                        e.clear();
+                        fit_ok = kv_fit(to, upto + kKvGrowCells, e);
+                    } else if (!pe.empty())
+                        basalt::log::warn("basalt batch", "slot %d's admission: parking CUDA%d's idle "
+                                          "conversations: %s", b, slot_card(b), pe.c_str());
+                }
+                if (!fit_ok || !kv_release(to, upto + kKvGrowCells, e)) {
                     // (EK4) a card-1 refusal is read from card 1's own flag, never card 0's kv_short (the fit ran
                     // on this thread under this hold, so the flag is this fit's answer).  It only names the stop
                     // in the log: the caller ends the admission either way (request_finish: "batch admission

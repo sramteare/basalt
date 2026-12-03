@@ -186,13 +186,22 @@ Flow Runtime::dispatch() {
         bool got = false, parking = true;
         std::string pe;
         const bool housekeeping = !reads_beside_decoding();   // card 0's drafter, KV and cache: its round thread owns them while a card 0 slot decodes
+        const Clock::time_point idle_start = Clock::now();   // no line since here: the idle 1 s is the total across passes, not one pass (EK10c4)
         while (!got && housekeeping && (disk.enabled() || parking)) {
-            const int r = next_line_within(line, 1000);
+            // EK10c4: only card-1 slots decode, so housekeeping is true, but a card-1 slot can still wait on a park ask (kv.cpp
+            // park_need1) that only this loop can serve.  No-op virtual for other engines (state.hpp); it takes its own CardHolds
+            // (conversation.cpp card0/card1_park_service) and none is held here (the CardHold above is out of scope), so no lock needed.
+            card0_park_service();
+            // a card worker decodes: slice the wait to 200 ms so its ask is served within ~0.2 s; the idle 1 s (spill/park) is idle_start's
+            const int r = next_line_within(line, worker_running() ? 200 : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
-            while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
+            const bool idle_1s =   // only spill/park once >= 1000 ms has gone by without a line in total, as the old single 1000 ms pass meant
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - idle_start).count() >= 1000;
+            if (idle_1s)
+                while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
             if (got) break;
-            parking = parking && park_idle_engine(pe);
+            if (idle_1s) parking = parking && park_idle_engine(pe);
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
         }

@@ -448,9 +448,15 @@ void QfnRuntime::card_loop(int ci) {
             Clock::time_point rt_end{};
             const bool rt_had = rt && last_card_hold(0, rt_site, rt_held, rt_end);   // rtrace: under card_holds_mu_, worker mutex first
             if (w.quit) break;
-            // a stopped request ends before another window feeds a token, as the command thread's rounds do
+            // a stopped request ends before another window feeds a token, as the command thread's rounds do.
+            // EK10c3: a cancelled card-1 slot's park ask ends with it too: end_slot (generic code) does not clear
+            // park_need1 and the slot's next slot_activating is too late - card1_park_service would park the card's
+            // idle conversations for nobody in between
             for (int b = c.first; b <= last; ++b)
-                if (bs[(size_t) b].active && bs[(size_t) b].stop) end_slot(b, "cancel");
+                if (bs[(size_t) b].active && bs[(size_t) b].stop) {
+                    end_slot(b, "cancel");
+                    if (park_need1 && ci != 0) park_need1[(size_t) b].store(0, std::memory_order_release);
+                }
             std::vector<int> act;
             for (int b = c.first; b <= last; ++b)
                 if (bs[(size_t) b].active) act.push_back(b);
@@ -487,7 +493,8 @@ void QfnRuntime::card_loop(int ci) {
             } else {
                 // the elastic K/V prologue for this card's slots, under the same lock as the round: it ends the slots
                 // whose grow is refused (BDONE "length"): card 0's at the expert cache's floor, this card's at its
-                // free VRAM above the reserve (kv.cpp's kv_fit_card1, which never gives up an expert)
+                // free VRAM above the reserve (kv.cpp's kv_fit_card1, which never gives up an expert).  EK10b: a
+                // shortfall on this worker instead asks the command thread's park service and marks kv_wait
                 const Clock::time_point tp = Clock::now();
                 bool ok = round_prologue(ci, round_err);
                 const double rt_pro = std::chrono::duration<double, std::milli>(Clock::now() - tp).count();   // the existing sample
@@ -553,6 +560,13 @@ void QfnRuntime::card_loop(int ci) {
                                 c.ver->bind_session(c.home, rebind_err);
                             }
                         }
+                        // EK10c3: a card-1 reply that ended inside this round (Runtime::end_slot's normal fin, or
+                        // its mid-round "cancel" - generic code, it clears no park_need1, and the slot's next
+                        // slot_activating is too late: card1_park_service would park for the dead ask) takes its
+                        // ask with it.  A slot the prologue ended above is already out of `act`
+                        if (park_need1 && ci != 0)
+                            for (const int b : act)
+                                if (!bs[(size_t) b].active) park_need1[(size_t) b].store(0, std::memory_order_release);
                         if (rt && ok) {   // rtrace: the round's parts, and the line when round, gap or slot_gap crosses the bar
                             const Clock::time_point te = Clock::now();
                             const double round_ms = std::chrono::duration<double, std::milli>(te - rt_tl).count();
@@ -644,12 +658,18 @@ void QfnRuntime::card_loop(int ci) {
                         for (int b = c.first; b <= last; ++b)
                             if (bs[(size_t) b].active && kv_wait[(size_t) b] != 0) any_waiting = true;
                         if (any_waiting) {
-                            const bool blocked = card0_loan_out.load() || ov_active.load();
-                            const int64_t served = park_served.load(std::memory_order_acquire);
-                            w.cv.wait_for(lk, std::chrono::milliseconds(2), [this, &w, blocked, served] {
+                            // EK10c (review F6): the loan/read block is card 0's condition: card 1's nap must not
+                            // wake on card 0's loan/read changes (its own served counter and the 2 ms bound wake it)
+                            const bool blocked =
+                                ci == 0 && (card0_loan_out.load() || ov_active.load());
+                            // EK10b: the nap's own card's served counter wakes it early (card 1: park_served1)
+                            const int64_t served =
+                                (ci == 0 ? park_served : park_served1).load(std::memory_order_acquire);
+                            w.cv.wait_for(lk, std::chrono::milliseconds(2), [this, &w, blocked, served, ci] {
                                 return w.quit ||
                                        (blocked && !card0_loan_out.load() && !ov_active.load()) ||
-                                       park_served.load(std::memory_order_acquire) > served;
+                                       (ci == 0 ? park_served : park_served1).load(std::memory_order_acquire) >
+                                           served;
                             });
                             if (rt) {   // rtrace: the round was skipped with slots in kv_wait: this iteration is
                                         // part of the client's gap - count it and remember who waited

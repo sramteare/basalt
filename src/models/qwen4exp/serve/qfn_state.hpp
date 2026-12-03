@@ -394,10 +394,13 @@ public:
     void slot_admitted(int b) override { if (slot_on_worker(b)) workers[(size_t) slot_card(b)].cv.notify_one(); }
     /// gpu-mode pool (6g): a slot's card cannot see a cancelled slot's stale wait marks as the new conversation's own
     /// wait (round_prologue keeps an old park_ask_served once kv_wait says "already waiting", kv.cpp's futile-ask
-    /// check).  The activation calls this under the card's hold, before the slot becomes active.
+    /// check; EK10c: and card1_park_service would serve an old park_need1 ask for a slot that no longer waits).
+    /// The activation calls this under the card's hold, before the slot becomes active.
     void slot_activating(int b) override {
         if (b >= 0 && b < (int) kv_wait.size()) kv_wait[(size_t) b] = 0;
         if (b >= 0 && b < (int) park_ask_served.size()) park_ask_served[(size_t) b] = -1;
+        if (park_need1 && b >= 0 && b < (int) park_ask_served.size())
+            park_need1[(size_t) b].store(0, std::memory_order_release);   // EK10c: its card-1 ask too
         if (b >= 0 && b < (int) kv_wait_log.size()) kv_wait_log[(size_t) b].reset();   // its reason log too
     }
     bool worker_failed() const override { for (const CardWorker& w : workers) if (w.failed.load()) return true; return false; }
@@ -597,6 +600,19 @@ private:
     /// wait has seen a service since its ask that gave <= 0 goes on without another one (kv.cpp's ask points)
     std::atomic<int64_t> park_last_given{};
     std::atomic<int64_t> park_served{};
+    /// EK10b: card 1's own asks, never shared with card 0's above (as `kv_short1` with `kv_short`, EK4: the two
+    /// cards' fits and services run concurrently under different locks): per slot, the bytes card 1's round worker
+    /// is short of (kv_fit_card1's ask, EK10c: the slot's own entry, not one max - its worker clears it when the
+    /// wait ends, with or without a service; card1_park_service serves the max over the card's slots and clears
+    /// none), what the last card1_park_service gave back (<= 0: nothing) and how many services ran - a slot whose
+    /// wait has seen a service since its ask that gave <= 0 refuses for real.
+    /// No card-1 code touches card 0's park_* atomics, and card 1's ask has no park_want_at/any counterpart: its
+    /// service always parks any idle conversation of the card (park_idle's `card != 0` rule, conversation.cpp).
+    /// Per slot (sized with the slots in init_batch, all 0): written only by the slot's card-1 worker on its own
+    /// wait, read by card1_park_service on the command thread - hence the atomics
+    std::unique_ptr<std::atomic<int64_t>[]> park_need1{};
+    std::atomic<int64_t> park_last_given1{};
+    std::atomic<int64_t> park_served1{};
     /// the last kv_fit on this thread refused a grow that only a park could fit (may_park false): the bytes it was
     /// short by, 0 none - round_prologue logs the slot's wait with it, once per wait
     int64_t park_asked{};
@@ -675,6 +691,11 @@ private:
     /// gpu-mode pool (6d8): per slot, park_served at its wait's first ask (-1: no ask of the current wait yet):
     /// a service past that mark that gave <= 0 ends the wait as the old park() returning 0 did (kv.cpp, batch.cpp)
     std::vector<int64_t> park_ask_served{};
+    /// EK10b3: per card-1 slot, the steady-clock ms of the current wait's first ask (0: none): a wait still
+    /// unserved `--exp card1_park_wait_ms` (default 2000) after it is refused for real (kv.cpp).  Set with
+    /// park_ask_served's -1 -> served-count step on the wait's first ask; touched only by card 1's worker on
+    /// its own slots, so no lock guards it beyond park_ask_served's
+    std::vector<int64_t> park_ask_at1{};
     /// per slot, the K/V wait's reason log (kv_wait_stat.hpp): its current reason and segment, the loan/park/other
     /// ms split and which reason lines went.  Written only by round_prologue and slot_activating - the command
     /// thread (next_batch_window)
@@ -787,19 +808,39 @@ private:
     /// shrunk, never regrown).  A grow it cannot pay (or cannot map) is refused like card 0's refusal at the cache
     /// floor (the per-card `kv_short1` with the error), and a release just unmaps the session's own arenas.
     /// `min_cells` (EK4, -1: none) is card 0's partial-fit floor: the grow falls back to max(min_cells, backed)
-    /// when `cells` does not fit the free VRAM but that does.
-    bool kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std::string& e, int64_t min_cells = -1);
+    /// when `cells` does not fit the free VRAM but that does.  `slot` (EK10b, -1: none): the batch slot
+    /// round_prologue is fitting - on the card's round worker its room refusal asks card1_park_service
+    /// (the slot's park_need1 entry) and comes back with `e` empty and kv_short1 false (= wait) instead of
+    /// stopping the reply.
+    bool kv_fit_card1(basalt::core::SessionState& s, int64_t cells, std::string& e, int64_t min_cells = -1,
+                      int slot = -1);
     bool kv_release_card1(basalt::core::SessionState& s, int64_t cells, std::string& e);
+    /// EK10a: how many bytes a `kv_fit_card1(s, cells)` that just refused with `kv_short1` was short of its
+    /// card's room (`session_kv_grow_bytes` minus the free VRAM above the reserve and the `--exp
+    /// card1_kv_margin_mib` desktop margin, as the fit computes it) - the `need` for
+    /// the `park_idle` before the one retry (0: the refusal was a failed map, a park cannot pay for it)
+    int64_t kv_card1_short_bytes(basalt::core::SessionState& s, int64_t cells);
     /// the FNV-1a hash of one row of head logits, read from the verifier `v` that ran the window holding row `t`
     uint64_t row_hash(const basalt::core::Verifier& v, int t);
     bool kv_give_back(int64_t ss_keep, const basalt::core::SessionState* skip, int skip_slot, const std::function<bool()>& enough, int64_t& given, std::string& e);
-    std::vector<std::pair<double, int>> idle_list(const basalt::core::SessionState* s, bool any);
-    int64_t park_idle(const basalt::core::SessionState* s, int64_t need, bool any, std::string& e);
+    /// EK10a: `card` (default 0, every existing call unchanged): 0 lists card 0's slots and the solo session as
+    /// ever; another card lists only that card's slots, through that card's slot sessions, and ignores
+    /// kParkAfterBusy (its cells are given back only on demand, never on an idle timer).  `skip` (-1: none) is a
+    /// slot never to park (EK10a: an admission's target, whose cells the fit just asked for)
+    std::vector<std::pair<double, int>> idle_list(const basalt::core::SessionState* s, bool any, int card = 0,
+                                                  int skip = -1);
+    int64_t park_idle(const basalt::core::SessionState* s, int64_t need, bool any, std::string& e, int card = 0,
+                      int skip = -1);
     bool park_one(int b, std::string& e);
     bool park_idle_engine(std::string& e) override;
     /// dispatch between commands and between the worker-slice waits: parks what card 0's worker asked for
     /// (park_want, kv.cpp) under card 0's lock, wakes the worker, and says what it did
     void card0_park_service() override;
+    /// EK10b: the same for card 1's worker's asks (park_need1, kv_fit_card1): parks the card's idle conversations
+    /// under card 1's lock, wakes its worker, and says what it did.  Called from card0_park_service's end (EK10c:
+    /// after card 0's own service on every path out of it, never nested in its hold), so every existing call site
+    /// serves both cards.  Not virtual: no generic code needs to know it exists.
+    void card1_park_service();
     void enc_command(const std::string& cmd) override;
     bool copy_to_slot(int b, const std::vector<int32_t>& ids, int64_t tail_id, std::string& e,
                       std::optional<basalt::program::serve::CardHold>* keep = nullptr) override;
